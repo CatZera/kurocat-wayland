@@ -11,3 +11,7 @@ kurocat-core.workspace = true
 kurocat-render.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+calloop = "0.13"
+smithay-client-toolkit = "0.19"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
