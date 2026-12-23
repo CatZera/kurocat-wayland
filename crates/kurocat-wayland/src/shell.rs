@@ -1,0 +1,2428 @@
+//! Native Wayland client shell (`smithay-client-toolkit` 0.19) supporting `Overlay Surface`
+//! (`zwlr_layer_surface_v1`), automatic `Graceful Fallback` (`xdg_toplevel`),
+//! `wp_fractional_scale_v1` + `wp_viewporter`, pixel-exact `wl_surface.set_input_region`,
+//! auto-probed `Grab Coordinate Mode` 1:1 dragging, and native `zwp_text_input_v3` inline chat.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::SendError;
+use std::time::{Duration, Instant};
+
+use calloop::{
+    channel::{self, Event as ChannelEvent},
+    ping::{self, Ping},
+    EventLoop, LoopHandle,
+};
+use kurocat_core::{GrabCoordinateMode, GuestDockMode, OverlayMode, PetState, ProfileSettings};
+use kurocat_render::{
+    copy_rgba_to_argb8888_le, HitZone, InlineChatCompose, LogicalRect, PetRenderer, RenderScene,
+    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
+};
+use smithay_client_toolkit::{
+    activation::{ActivationHandler, ActivationState, RequestData},
+    compositor::{CompositorHandler, CompositorState, Region},
+    delegate_activation, delegate_compositor, delegate_keyboard, delegate_layer, delegate_output,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    reexports::calloop_wayland_source::WaylandSource,
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{
+            PointerDataExt, PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_RIGHT,
+        },
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell, XdgSurface,
+        },
+        WaylandSurface,
+    },
+    shm::{
+        slot::{Buffer, CreateBufferError, SlotPool},
+        CreatePoolError, Shm, ShmHandler,
+    },
+};
+use thiserror::Error;
+use wayland_client::{
+    globals::{registry_queue_init, BindError, GlobalError},
+    protocol::{
+        wl_callback::{self, WlCallback},
+        wl_keyboard::WlKeyboard,
+        wl_output::{Transform, WlOutput},
+        wl_pointer::WlPointer,
+        wl_seat::WlSeat,
+        wl_shm,
+        wl_surface::WlSurface,
+    },
+    ConnectError, Connection, Dispatch, DispatchError, Proxy, QueueHandle,
+};
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    text_input::zv3::client::{
+        zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+        zwp_text_input_v3::{self, ChangeCause, ZwpTextInputV3},
+    },
+    viewporter::client::{
+        wp_viewport::{self, WpViewport},
+        wp_viewporter::{self, WpViewporter},
+    },
+};
+
+use crate::geometry::{
+    clamp_layer_margins, default_bottom_right_logical, effective_input_region,
+    fractional_physical_size, guest_dock_position, layer_for_pet, layers_for_visit_stack,
+    output_logical_size_from_mode, scale_factor_from_120, scaled_logical_size,
+    should_recover_origin, LayerDragSession, SurfaceId, SurfaceLayer, FRACTIONAL_SCALE_DENOMINATOR,
+};
+use crate::text_input::{InlineChatAction, InlineChatController, WaylandTextInput};
+
+/// Default `(pad_x, pad_y)` bottom-right margin padding on initial / `(0, 0)` recovered placement.
+pub const DEFAULT_BOTTOM_RIGHT_PADDING: (i32, i32) = (48, 64);
+
+/// Initial `SlotPool` virtual SHM allocation (~6 MB, grows automatically on demand).
+const INITIAL_SHM_POOL_BYTES: usize = 840 * 880 * 4 * 2;
+
+/// Errors returned while connecting or driving `WaylandShell`.
+#[derive(Debug, Error)]
+pub enum WaylandError {
+    #[error("failed to connect to Wayland display: {0}")]
+    Connect(#[from] ConnectError),
+    #[error("failed to initialize Wayland registry globals: {0}")]
+    Global(#[from] GlobalError),
+    #[error("missing required Wayland global: {0}")]
+    Bind(#[from] BindError),
+    #[error("failed to create Wayland wl_shm pool: {0}")]
+    CreatePool(#[from] CreatePoolError),
+    #[error("failed to allocate Wayland wl_shm buffer: {0}")]
+    CreateBuffer(#[from] CreateBufferError),
+    #[error("Wayland protocol dispatch error: {0}")]
+    Dispatch(#[from] DispatchError),
+    #[error("calloop event loop error: {0}")]
+    EventLoop(#[from] calloop::Error),
+    #[error("failed to attach Wayland source to calloop: {0}")]
+    InsertWaylandSource(String),
+}
+
+/// Startup configuration for `WaylandShell::connect`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaylandShellConfig {
+    /// Initial logical width of the `Main` surface.
+    pub logical_width: u32,
+    /// Initial logical height of the `Main` surface.
+    pub logical_height: u32,
+    /// Optional persisted logical `(x, y)` margins (`None` or `(0, 0)` recovers to bottom-right).
+    pub initial_position: Option<(i32, i32)>,
+    /// Right and bottom logical padding used when placing at bottom-right by default.
+    pub default_bottom_right_padding: (i32, i32),
+    /// `ProfileSettings::always_on_top`.
+    pub always_on_top: bool,
+    /// `ProfileSettings::yield_on_fullscreen`.
+    pub yield_on_fullscreen: bool,
+    /// `ProfileSettings::click_through_locked`.
+    pub click_through_locked: bool,
+    /// Initial `RenderScene` rendered on `SurfaceId::Main`.
+    pub initial_main_scene: RenderScene,
+    /// Force `OverlayMode::GracefulFallback` (`xdg_toplevel`) even if `zwlr_layer_shell_v1` exists.
+    pub force_xdg_fallback: bool,
+}
+
+impl Default for WaylandShellConfig {
+    fn default() -> Self {
+        Self {
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            initial_position: None,
+            default_bottom_right_padding: DEFAULT_BOTTOM_RIGHT_PADDING,
+            always_on_top: true,
+            yield_on_fullscreen: false,
+            click_through_locked: false,
+            initial_main_scene: RenderScene::main(PetState::default()),
+            force_xdg_fallback: false,
+        }
+    }
+}
+
+impl WaylandShellConfig {
+    /// Build `WaylandShellConfig` directly from `ProfileSettings` and an initial `Main` scene.
+    pub fn from_profile(settings: &ProfileSettings, initial_main_scene: RenderScene) -> Self {
+        let (lw, lh) = scaled_logical_size(
+            DEFAULT_LOGICAL_WIDTH,
+            DEFAULT_LOGICAL_HEIGHT,
+            settings.scale,
+        );
+        let initial_position = match (settings.x, settings.y) {
+            (Some(x), Some(y)) if !should_recover_origin(x, y) => Some((x, y)),
+            _ => None,
+        };
+        Self {
+            logical_width: lw,
+            logical_height: lh,
+            initial_position,
+            default_bottom_right_padding: DEFAULT_BOTTOM_RIGHT_PADDING,
+            always_on_top: settings.always_on_top,
+            yield_on_fullscreen: settings.yield_on_fullscreen,
+            click_through_locked: settings.click_through_locked,
+            initial_main_scene,
+            force_xdg_fallback: false,
+        }
+    }
+}
+
+/// Commands accepted by `WaylandShell` from `kurocat-app` (synchronously or across threads).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShellCommand {
+    /// Replace a surface's `RenderScene` and mark dirty only if visually changed.
+    UpdateScene {
+        surface: SurfaceId,
+        scene: Box<RenderScene>,
+    },
+    /// Dynamically attach (or update) the `VisitGuest` surface (`namespace = "kurocat-visit-guest"`).
+    AttachGuest {
+        scene: Box<RenderScene>,
+        logical_size: Option<(u32, u32)>,
+        position: Option<(i32, i32)>,
+        dock_mode: GuestDockMode,
+    },
+    /// Detach and destroy the `VisitGuest` surface when visiting ends.
+    DetachGuest,
+    /// Show or hide an attached surface cleanly.
+    SetSurfaceVisible { surface: SurfaceId, visible: bool },
+    /// Explicitly set the `SurfaceLayer` of a surface (`OverlaySurface` mode).
+    SetLayer {
+        surface: SurfaceId,
+        layer: SurfaceLayer,
+    },
+    /// Recompute and apply single/dual-cat `SurfaceLayer`s (and non-`Free` guest dock position).
+    ApplyLayerPolicy {
+        always_on_top: bool,
+        yield_on_fullscreen: bool,
+        dock_mode: Option<GuestDockMode>,
+        main_priority_on_top: bool,
+    },
+    /// Move a surface to logical `(x, y)` margins (clamped to active output bounds).
+    SetPosition { surface: SurfaceId, x: i32, y: i32 },
+    /// Resize a surface's logical `(width, height)`.
+    SetLogicalSize {
+        surface: SurfaceId,
+        width: u32,
+        height: u32,
+    },
+    /// Lock or unlock 100% click-through across pet surfaces (`ProfileSettings::click_through_locked`).
+    SetClickThroughLocked { locked: bool },
+    /// Open or close native `zwp_text_input_v3` inline chat on `surface`.
+    SetInlineChat { surface: SurfaceId, active: bool },
+    /// Force a redraw of `surface` on the next presentation pass.
+    RequestRedraw { surface: SurfaceId },
+    /// Request clean termination of the Wayland shell loop.
+    Shutdown,
+}
+
+/// High-level events emitted by `WaylandShell` to `kurocat-app`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaylandEvent {
+    /// Emitted once on connect reporting `OverlaySurface` vs `GracefulFallback`.
+    ModeDetected { mode: OverlayMode },
+    /// Emitted when the compositor's `Grab Coordinate Mode` is classified.
+    GrabCoordinateModeDetected { mode: GrabCoordinateMode },
+    /// Active Wayland output logical dimensions became known or changed.
+    OutputLogicalSizeChanged { width: u32, height: u32 },
+    /// Left-click (< 6px tap) on `surface`, classified via `PetRenderer::hit_test`.
+    SurfaceClicked { surface: SurfaceId, zone: HitZone },
+    /// Surface logical position changed (on drag release or automatic origin recovery).
+    SurfaceMoved { surface: SurfaceId, x: i32, y: i32 },
+    /// Pointer entered or moved inside `surface` in surface-local logical coordinates.
+    PointerMoved {
+        surface: SurfaceId,
+        logical_x: f64,
+        logical_y: f64,
+    },
+    /// Pointer left `surface`.
+    PointerLeft { surface: SurfaceId },
+    /// Right-click on `surface` requesting the on-demand `Panel Process` (`--panel`).
+    OpenPanelRequested { surface: SurfaceId },
+    /// User submitted non-empty inline chat text via `Return`.
+    InlineChatSubmitted { surface: SurfaceId, text: String },
+    /// Inline chat closed or was cancelled (`Escape` / `SetInlineChat { active: false }`).
+    InlineChatClosed { surface: SurfaceId },
+    /// Compositor closed `surface` (`zwlr_layer_surface_v1.closed` or `xdg_toplevel.close`).
+    SurfaceClosed { surface: SurfaceId },
+}
+
+/// Thread-safe sender that queues `ShellCommand`s and immediately wakes `WaylandShell::step`.
+#[derive(Debug, Clone)]
+pub struct ShellCommandSender {
+    tx: channel::Sender<ShellCommand>,
+}
+
+impl ShellCommandSender {
+    /// Send a `ShellCommand` to `WaylandShell`, waking its `calloop` poll immediately.
+    pub fn send(&self, command: ShellCommand) -> Result<(), SendError<ShellCommand>> {
+        self.tx.send(command)
+    }
+}
+
+/// Lightweight thread-safe waker that interrupts `WaylandShell::step` without sending a command.
+#[derive(Debug, Clone)]
+pub struct ShellWaker {
+    ping: Ping,
+}
+
+impl ShellWaker {
+    /// Wake any blocked `WaylandShell::step` call immediately.
+    pub fn wake(&self) {
+        self.ping.ping();
+    }
+}
+
+/// Injects or clears `InlineChatCompose` inside a `RenderScene` without losing pet/guest fields.
+pub(crate) fn sync_scene_inline_chat(
+    scene: &mut RenderScene,
+    inline_chat: Option<InlineChatCompose>,
+) {
+    match scene {
+        RenderScene::Main(main) => main.inline_chat = inline_chat,
+        RenderScene::Guest(guest) => guest.inline_chat = inline_chat,
+    }
+}
+
+#[derive(Debug)]
+struct CachedShmBuffer {
+    buffer: Buffer,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug)]
+enum SurfaceRole {
+    Layer(LayerSurface),
+    Toplevel(Window),
+}
+
+impl SurfaceRole {
+    #[inline]
+    fn wl_surface(&self) -> &WlSurface {
+        match self {
+            Self::Layer(layer) => layer.wl_surface(),
+            Self::Toplevel(window) => window.wl_surface(),
+        }
+    }
+}
+
+/// Active Wayland protocol objects for a currently mapped surface.
+#[derive(Debug)]
+struct MappedSurface {
+    role: SurfaceRole,
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    /// Preferred fractional scale numerator (`scale * 120`), if received from compositor.
+    preferred_scale_120: Option<u32>,
+    /// Integer `wl_output` buffer scale fallback (`>= 1`).
+    integer_scale: i32,
+    configured: bool,
+    frame_callback_pending: bool,
+    force_immediate_present: bool,
+    needs_redraw: bool,
+    applied_input_region: Option<Vec<LogicalRect>>,
+    buffers: Vec<CachedShmBuffer>,
+}
+
+impl MappedSurface {
+    #[inline]
+    fn wl_surface(&self) -> &WlSurface {
+        self.role.wl_surface()
+    }
+
+    /// Active scale numerator (`scale * 120`), falling back to `integer_scale * 120`.
+    #[inline]
+    fn effective_scale_120(&self) -> u32 {
+        if self.viewport.is_some() {
+            if let Some(s120) = self.preferred_scale_120 {
+                return s120.max(1);
+            }
+        }
+        (self.integer_scale.max(1) as u32).saturating_mul(FRACTIONAL_SCALE_DENOMINATOR)
+    }
+}
+
+impl Drop for MappedSurface {
+    fn drop(&mut self) {
+        // Destroy surface add-on objects BEFORE dropping SurfaceRole (which destroys role + wl_surface).
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.buffers.clear();
+    }
+}
+
+/// Logical metadata and optional Wayland mapping for a managed surface (`Main` or `VisitGuest`).
+#[derive(Debug)]
+struct SurfaceEntry {
+    scene: RenderScene,
+    logical_width: u32,
+    logical_height: u32,
+    position: (i32, i32),
+    needs_origin_recovery: bool,
+    layer: SurfaceLayer,
+    visible: bool,
+    last_hit_mask: Vec<LogicalRect>,
+    mapped: Option<MappedSurface>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragSyncData {
+    surface: SurfaceId,
+}
+
+#[derive(Debug)]
+struct ActiveDrag {
+    surface: SurfaceId,
+    seat: Option<WlSeat>,
+    press_serial: u32,
+    session: LayerDragSession,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingTap {
+    surface: SurfaceId,
+    logical_x: f64,
+    logical_y: f64,
+}
+
+struct ShellState {
+    conn: Connection,
+    qh: QueueHandle<Self>,
+    loop_handle: LoopHandle<'static, Self>,
+
+    registry_state: RegistryState,
+    compositor: CompositorState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    pool: SlotPool,
+
+    layer_shell: Option<LayerShell>,
+    xdg_shell: Option<XdgShell>,
+    xdg_activation: Option<ActivationState>,
+    viewporter: Option<WpViewporter>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    text_input: WaylandTextInput,
+
+    keyboard: Option<WlKeyboard>,
+    keyboard_focus_surface: Option<SurfaceId>,
+    modifiers: Modifiers,
+    pointer: Option<WlPointer>,
+
+    overlay_mode: OverlayMode,
+    grab_coordinate_mode: GrabCoordinateMode,
+    output_logical_size: Option<(u32, u32)>,
+    default_bottom_right_padding: (i32, i32),
+    always_on_top: bool,
+    yield_on_fullscreen: bool,
+    click_through_locked: bool,
+    guest_dock_mode: GuestDockMode,
+    main_priority_on_top: bool,
+
+    main: SurfaceEntry,
+    guest: Option<SurfaceEntry>,
+
+    active_drag: Option<ActiveDrag>,
+    inline_chat: InlineChatController,
+
+    pending_taps: VecDeque<PendingTap>,
+    events: VecDeque<WaylandEvent>,
+    should_exit: bool,
+}
+
+impl ShellState {
+    fn entry(&self, id: SurfaceId) -> Option<&SurfaceEntry> {
+        match id {
+            SurfaceId::Main => Some(&self.main),
+            SurfaceId::VisitGuest => self.guest.as_ref(),
+        }
+    }
+
+    fn entry_mut(&mut self, id: SurfaceId) -> Option<&mut SurfaceEntry> {
+        match id {
+            SurfaceId::Main => Some(&mut self.main),
+            SurfaceId::VisitGuest => self.guest.as_mut(),
+        }
+    }
+
+    fn surface_id_for_wl(&self, surface: &WlSurface) -> Option<SurfaceId> {
+        if self
+            .main
+            .mapped
+            .as_ref()
+            .is_some_and(|m| m.wl_surface() == surface)
+        {
+            return Some(SurfaceId::Main);
+        }
+        if self
+            .guest
+            .as_ref()
+            .and_then(|g| g.mapped.as_ref())
+            .is_some_and(|m| m.wl_surface() == surface)
+        {
+            return Some(SurfaceId::VisitGuest);
+        }
+        None
+    }
+
+    fn surface_id_for_layer(&self, layer: &LayerSurface) -> Option<SurfaceId> {
+        self.surface_id_for_wl(layer.wl_surface())
+    }
+
+    fn surface_id_for_window(&self, window: &Window) -> Option<SurfaceId> {
+        self.surface_id_for_wl(window.wl_surface())
+    }
+
+    fn is_dragging_surface(&self, id: SurfaceId) -> bool {
+        self.active_drag
+            .as_ref()
+            .is_some_and(|d| d.surface == id && d.session.crossed_threshold())
+    }
+
+    /// Map a `SurfaceEntry` onto Wayland (`LayerSurface` in `OverlaySurface` mode or borderless
+    /// `Window` in `GracefulFallback` mode) if `entry.visible` and not yet mapped.
+    fn map_surface(&mut self, id: SurfaceId) {
+        let (logical_w, logical_h, position, layer, visible, already_mapped) = {
+            let Some(entry) = self.entry(id) else {
+                return;
+            };
+            (
+                entry.logical_width.max(1),
+                entry.logical_height.max(1),
+                entry.position,
+                entry.layer,
+                entry.visible,
+                entry.mapped.is_some(),
+            )
+        };
+        if !visible || already_mapped {
+            return;
+        }
+
+        let wl_surface = self.compositor.create_surface(&self.qh);
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+        let fractional_scale = self
+            .fractional_scale_manager
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&wl_surface, &self.qh, id));
+
+        let inline_active = self.inline_chat.is_active_on(id);
+        let role = if let Some(layer_shell) = &self.layer_shell {
+            let ls = layer_shell.create_layer_surface(
+                &self.qh,
+                wl_surface,
+                layer.into(),
+                Some(id.namespace()),
+                None,
+            );
+            ls.set_anchor(Anchor::TOP | Anchor::LEFT);
+            ls.set_exclusive_zone(-1);
+            ls.set_keyboard_interactivity(if inline_active {
+                KeyboardInteractivity::OnDemand
+            } else {
+                KeyboardInteractivity::None
+            });
+            ls.set_size(logical_w, logical_h);
+            ls.set_margin(position.1, 0, 0, position.0);
+            ls.commit();
+            SurfaceRole::Layer(ls)
+        } else if let Some(xdg_shell) = &self.xdg_shell {
+            let win =
+                xdg_shell.create_window(wl_surface, WindowDecorations::RequestClient, &self.qh);
+            win.set_title(id.title());
+            win.set_app_id(id.app_id());
+            win.set_min_size(Some((logical_w, logical_h)));
+            win.set_max_size(Some((logical_w, logical_h)));
+            win.commit();
+            SurfaceRole::Toplevel(win)
+        } else {
+            return;
+        };
+
+        if let Some(entry) = self.entry_mut(id) {
+            entry.mapped = Some(MappedSurface {
+                role,
+                viewport,
+                fractional_scale,
+                preferred_scale_120: None,
+                integer_scale: 1,
+                configured: false,
+                frame_callback_pending: false,
+                force_immediate_present: true,
+                needs_redraw: true,
+                applied_input_region: None,
+                buffers: Vec::with_capacity(2),
+            });
+        }
+    }
+
+    fn unmap_surface(&mut self, id: SurfaceId) {
+        if self.inline_chat.is_active_on(id) {
+            self.set_inline_chat(id, false, true);
+        }
+        if self.active_drag.as_ref().is_some_and(|d| d.surface == id) {
+            self.active_drag = None;
+        }
+        if let Some(entry) = self.entry_mut(id) {
+            entry.mapped = None;
+        }
+    }
+
+    /// Update `wl_surface.set_input_region` only when the effective region actually changed.
+    /// Returns `true` if a new `wl_region` was set on the pending surface state.
+    fn sync_surface_input_region(&mut self, id: SurfaceId) -> bool {
+        let is_dragging = self.is_dragging_surface(id);
+        let inline_active = self.inline_chat.is_active_on(id);
+        let click_locked = self.click_through_locked;
+
+        let desired = {
+            let Some(entry) = self.entry(id) else {
+                return false;
+            };
+            let Some(mapped) = entry.mapped.as_ref() else {
+                return false;
+            };
+            let desired = effective_input_region(
+                &entry.last_hit_mask,
+                entry.logical_width,
+                entry.logical_height,
+                is_dragging,
+                inline_active,
+                click_locked,
+            );
+            if mapped.applied_input_region.as_deref() == Some(desired.as_slice()) {
+                return false;
+            }
+            desired
+        };
+
+        let Ok(region) = Region::new(&self.compositor) else {
+            return false;
+        };
+        for rect in &desired {
+            region.add(rect.x, rect.y, rect.width, rect.height);
+        }
+
+        if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.as_mut()) {
+            mapped
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+            mapped.applied_input_region = Some(desired);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_text_input_for_surface(&mut self, surface: SurfaceId, cause: ChangeCause) {
+        let target = self.entry(surface).and_then(|entry| {
+            entry.mapped.as_ref().map(|mapped| {
+                (
+                    mapped.wl_surface().clone(),
+                    (entry.logical_width, entry.logical_height),
+                )
+            })
+        });
+        if let Some((wl_surface, logical_size)) = target {
+            self.text_input.enable_or_sync(
+                &wl_surface,
+                logical_size,
+                self.inline_chat.compose(),
+                cause,
+            );
+        }
+    }
+
+    fn clamp_to_known_output(&self, pos: (i32, i32), size: (u32, u32)) -> (i32, i32) {
+        if let Some((mw, mh)) = self.output_logical_size {
+            clamp_layer_margins(
+                f64::from(pos.0),
+                f64::from(pos.1),
+                f64::from(size.0.max(1)),
+                f64::from(size.1.max(1)),
+                f64::from(mw),
+                f64::from(mh),
+            )
+        } else {
+            pos
+        }
+    }
+
+    /// Refresh output logical dimensions from `OutputState` and recover `(0, 0)` origin or clamp margins.
+    fn refresh_output_bounds(&mut self, preferred_output: Option<&WlOutput>) {
+        let mut resolved: Option<(u32, u32)> = None;
+
+        if let Some(out) = preferred_output {
+            resolved = self.extract_output_logical_size(out);
+        }
+        if resolved.is_none() {
+            for out in self.output_state.outputs() {
+                if let Some(dims) = self.extract_output_logical_size(&out) {
+                    resolved = Some(dims);
+                    break;
+                }
+            }
+        }
+
+        let Some((mon_w, mon_h)) = resolved else {
+            return;
+        };
+
+        if self.output_logical_size != Some((mon_w, mon_h)) {
+            self.output_logical_size = Some((mon_w, mon_h));
+            self.events
+                .push_back(WaylandEvent::OutputLogicalSizeChanged {
+                    width: mon_w,
+                    height: mon_h,
+                });
+        }
+
+        // Recover `(0, 0)` / unset Main position to bottom-right or clamp existing position.
+        let new_main_pos = if self.main.needs_origin_recovery {
+            self.main.needs_origin_recovery = false;
+            default_bottom_right_logical(
+                self.main.logical_width,
+                self.main.logical_height,
+                mon_w,
+                mon_h,
+                self.default_bottom_right_padding.0,
+                self.default_bottom_right_padding.1,
+            )
+        } else {
+            self.clamp_to_known_output(
+                self.main.position,
+                (self.main.logical_width, self.main.logical_height),
+            )
+        };
+
+        if new_main_pos != self.main.position {
+            self.apply_surface_position(SurfaceId::Main, new_main_pos, true);
+        }
+
+        self.sync_docked_guest_position();
+    }
+
+    fn extract_output_logical_size(&self, output: &WlOutput) -> Option<(u32, u32)> {
+        let info = self.output_state.info(output)?;
+        if let Some((lw, lh)) = info.logical_size {
+            if lw > 0 && lh > 0 {
+                return Some((lw as u32, lh as u32));
+            }
+        }
+
+        let rotated = matches!(
+            info.transform,
+            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+        );
+        let mode = info
+            .modes
+            .iter()
+            .find(|m| m.current)
+            .or_else(|| info.modes.iter().find(|m| m.preferred))?;
+        output_logical_size_from_mode(
+            mode.dimensions.0,
+            mode.dimensions.1,
+            info.scale_factor,
+            rotated,
+        )
+    }
+
+    fn apply_surface_position(&mut self, id: SurfaceId, pos: (i32, i32), emit_event: bool) {
+        let clamped = {
+            let Some(entry) = self.entry(id) else {
+                return;
+            };
+            self.clamp_to_known_output(pos, (entry.logical_width, entry.logical_height))
+        };
+
+        let Some(entry) = self.entry_mut(id) else {
+            return;
+        };
+        entry.needs_origin_recovery = false;
+        let changed = entry.position != clamped;
+        entry.position = clamped;
+
+        if let Some(mapped) = &entry.mapped {
+            if let SurfaceRole::Layer(ls) = &mapped.role {
+                ls.set_margin(clamped.1, 0, 0, clamped.0);
+                if mapped.configured {
+                    ls.commit();
+                }
+            }
+        }
+
+        if emit_event && changed {
+            self.events.push_back(WaylandEvent::SurfaceMoved {
+                surface: id,
+                x: clamped.0,
+                y: clamped.1,
+            });
+        }
+
+        if id == SurfaceId::Main {
+            self.sync_docked_guest_position();
+        }
+    }
+
+    fn sync_docked_guest_position(&mut self) {
+        let Some(guest) = &self.guest else {
+            return;
+        };
+        let Some(dock_pos) = guest_dock_position(
+            self.guest_dock_mode,
+            self.main.position,
+            (self.main.logical_width, self.main.logical_height),
+            (guest.logical_width, guest.logical_height),
+            self.output_logical_size,
+        ) else {
+            // In Free mode, still clamp to output bounds if output size is known.
+            let clamped = self
+                .clamp_to_known_output(guest.position, (guest.logical_width, guest.logical_height));
+            if clamped != guest.position {
+                self.apply_surface_position(SurfaceId::VisitGuest, clamped, true);
+            }
+            return;
+        };
+
+        if dock_pos != guest.position {
+            self.apply_surface_position(SurfaceId::VisitGuest, dock_pos, false);
+        }
+    }
+
+    fn apply_surface_layer(&mut self, id: SurfaceId, layer: SurfaceLayer) {
+        let Some(entry) = self.entry_mut(id) else {
+            return;
+        };
+        if entry.layer == layer {
+            return;
+        }
+        entry.layer = layer;
+        if let Some(mapped) = &entry.mapped {
+            if let SurfaceRole::Layer(ls) = &mapped.role {
+                ls.set_layer(layer.into());
+                if mapped.configured {
+                    ls.commit();
+                }
+            }
+        }
+    }
+
+    fn refresh_layer_policy(&mut self) {
+        if self.guest.is_some() {
+            let (main_layer, guest_layer) = layers_for_visit_stack(
+                self.guest_dock_mode,
+                self.main_priority_on_top,
+                self.always_on_top,
+                self.yield_on_fullscreen,
+            );
+            // Commit lower layer before upper layer for clean same-layer tie-breaking.
+            if main_layer <= guest_layer {
+                self.apply_surface_layer(SurfaceId::Main, main_layer);
+                self.apply_surface_layer(SurfaceId::VisitGuest, guest_layer);
+            } else {
+                self.apply_surface_layer(SurfaceId::VisitGuest, guest_layer);
+                self.apply_surface_layer(SurfaceId::Main, main_layer);
+            }
+        } else {
+            let main_layer = layer_for_pet(self.always_on_top, self.yield_on_fullscreen);
+            self.apply_surface_layer(SurfaceId::Main, main_layer);
+        }
+    }
+
+    fn set_surface_keyboard_interactivity(&mut self, id: SurfaceId, active: bool) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let Some(mapped) = &entry.mapped else {
+            return;
+        };
+        match &mapped.role {
+            SurfaceRole::Layer(ls) => {
+                ls.set_keyboard_interactivity(if active {
+                    KeyboardInteractivity::OnDemand
+                } else {
+                    KeyboardInteractivity::None
+                });
+            }
+            SurfaceRole::Toplevel(win) => {
+                if active {
+                    if let Some(activation) = &self.xdg_activation {
+                        activation.request_token(
+                            &self.qh,
+                            RequestData {
+                                seat_and_serial: None,
+                                surface: Some(win.wl_surface().clone()),
+                                app_id: Some(id.app_id().to_string()),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_surface_inline_chat_scene(&mut self, id: SurfaceId) {
+        let compose = self.inline_chat.compose_for(id).cloned();
+        if let Some(entry) = self.entry_mut(id) {
+            sync_scene_inline_chat(&mut entry.scene, compose);
+            if let Some(mapped) = &mut entry.mapped {
+                mapped.needs_redraw = true;
+            }
+        }
+        let region_changed = self.sync_surface_input_region(id);
+        if region_changed {
+            if let Some(mapped) = self.entry(id).and_then(|e| e.mapped.as_ref()) {
+                if mapped.configured {
+                    mapped.wl_surface().commit();
+                }
+            }
+        }
+    }
+
+    fn set_inline_chat(&mut self, surface: SurfaceId, active: bool, emit_close_event: bool) {
+        if active {
+            if self.entry(surface).is_none() {
+                return;
+            }
+            if let Some(prev_surface) = self.inline_chat.open(surface) {
+                self.set_surface_keyboard_interactivity(prev_surface, false);
+                self.refresh_surface_inline_chat_scene(prev_surface);
+                self.events.push_back(WaylandEvent::InlineChatClosed {
+                    surface: prev_surface,
+                });
+            }
+
+            self.set_surface_keyboard_interactivity(surface, true);
+            self.refresh_surface_inline_chat_scene(surface);
+
+            if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
+                if mapped.configured {
+                    mapped.wl_surface().commit();
+                }
+            }
+            self.sync_text_input_for_surface(surface, ChangeCause::Other);
+        } else if self.inline_chat.is_active_on(surface) {
+            self.inline_chat.close();
+            self.text_input.disable();
+            self.set_surface_keyboard_interactivity(surface, false);
+            self.refresh_surface_inline_chat_scene(surface);
+            if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
+                if mapped.configured {
+                    mapped.wl_surface().commit();
+                }
+            }
+            if emit_close_event {
+                self.events
+                    .push_back(WaylandEvent::InlineChatClosed { surface });
+            }
+        }
+    }
+
+    fn apply_command(&mut self, cmd: ShellCommand) {
+        match cmd {
+            ShellCommand::UpdateScene { surface, mut scene } => {
+                let active_compose = self.inline_chat.compose_for(surface).cloned();
+                sync_scene_inline_chat(&mut scene, active_compose);
+
+                if let Some(entry) = self.entry_mut(surface) {
+                    if entry.scene != *scene {
+                        entry.scene = *scene;
+                        if let Some(mapped) = &mut entry.mapped {
+                            mapped.needs_redraw = true;
+                        }
+                    }
+                }
+            }
+            ShellCommand::AttachGuest {
+                mut scene,
+                logical_size,
+                position,
+                dock_mode,
+            } => {
+                self.guest_dock_mode = dock_mode;
+                let (gw, gh) = logical_size
+                    .map(|(w, h)| (w.max(1), h.max(1)))
+                    .unwrap_or((self.main.logical_width, self.main.logical_height));
+
+                let initial_pos = position
+                    .or_else(|| {
+                        let effective_mode = if dock_mode == GuestDockMode::Free {
+                            GuestDockMode::Beside
+                        } else {
+                            dock_mode
+                        };
+                        guest_dock_position(
+                            effective_mode,
+                            self.main.position,
+                            (self.main.logical_width, self.main.logical_height),
+                            (gw, gh),
+                            self.output_logical_size,
+                        )
+                    })
+                    .unwrap_or((
+                        self.main.position.0.saturating_sub(gw as i32 + 12),
+                        self.main.position.1,
+                    ));
+                let clamped_pos = self.clamp_to_known_output(initial_pos, (gw, gh));
+
+                let (_, guest_layer) = layers_for_visit_stack(
+                    dock_mode,
+                    self.main_priority_on_top,
+                    self.always_on_top,
+                    self.yield_on_fullscreen,
+                );
+
+                sync_scene_inline_chat(
+                    &mut scene,
+                    self.inline_chat.compose_for(SurfaceId::VisitGuest).cloned(),
+                );
+
+                if let Some(existing) = &mut self.guest {
+                    let size_changed =
+                        existing.logical_width != gw || existing.logical_height != gh;
+                    if existing.scene != *scene {
+                        existing.scene = *scene;
+                        if let Some(mapped) = &mut existing.mapped {
+                            mapped.needs_redraw = true;
+                        }
+                    }
+                    existing.visible = true;
+                    if size_changed {
+                        self.resize_surface(SurfaceId::VisitGuest, gw, gh);
+                    }
+                    self.apply_surface_position(SurfaceId::VisitGuest, clamped_pos, false);
+                    self.map_surface(SurfaceId::VisitGuest);
+                } else {
+                    self.guest = Some(SurfaceEntry {
+                        scene: *scene,
+                        logical_width: gw,
+                        logical_height: gh,
+                        position: clamped_pos,
+                        needs_origin_recovery: false,
+                        layer: guest_layer,
+                        visible: true,
+                        last_hit_mask: Vec::new(),
+                        mapped: None,
+                    });
+                    self.map_surface(SurfaceId::VisitGuest);
+                }
+                self.refresh_layer_policy();
+            }
+            ShellCommand::DetachGuest => {
+                self.unmap_surface(SurfaceId::VisitGuest);
+                self.guest = None;
+                self.refresh_layer_policy();
+            }
+            ShellCommand::SetSurfaceVisible { surface, visible } => {
+                if let Some(entry) = self.entry_mut(surface) {
+                    if entry.visible == visible {
+                        return;
+                    }
+                    entry.visible = visible;
+                } else {
+                    return;
+                }
+
+                if visible {
+                    self.map_surface(surface);
+                } else {
+                    self.unmap_surface(surface);
+                }
+            }
+            ShellCommand::SetLayer { surface, layer } => {
+                self.apply_surface_layer(surface, layer);
+            }
+            ShellCommand::ApplyLayerPolicy {
+                always_on_top,
+                yield_on_fullscreen,
+                dock_mode,
+                main_priority_on_top,
+            } => {
+                self.always_on_top = always_on_top;
+                self.yield_on_fullscreen = yield_on_fullscreen;
+                self.main_priority_on_top = main_priority_on_top;
+                if let Some(mode) = dock_mode {
+                    self.guest_dock_mode = mode;
+                }
+                self.refresh_layer_policy();
+                self.sync_docked_guest_position();
+            }
+            ShellCommand::SetPosition { surface, x, y } => {
+                self.apply_surface_position(surface, (x, y), false);
+            }
+            ShellCommand::SetLogicalSize {
+                surface,
+                width,
+                height,
+            } => {
+                self.resize_surface(surface, width.max(1), height.max(1));
+            }
+            ShellCommand::SetClickThroughLocked { locked } => {
+                if self.click_through_locked == locked {
+                    return;
+                }
+                self.click_through_locked = locked;
+                for id in [SurfaceId::Main, SurfaceId::VisitGuest] {
+                    if self.sync_surface_input_region(id) {
+                        if let Some(mapped) = self.entry(id).and_then(|e| e.mapped.as_ref()) {
+                            if mapped.configured {
+                                mapped.wl_surface().commit();
+                            }
+                        }
+                    }
+                }
+            }
+            ShellCommand::SetInlineChat { surface, active } => {
+                self.set_inline_chat(surface, active, true);
+            }
+            ShellCommand::RequestRedraw { surface } => {
+                if let Some(mapped) = self.entry_mut(surface).and_then(|e| e.mapped.as_mut()) {
+                    mapped.needs_redraw = true;
+                }
+            }
+            ShellCommand::Shutdown => {
+                self.should_exit = true;
+            }
+        }
+    }
+
+    fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {
+        let clamped_pos = {
+            let Some(entry) = self.entry(id) else {
+                return;
+            };
+            if entry.logical_width == width && entry.logical_height == height {
+                return;
+            }
+            self.clamp_to_known_output(entry.position, (width, height))
+        };
+
+        if let Some(entry) = self.entry_mut(id) {
+            entry.logical_width = width;
+            entry.logical_height = height;
+            entry.position = clamped_pos;
+            entry.last_hit_mask.clear();
+
+            if let Some(mapped) = &mut entry.mapped {
+                mapped.applied_input_region = None;
+                mapped.needs_redraw = true;
+                mapped.force_immediate_present = true;
+                match &mapped.role {
+                    SurfaceRole::Layer(ls) => {
+                        ls.set_size(width, height);
+                        ls.set_margin(clamped_pos.1, 0, 0, clamped_pos.0);
+                    }
+                    SurfaceRole::Toplevel(win) => {
+                        win.set_min_size(Some((width, height)));
+                        win.set_max_size(Some((width, height)));
+                        win.set_window_geometry(0, 0, width, height);
+                    }
+                }
+            }
+        }
+
+        if id == SurfaceId::Main {
+            self.sync_docked_guest_position();
+        }
+    }
+
+    /// Resolve queued left-click taps through `PetRenderer::hit_test` and present any dirty surfaces.
+    fn present_dirty_surfaces(
+        &mut self,
+        renderer: &mut dyn PetRenderer,
+    ) -> Result<(), WaylandError> {
+        while let Some(tap) = self.pending_taps.pop_front() {
+            if let Some(entry) = self.entry(tap.surface) {
+                let zone = renderer.hit_test(
+                    &entry.scene,
+                    tap.logical_x as f32,
+                    tap.logical_y as f32,
+                    entry.logical_width as f32,
+                    entry.logical_height as f32,
+                );
+                self.events.push_back(WaylandEvent::SurfaceClicked {
+                    surface: tap.surface,
+                    zone,
+                });
+            }
+        }
+
+        for id in [SurfaceId::Main, SurfaceId::VisitGuest] {
+            self.present_single_surface(id, renderer)?;
+        }
+        Ok(())
+    }
+
+    fn present_single_surface(
+        &mut self,
+        id: SurfaceId,
+        renderer: &mut dyn PetRenderer,
+    ) -> Result<(), WaylandError> {
+        let (logical_w, logical_h, scale_120, scene_clone) = {
+            let Some(entry) = self.entry(id) else {
+                return Ok(());
+            };
+            if !entry.visible {
+                return Ok(());
+            }
+            let Some(mapped) = &entry.mapped else {
+                return Ok(());
+            };
+            if !mapped.configured
+                || !mapped.needs_redraw
+                || (mapped.frame_callback_pending && !mapped.force_immediate_present)
+            {
+                return Ok(());
+            }
+            (
+                entry.logical_width.max(1),
+                entry.logical_height.max(1),
+                mapped.effective_scale_120(),
+                entry.scene.clone(),
+            )
+        };
+
+        let (phys_w, phys_h) = fractional_physical_size(logical_w, logical_h, scale_120);
+        let scale_factor = scale_factor_from_120(scale_120);
+        let frame = renderer.render_frame(&scene_clone, phys_w, phys_h, scale_factor);
+
+        if let Some(entry) = self.entry_mut(id) {
+            entry.last_hit_mask = frame.hit_mask;
+        }
+        self.sync_surface_input_region(id);
+
+        let qh = self.qh.clone();
+        let pool = &mut self.pool;
+        let entry = match id {
+            SurfaceId::Main => &mut self.main,
+            SurfaceId::VisitGuest => match self.guest.as_mut() {
+                Some(g) => g,
+                None => return Ok(()),
+            },
+        };
+        let Some(mapped) = entry.mapped.as_mut() else {
+            return Ok(());
+        };
+
+        // Drop stale-sized cached SHM buffers so SlotPool reclaims their slots immediately.
+        mapped
+            .buffers
+            .retain(|b| b.width == phys_w && b.height == phys_h);
+
+        let wl_surface = mapped.wl_surface().clone();
+        if let Some(free_idx) = mapped
+            .buffers
+            .iter()
+            .position(|b| pool.canvas(&b.buffer).is_some())
+        {
+            if let Some(canvas) = pool.canvas(&mapped.buffers[free_idx].buffer) {
+                copy_rgba_to_argb8888_le(frame.surface.as_bytes(), canvas);
+            }
+            let _ = mapped.buffers[free_idx].buffer.attach_to(&wl_surface);
+        } else {
+            let stride = (phys_w as i32) * 4;
+            let (buffer, canvas) = pool.create_buffer(
+                phys_w as i32,
+                phys_h as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            )?;
+            copy_rgba_to_argb8888_le(frame.surface.as_bytes(), canvas);
+            let _ = buffer.attach_to(&wl_surface);
+            mapped.buffers.push(CachedShmBuffer {
+                buffer,
+                width: phys_w,
+                height: phys_h,
+            });
+        }
+
+        if let Some(vp) = &mapped.viewport {
+            if wl_surface.version() >= 3 {
+                wl_surface.set_buffer_scale(1);
+            }
+            vp.set_destination(logical_w as i32, logical_h as i32);
+        } else if wl_surface.version() >= 3 {
+            wl_surface.set_buffer_scale(mapped.integer_scale.max(1));
+        }
+
+        if let SurfaceRole::Toplevel(win) = &mapped.role {
+            win.set_window_geometry(0, 0, logical_w, logical_h);
+        }
+
+        if wl_surface.version() >= 4 {
+            wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        } else {
+            wl_surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+
+        if !mapped.frame_callback_pending {
+            wl_surface.frame(&qh, wl_surface.clone());
+            mapped.frame_callback_pending = true;
+        }
+        mapped.needs_redraw = false;
+        mapped.force_immediate_present = false;
+
+        wl_surface.commit();
+        Ok(())
+    }
+
+    fn on_drag_compositor_ack(&mut self, surface: SurfaceId) {
+        if let Some(drag) = &mut self.active_drag {
+            if drag.surface == surface {
+                drag.session.on_compositor_ack();
+            }
+        }
+    }
+
+    fn handle_drag_motion(&mut self, pos: (f64, f64)) {
+        let Some(mut drag) = self.active_drag.take() else {
+            return;
+        };
+        let surface_id = drag.surface;
+
+        // Prioritize dragged cat in Free / CoType dual-cat stack.
+        let want_main_top = surface_id == SurfaceId::Main;
+        if self.guest.is_some()
+            && matches!(
+                self.guest_dock_mode,
+                GuestDockMode::Free | GuestDockMode::CoType
+            )
+            && self.main_priority_on_top != want_main_top
+        {
+            self.main_priority_on_top = want_main_top;
+            self.refresh_layer_policy();
+        }
+
+        let (win_w, win_h) = match self.entry(surface_id) {
+            Some(e) => (
+                f64::from(e.logical_width.max(1)),
+                f64::from(e.logical_height.max(1)),
+            ),
+            None => return,
+        };
+        let mon_size = self
+            .output_logical_size
+            .map(|(w, h)| (f64::from(w), f64::from(h)))
+            .unwrap_or((0.0, 0.0));
+
+        let step = drag.session.on_motion(
+            pos,
+            (win_w, win_h),
+            mon_size,
+            &mut self.grab_coordinate_mode,
+        );
+
+        if step.just_started_drag && self.overlay_mode == OverlayMode::GracefulFallback {
+            // Delegate interactive window drag directly to the compositor via `xdg_toplevel.move()`.
+            if let (Some(seat), Some(mapped)) = (
+                drag.seat.as_ref(),
+                self.entry(surface_id).and_then(|e| e.mapped.as_ref()),
+            ) {
+                if let SurfaceRole::Toplevel(win) = &mapped.role {
+                    win.move_(seat, drag.press_serial);
+                }
+            }
+            return;
+        }
+
+        if let Some(detected) = step.detected_mode {
+            tracing::info!("auto-probed Wayland Grab Coordinate Mode: {:?}", detected);
+            self.events
+                .push_back(WaylandEvent::GrabCoordinateModeDetected { mode: detected });
+        }
+
+        self.active_drag = Some(drag);
+
+        if step.just_started_drag {
+            self.sync_surface_input_region(surface_id);
+        }
+
+        if let Some(target) = step.new_margin {
+            self.set_layer_drag_margin(surface_id, target, step.request_compositor_ack);
+        }
+    }
+
+    fn set_layer_drag_margin(&mut self, id: SurfaceId, target: (i32, i32), request_sync_ack: bool) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.position = target;
+            entry.needs_origin_recovery = false;
+            if let Some(mapped) = &entry.mapped {
+                if let SurfaceRole::Layer(ls) = &mapped.role {
+                    ls.set_margin(target.1, 0, 0, target.0);
+                    ls.commit();
+                }
+            }
+        }
+        if request_sync_ack {
+            let _ = self
+                .conn
+                .display()
+                .sync(&self.qh, DragSyncData { surface: id });
+        }
+        if id == SurfaceId::Main {
+            self.sync_docked_guest_position();
+        }
+    }
+
+    fn handle_keyboard_press(&mut self, event: KeyEvent, is_repeat: bool) {
+        let Some(active_surface) = self.inline_chat.active_surface() else {
+            return;
+        };
+        if is_repeat
+            && matches!(
+                event.keysym,
+                Keysym::Escape | Keysym::Return | Keysym::KP_Enter
+            )
+        {
+            return;
+        }
+
+        let action =
+            self.inline_chat
+                .handle_key_press(event.keysym, event.utf8.as_deref(), self.modifiers);
+
+        match action {
+            InlineChatAction::Noop => {}
+            InlineChatAction::Updated => {
+                self.refresh_surface_inline_chat_scene(active_surface);
+                self.sync_text_input_for_surface(active_surface, ChangeCause::Other);
+            }
+            InlineChatAction::Submitted { surface, text } => {
+                self.text_input.disable();
+                self.set_surface_keyboard_interactivity(surface, false);
+                self.refresh_surface_inline_chat_scene(surface);
+                if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
+                    if mapped.configured {
+                        mapped.wl_surface().commit();
+                    }
+                }
+                self.events
+                    .push_back(WaylandEvent::InlineChatSubmitted { surface, text });
+                self.events
+                    .push_back(WaylandEvent::InlineChatClosed { surface });
+            }
+            InlineChatAction::Closed { surface } => {
+                self.text_input.disable();
+                self.set_surface_keyboard_interactivity(surface, false);
+                self.refresh_surface_inline_chat_scene(surface);
+                if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
+                    if mapped.configured {
+                        mapped.wl_surface().commit();
+                    }
+                }
+                self.events
+                    .push_back(WaylandEvent::InlineChatClosed { surface });
+            }
+        }
+    }
+}
+
+impl CompositorHandler for ShellState {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &WlSurface,
+        new_factor: i32,
+    ) {
+        let Some(id) = self.surface_id_for_wl(surface) else {
+            return;
+        };
+        if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.as_mut()) {
+            let clean = new_factor.max(1);
+            if mapped.integer_scale != clean {
+                mapped.integer_scale = clean;
+                if mapped.preferred_scale_120.is_none() || mapped.viewport.is_none() {
+                    mapped.needs_redraw = true;
+                    mapped.force_immediate_present = true;
+                }
+            }
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &WlSurface,
+        _new_transform: Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &WlSurface,
+        _time: u32,
+    ) {
+        let Some(id) = self.surface_id_for_wl(surface) else {
+            return;
+        };
+        if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.as_mut()) {
+            mapped.frame_callback_pending = false;
+        }
+        self.on_drag_compositor_ack(id);
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &WlSurface,
+        output: &WlOutput,
+    ) {
+        self.refresh_output_bounds(Some(output));
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &WlSurface,
+        _output: &WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for ShellState {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
+        self.refresh_output_bounds(Some(&output));
+    }
+
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
+        self.refresh_output_bounds(Some(&output));
+    }
+
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: WlOutput) {
+        self.refresh_output_bounds(None);
+    }
+}
+
+impl ShmHandler for ShellState {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl LayerShellHandler for ShellState {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        let Some(id) = self.surface_id_for_layer(layer) else {
+            return;
+        };
+        self.events
+            .push_back(WaylandEvent::SurfaceClosed { surface: id });
+        if id == SurfaceId::Main {
+            self.should_exit = true;
+        } else {
+            self.unmap_surface(SurfaceId::VisitGuest);
+            self.guest = None;
+            self.refresh_layer_policy();
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let Some(id) = self.surface_id_for_layer(layer) else {
+            return;
+        };
+        if let Some(entry) = self.entry_mut(id) {
+            if configure.new_size.0 > 0 && configure.new_size.1 > 0 {
+                entry.logical_width = configure.new_size.0;
+                entry.logical_height = configure.new_size.1;
+            }
+            if let Some(mapped) = &mut entry.mapped {
+                mapped.configured = true;
+                mapped.needs_redraw = true;
+                mapped.force_immediate_present = true;
+            }
+        }
+    }
+}
+
+impl WindowHandler for ShellState {
+    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
+        let Some(id) = self.surface_id_for_window(window) else {
+            return;
+        };
+        self.events
+            .push_back(WaylandEvent::SurfaceClosed { surface: id });
+        if id == SurfaceId::Main {
+            self.should_exit = true;
+        } else {
+            self.unmap_surface(SurfaceId::VisitGuest);
+            self.guest = None;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        window: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        let Some(id) = self.surface_id_for_window(window) else {
+            return;
+        };
+        if let Some(entry) = self.entry_mut(id) {
+            if let (Some(w), Some(h)) = configure.new_size {
+                entry.logical_width = w.get();
+                entry.logical_height = h.get();
+            }
+            if let Some(mapped) = &mut entry.mapped {
+                mapped.configured = true;
+                mapped.needs_redraw = true;
+                mapped.force_immediate_present = true;
+            }
+        }
+    }
+}
+
+impl ActivationHandler for ShellState {
+    type RequestData = RequestData;
+
+    fn new_token(&mut self, token: String, data: &Self::RequestData) {
+        if let (Some(activation), Some(surface)) = (&self.xdg_activation, &data.surface) {
+            activation.activate::<Self>(surface, token);
+        }
+    }
+}
+
+impl SeatHandler for ShellState {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        self.text_input.ensure_for_seat(&seat, qh);
+    }
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
+    ) {
+        self.text_input.ensure_for_seat(&seat, qh);
+
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            let kbd = self
+                .seat_state
+                .get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    self.loop_handle.clone(),
+                    Box::new(|state, _wl_kbd, event| {
+                        state.handle_keyboard_press(event, true);
+                    }),
+                )
+                .or_else(|_| self.seat_state.get_keyboard(qh, &seat, None));
+
+            if let Ok(keyboard) = kbd {
+                self.keyboard = Some(keyboard);
+            }
+        }
+
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(pointer);
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard {
+            if let Some(kbd) = self.keyboard.take() {
+                kbd.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {
+        self.text_input.release_seat_input();
+    }
+}
+
+impl KeyboardHandler for ShellState {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &WlKeyboard,
+        surface: &WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+        self.keyboard_focus_surface = self.surface_id_for_wl(surface);
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &WlKeyboard,
+        surface: &WlSurface,
+        _serial: u32,
+    ) {
+        if self.surface_id_for_wl(surface) == self.keyboard_focus_surface {
+            self.keyboard_focus_surface = None;
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_keyboard_press(event, false);
+    }
+
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &WlKeyboard,
+        _serial: u32,
+        modifiers: Modifiers,
+        _layout: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+}
+
+impl PointerHandler for ShellState {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        pointer: &WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let seat = pointer
+            .data::<smithay_client_toolkit::seat::pointer::PointerData>()
+            .map(|d| d.pointer_data().seat().clone());
+
+        for event in events {
+            let Some(surface_id) = self.surface_id_for_wl(&event.surface) else {
+                continue;
+            };
+
+            match event.kind {
+                PointerEventKind::Enter { .. } => {
+                    self.events.push_back(WaylandEvent::PointerMoved {
+                        surface: surface_id,
+                        logical_x: event.position.0,
+                        logical_y: event.position.1,
+                    });
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.events.push_back(WaylandEvent::PointerLeft {
+                        surface: surface_id,
+                    });
+                }
+                PointerEventKind::Motion { .. } => {
+                    self.events.push_back(WaylandEvent::PointerMoved {
+                        surface: surface_id,
+                        logical_x: event.position.0,
+                        logical_y: event.position.1,
+                    });
+                    if self
+                        .active_drag
+                        .as_ref()
+                        .is_some_and(|d| d.surface == surface_id)
+                    {
+                        self.handle_drag_motion(event.position);
+                    }
+                }
+                PointerEventKind::Press { button, serial, .. } => {
+                    if button == BTN_LEFT {
+                        let start_pos = self.entry(surface_id).map_or((0, 0), |e| e.position);
+                        self.active_drag = Some(ActiveDrag {
+                            surface: surface_id,
+                            seat: seat.clone(),
+                            press_serial: serial,
+                            session: LayerDragSession::new(start_pos, event.position),
+                        });
+                    } else if button == BTN_RIGHT {
+                        self.events.push_back(WaylandEvent::OpenPanelRequested {
+                            surface: surface_id,
+                        });
+                    }
+                }
+                PointerEventKind::Release { button, .. } => {
+                    if button == BTN_LEFT
+                        && self
+                            .active_drag
+                            .as_ref()
+                            .is_some_and(|d| d.surface == surface_id)
+                    {
+                        let drag = self.active_drag.take().expect("checked active_drag");
+                        if drag.session.crossed_threshold() {
+                            // Restore pixel-exact input region now that drag finished.
+                            if self.sync_surface_input_region(surface_id) {
+                                if let Some(mapped) =
+                                    self.entry(surface_id).and_then(|e| e.mapped.as_ref())
+                                {
+                                    if mapped.configured {
+                                        mapped.wl_surface().commit();
+                                    }
+                                }
+                            }
+                            if let Some(entry) = self.entry(surface_id) {
+                                self.events.push_back(WaylandEvent::SurfaceMoved {
+                                    surface: surface_id,
+                                    x: entry.position.0,
+                                    y: entry.position.1,
+                                });
+                            }
+                        } else {
+                            // < 6px tap: prioritize clicked cat in Free / CoType stack and queue hit-test.
+                            let want_main_top = surface_id == SurfaceId::Main;
+                            if self.guest.is_some()
+                                && matches!(
+                                    self.guest_dock_mode,
+                                    GuestDockMode::Free | GuestDockMode::CoType
+                                )
+                                && self.main_priority_on_top != want_main_top
+                            {
+                                self.main_priority_on_top = want_main_top;
+                                self.refresh_layer_policy();
+                            }
+                            self.pending_taps.push_back(PendingTap {
+                                surface: surface_id,
+                                logical_x: event.position.0,
+                                logical_y: event.position.1,
+                            });
+                        }
+                    }
+                }
+                PointerEventKind::Axis { .. } => {}
+            }
+        }
+    }
+}
+
+delegate_compositor!(ShellState);
+delegate_output!(ShellState);
+delegate_shm!(ShellState);
+delegate_seat!(ShellState);
+delegate_keyboard!(ShellState);
+delegate_pointer!(ShellState);
+delegate_layer!(ShellState);
+delegate_xdg_shell!(ShellState);
+delegate_xdg_window!(ShellState);
+delegate_activation!(ShellState);
+delegate_registry!(ShellState);
+
+impl ProvidesRegistryState for ShellState {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<WpViewporter, ()> for ShellState {
+    fn event(
+        _: &mut Self,
+        _: &WpViewporter,
+        _: wp_viewporter::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for ShellState {
+    fn event(
+        _: &mut Self,
+        _: &WpViewport,
+        _: wp_viewport::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for ShellState {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, SurfaceId> for ShellState {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface_id: &SurfaceId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let clean = scale.max(1);
+            if let Some(mapped) = state.entry_mut(*surface_id).and_then(|e| e.mapped.as_mut()) {
+                if mapped.preferred_scale_120 != Some(clean) {
+                    mapped.preferred_scale_120 = Some(clean);
+                    mapped.needs_redraw = true;
+                    mapped.force_immediate_present = true;
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for ShellState {
+    fn event(
+        _: &mut Self,
+        _: &ZwpTextInputManagerV3,
+        _: zwp_text_input_manager_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.text_input.on_enter(surface.clone());
+                if let Some(id) = state.surface_id_for_wl(&surface) {
+                    if state.inline_chat.is_active_on(id) {
+                        state.sync_text_input_for_surface(id, ChangeCause::Other);
+                    }
+                }
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let was_entered = state.text_input.on_leave(&surface);
+                if was_entered && state.inline_chat.clear_preedit_on_leave() {
+                    if let Some(active) = state.inline_chat.active_surface() {
+                        state.refresh_surface_inline_chat_scene(active);
+                    }
+                }
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .inline_chat
+                    .stage_preedit_string(text, cursor_begin, cursor_end);
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.inline_chat.stage_commit_string(text);
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state
+                    .inline_chat
+                    .stage_delete_surrounding_text(before_length, after_length);
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                let changed = state.inline_chat.apply_done();
+                if let Some(active) = state.inline_chat.active_surface() {
+                    if changed {
+                        state.refresh_surface_inline_chat_scene(active);
+                    }
+                    // Resend updated surrounding text & cursor rectangle when serial matches.
+                    if serial == state.text_input.commit_serial() {
+                        state.sync_text_input_for_surface(active, ChangeCause::InputMethod);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, DragSyncData> for ShellState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        data: &DragSyncData,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.on_drag_compositor_ack(data.surface);
+        }
+    }
+}
+
+/// High-level native Wayland shell driving `Main` and `VisitGuest` pet surfaces.
+pub struct WaylandShell {
+    event_loop: EventLoop<'static, ShellState>,
+    state: ShellState,
+    cmd_sender: ShellCommandSender,
+    waker: ShellWaker,
+    local_commands: VecDeque<ShellCommand>,
+}
+
+impl std::fmt::Debug for WaylandShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaylandShell")
+            .field("overlay_mode", &self.state.overlay_mode)
+            .field("grab_coordinate_mode", &self.state.grab_coordinate_mode)
+            .field("output_logical_size", &self.state.output_logical_size)
+            .field("guest_attached", &self.state.guest.is_some())
+            .field("should_exit", &self.state.should_exit)
+            .finish()
+    }
+}
+
+impl WaylandShell {
+    /// Connect to the Wayland compositor, detect `OverlaySurface` vs `GracefulFallback`,
+    /// bind fractional-scale / viewporter / `zwp_text_input_v3`, and map the `Main` pet surface.
+    pub fn connect(config: WaylandShellConfig) -> Result<Self, WaylandError> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, mut event_queue) = registry_queue_init(&conn)?;
+        let qh = event_queue.handle();
+
+        let event_loop: EventLoop<'static, ShellState> = EventLoop::try_new()?;
+        let loop_handle = event_loop.handle();
+
+        let (cmd_tx, cmd_rx) = channel::channel::<ShellCommand>();
+        loop_handle
+            .insert_source(cmd_rx, |evt, _metadata, state| {
+                if let ChannelEvent::Msg(cmd) = evt {
+                    state.apply_command(cmd);
+                }
+            })
+            .map_err(|e| WaylandError::InsertWaylandSource(e.to_string()))?;
+
+        let (ping, ping_source) = ping::make_ping().map_err(calloop::Error::IoError)?;
+        loop_handle
+            .insert_source(ping_source, |_evt, _metadata, _state| {})
+            .map_err(|e| WaylandError::InsertWaylandSource(e.to_string()))?;
+
+        let compositor = CompositorState::bind(&globals, &qh)?;
+        let shm = Shm::bind(&globals, &qh)?;
+        let pool = SlotPool::new(INITIAL_SHM_POOL_BYTES, &shm)?;
+
+        let layer_shell = if config.force_xdg_fallback {
+            None
+        } else {
+            LayerShell::bind(&globals, &qh).ok()
+        };
+
+        let (xdg_shell, overlay_mode, grab_coordinate_mode) = if layer_shell.is_some() {
+            (
+                None,
+                OverlayMode::OverlaySurface,
+                GrabCoordinateMode::Unprobed,
+            )
+        } else {
+            tracing::warn!(
+                "zwlr_layer_shell_v1 not advertised; activating xdg_toplevel Graceful Fallback"
+            );
+            let xdg = XdgShell::bind(&globals, &qh)?;
+            (
+                Some(xdg),
+                OverlayMode::GracefulFallback,
+                GrabCoordinateMode::CompositorToplevelMove,
+            )
+        };
+
+        let xdg_activation = ActivationState::bind(&globals, &qh).ok();
+        let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+        let fractional_scale_manager = globals
+            .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+        let text_input_manager = globals
+            .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+            .ok();
+
+        let (initial_pos, needs_origin_recovery) = match config.initial_position {
+            Some((x, y)) if !should_recover_origin(x, y) => ((x, y), false),
+            _ => ((0, 0), true),
+        };
+
+        let initial_layer = layer_for_pet(config.always_on_top, config.yield_on_fullscreen);
+
+        let mut state = ShellState {
+            conn: conn.clone(),
+            qh: qh.clone(),
+            loop_handle: loop_handle.clone(),
+            registry_state: RegistryState::new(&globals),
+            compositor,
+            output_state: OutputState::new(&globals, &qh),
+            seat_state: SeatState::new(&globals, &qh),
+            shm,
+            pool,
+            layer_shell,
+            xdg_shell,
+            xdg_activation,
+            viewporter,
+            fractional_scale_manager,
+            text_input: WaylandTextInput::new(text_input_manager),
+            keyboard: None,
+            keyboard_focus_surface: None,
+            modifiers: Modifiers::default(),
+            pointer: None,
+            overlay_mode,
+            grab_coordinate_mode,
+            output_logical_size: None,
+            default_bottom_right_padding: config.default_bottom_right_padding,
+            always_on_top: config.always_on_top,
+            yield_on_fullscreen: config.yield_on_fullscreen,
+            click_through_locked: config.click_through_locked,
+            guest_dock_mode: GuestDockMode::Beside,
+            main_priority_on_top: true,
+            main: SurfaceEntry {
+                scene: config.initial_main_scene,
+                logical_width: config.logical_width.max(1),
+                logical_height: config.logical_height.max(1),
+                position: initial_pos,
+                needs_origin_recovery,
+                layer: initial_layer,
+                visible: true,
+                last_hit_mask: Vec::new(),
+                mapped: None,
+            },
+            guest: None,
+            active_drag: None,
+            inline_chat: InlineChatController::new(),
+            pending_taps: VecDeque::new(),
+            events: VecDeque::new(),
+            should_exit: false,
+        };
+
+        state
+            .events
+            .push_back(WaylandEvent::ModeDetected { mode: overlay_mode });
+        if grab_coordinate_mode != GrabCoordinateMode::Unprobed {
+            state
+                .events
+                .push_back(WaylandEvent::GrabCoordinateModeDetected {
+                    mode: grab_coordinate_mode,
+                });
+        }
+
+        // First roundtrip populates OutputState logical bounds and SeatState capabilities
+        // BEFORE mapping Main so bottom-right placement applies on the very first commit!
+        event_queue.roundtrip(&mut state)?;
+        state.refresh_output_bounds(None);
+        for seat in state.seat_state.seats() {
+            state.text_input.ensure_for_seat(&seat, &qh);
+        }
+
+        state.map_surface(SurfaceId::Main);
+        // Second roundtrip receives initial LayerSurface/Window configure + preferred_scale_120.
+        event_queue.roundtrip(&mut state)?;
+
+        WaylandSource::new(conn, event_queue)
+            .insert(loop_handle)
+            .map_err(|e| WaylandError::InsertWaylandSource(e.to_string()))?;
+
+        Ok(Self {
+            event_loop,
+            state,
+            cmd_sender: ShellCommandSender { tx: cmd_tx },
+            waker: ShellWaker { ping },
+            local_commands: VecDeque::new(),
+        })
+    }
+
+    /// Clone a thread-safe `ShellCommandSender` that queues commands and wakes `step()`.
+    #[inline]
+    pub fn command_sender(&self) -> ShellCommandSender {
+        self.cmd_sender.clone()
+    }
+
+    /// Clone a thread-safe `ShellWaker` that interrupts a blocking `step()`.
+    #[inline]
+    pub fn waker(&self) -> ShellWaker {
+        self.waker.clone()
+    }
+
+    /// Underlying Wayland `Connection`.
+    #[inline]
+    pub fn connection(&self) -> &Connection {
+        &self.state.conn
+    }
+
+    /// Active Wayland presentation mode (`OverlaySurface` or `GracefulFallback`).
+    #[inline]
+    pub fn overlay_mode(&self) -> OverlayMode {
+        self.state.overlay_mode
+    }
+
+    /// Detected compositor `Grab Coordinate Mode`.
+    #[inline]
+    pub fn grab_coordinate_mode(&self) -> GrabCoordinateMode {
+        self.state.grab_coordinate_mode
+    }
+
+    /// Active output logical `(width, height)`, if advertised by the compositor.
+    #[inline]
+    pub fn output_logical_size(&self) -> Option<(u32, u32)> {
+        self.state.output_logical_size
+    }
+
+    /// Returns `true` when the compositor advertised `zwp_text_input_manager_v3`.
+    #[inline]
+    pub fn has_text_input_v3(&self) -> bool {
+        self.state.text_input.is_available()
+    }
+
+    /// Returns `true` when both `wp_fractional_scale_manager_v1` and `wp_viewporter` are active.
+    #[inline]
+    pub fn has_fractional_scale(&self) -> bool {
+        self.state.fractional_scale_manager.is_some() && self.state.viewporter.is_some()
+    }
+
+    /// Current logical `(x, y)` margins of `surface`.
+    #[inline]
+    pub fn surface_position(&self, surface: SurfaceId) -> Option<(i32, i32)> {
+        self.state.entry(surface).map(|e| e.position)
+    }
+
+    /// Current logical `(width, height)` of `surface`.
+    #[inline]
+    pub fn surface_logical_size(&self, surface: SurfaceId) -> Option<(u32, u32)> {
+        self.state
+            .entry(surface)
+            .map(|e| (e.logical_width, e.logical_height))
+    }
+
+    /// Returns `true` when `SurfaceId::VisitGuest` is currently attached.
+    #[inline]
+    pub fn is_guest_attached(&self) -> bool {
+        self.state.guest.is_some()
+    }
+
+    /// Returns `true` when inline chat is open on `surface`.
+    #[inline]
+    pub fn is_inline_chat_active(&self, surface: SurfaceId) -> bool {
+        self.state.inline_chat.is_active_on(surface)
+    }
+
+    /// Inspect the live `InlineChatCompose` buffer if inline chat is open on `surface`.
+    #[inline]
+    pub fn inline_chat_compose(&self, surface: SurfaceId) -> Option<&InlineChatCompose> {
+        self.state.inline_chat.compose_for(surface)
+    }
+
+    /// Returns `true` once shutdown has been requested or the primary surface closed.
+    #[inline]
+    pub fn should_exit(&self) -> bool {
+        self.state.should_exit
+    }
+
+    /// Queue a `ShellCommand` locally for execution at the start of the next `step()`.
+    pub fn enqueue_command(&mut self, command: ShellCommand) {
+        self.local_commands.push_back(command);
+    }
+
+    /// Queue a batch of `ShellCommand`s locally.
+    pub fn enqueue_commands(&mut self, commands: impl IntoIterator<Item = ShellCommand>) {
+        self.local_commands.extend(commands);
+    }
+
+    /// Pump one iteration of the Wayland + `calloop` event loop, render any dirty surfaces
+    /// via `renderer` (skipping clean/idle surfaces for ~0% idle CPU), flush the Wayland socket,
+    /// and return all emitted `WaylandEvent`s.
+    ///
+    /// - `timeout = Some(Duration::ZERO)`: non-blocking poll.
+    /// - `timeout = Some(d)`: wait up to `d` for Wayland / command-channel / waker activity.
+    /// - `timeout = None`: block until the next Wayland / command-channel / waker wakeup.
+    pub fn step(
+        &mut self,
+        renderer: &mut dyn PetRenderer,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<WaylandEvent>, WaylandError> {
+        while let Some(cmd) = self.local_commands.pop_front() {
+            self.state.apply_command(cmd);
+        }
+
+        // Present already-dirty surfaces before blocking if initial configure already arrived.
+        self.state.present_dirty_surfaces(renderer)?;
+        let _ = self.state.conn.flush();
+
+        self.event_loop.dispatch(timeout, &mut self.state)?;
+
+        while let Some(cmd) = self.local_commands.pop_front() {
+            self.state.apply_command(cmd);
+        }
+
+        self.state.present_dirty_surfaces(renderer)?;
+        let _ = self.state.conn.flush();
+
+        Ok(self.state.events.drain(..).collect())
+    }
+
+    /// Drive `WaylandShell` continuously at `frame_interval` until `should_exit()` becomes `true`
+    /// or `on_tick(shell, elapsed_dt, events)` returns `false`.
+    pub fn run<F>(
+        &mut self,
+        renderer: &mut dyn PetRenderer,
+        frame_interval: Duration,
+        mut on_tick: F,
+    ) -> Result<(), WaylandError>
+    where
+        F: FnMut(&mut Self, Duration, Vec<WaylandEvent>) -> bool,
+    {
+        let mut last_tick = Instant::now();
+        let initial_events = self.step(renderer, Some(Duration::ZERO))?;
+        if !on_tick(self, Duration::ZERO, initial_events) {
+            return Ok(());
+        }
+
+        while !self.should_exit() {
+            let events = self.step(renderer, Some(frame_interval))?;
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(last_tick);
+            last_tick = now;
+
+            if !on_tick(self, dt, events) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurocat_core::GuestPetState;
+
+    #[test]
+    fn shell_config_from_profile_recovers_zero_origin_and_scales_dimensions() {
+        let mut settings = ProfileSettings {
+            x: Some(0),
+            y: Some(0),
+            scale: 1.5,
+            always_on_top: true,
+            yield_on_fullscreen: true,
+            click_through_locked: true,
+            ..Default::default()
+        };
+        let scene = RenderScene::main(PetState::from_profile(&settings));
+        let cfg = WaylandShellConfig::from_profile(&settings, scene.clone());
+
+        assert_eq!(cfg.initial_position, None); // (0, 0) triggers automatic bottom-right recovery
+        assert_eq!(
+            (cfg.logical_width, cfg.logical_height),
+            scaled_logical_size(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT, 1.5)
+        );
+        assert!(cfg.always_on_top);
+        assert!(cfg.yield_on_fullscreen);
+        assert!(cfg.click_through_locked);
+
+        settings.x = Some(1280);
+        settings.y = Some(720);
+        let cfg_saved = WaylandShellConfig::from_profile(&settings, scene);
+        assert_eq!(cfg_saved.initial_position, Some((1280, 720)));
+    }
+
+    #[test]
+    fn sync_scene_inline_chat_injects_and_clears_on_main_and_guest_scenes() {
+        let compose = InlineChatCompose::new("你好", 6).with_preedit("ma", Some(2));
+
+        let mut main_scene = RenderScene::main(PetState::new("black"));
+        sync_scene_inline_chat(&mut main_scene, Some(compose.clone()));
+        match &main_scene {
+            RenderScene::Main(m) => assert_eq!(m.inline_chat.as_ref(), Some(&compose)),
+            RenderScene::Guest(_) => panic!("expected Main scene"),
+        }
+        sync_scene_inline_chat(&mut main_scene, None);
+        match &main_scene {
+            RenderScene::Main(m) => assert!(m.inline_chat.is_none()),
+            RenderScene::Guest(_) => panic!("expected Main scene"),
+        }
+
+        let mut guest_scene =
+            RenderScene::guest(GuestPetState::new("KC-7K9M3P2", "好友", "ragdoll", true));
+        sync_scene_inline_chat(&mut guest_scene, Some(compose.clone()));
+        match &guest_scene {
+            RenderScene::Guest(g) => assert_eq!(g.inline_chat.as_ref(), Some(&compose)),
+            RenderScene::Main(_) => panic!("expected Guest scene"),
+        }
+        sync_scene_inline_chat(&mut guest_scene, None);
+        match &guest_scene {
+            RenderScene::Guest(g) => assert!(g.inline_chat.is_none()),
+            RenderScene::Main(_) => panic!("expected Guest scene"),
+        }
+    }
+}
