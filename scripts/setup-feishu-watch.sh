@@ -222,7 +222,7 @@ CHECK_SCRIPT="${SCRIPT_DIR}/check-upstream.sh"
 
 # Safety guard: never allow setting secrets on the official upstream repo.
 if [[ "$TARGET_REPO" == "qianyiai/KuroCat" ]]; then
-  warn "拒绝操作官方上游仓库 qianyiai/KuroCat，请仅针对 Fork 仓库运行本向导。"
+  warn "拒绝操作官方上游仓库 qianyiai/KuroCat，请仅针对 kurocat-wayland 仓库运行本向导。"
   exit 1
 fi
 
@@ -249,7 +249,7 @@ _set_repo_secret() {
   return 1
 }
 
-banner "KuroCat Wayland · 飞书上游漂移监控配置向导"
+banner "KuroCat Wayland · 飞书上游监控 (Upstream Watch) 配置向导"
 
 # ── Stage 1: 环境与仓库检查 ──────────────────────────────────────────────
 stage "环境与目标仓库检查"
@@ -293,7 +293,7 @@ if command -v openssl >/dev/null 2>&1; then
 fi
 
 if [[ -x "$CHECK_SCRIPT" ]]; then
-  say "✓ 已找到漂移检查脚本：scripts/check-upstream.sh"
+  say "✓ 已找到上游监控脚本：scripts/check-upstream.sh"
 else
   warn "未找到可执行的 scripts/check-upstream.sh，请确认在完整仓库中运行本向导。"
 fi
@@ -303,11 +303,11 @@ pause "按 Enter 进入下一步（创建专用飞书自定义机器人）"
 # ── Stage 2: 创建专用飞书自定义机器人 ───────────────────────────────────
 stage "创建专用飞书自定义机器人"
 say "请为 KuroCat Wayland 创建一个【独立专用】的飞书群自定义机器人。"
-warn "切勿复用其他项目或工作群的飞书机器人，以免混杂上游漂移通知。"
+warn "切勿复用其他项目或工作群的飞书机器人，以免混杂上游监控通知。"
 say ""
 step "1. 在飞书客户端新建或打开一个仅用于维护 KuroCat Wayland 的通知群。"
 step "2. 进入 群设置 → 群机器人 → 添加机器人 → 自定义机器人。"
-step "3. 名称建议填写：KuroCat 上游漂移监控（可按需设置描述）。"
+step "3. 名称建议填写：KuroCat 上游监控（可按需设置描述）。"
 step "4. 安全设置建议选择其一："
 note "   • 推荐：【签名校验】— 复制生成的 Signing Secret（脚本会使用 HMAC-SHA256 自动签名）。"
 note "   • 备选：【自定义关键词】— 添加关键词 KuroCat（卡片标题固定包含 KuroCat）。"
