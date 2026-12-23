@@ -1,0 +1,182 @@
+name: Upstream Watch
+
+on:
+  schedule:
+    # Runs 4x daily in Asia/Shanghai: 08:00, 12:00, 18:00, 22:00
+    - cron: '0 0,4,10,14 * * *'
+  workflow_dispatch:
+    inputs:
+      force_notify:
+        description: 'Force sending a Feishu notification even when upstream SHA was already notified or has no drift'
+        type: boolean
+        default: false
+
+permissions:
+  # Minimal permission: this workflow never creates public GitHub Issues or modifies repo contents.
+  contents: read
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    name: Inspect Upstream Drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch official upstream
+        run: |
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream https://github.com/qianyiai/KuroCat.git
+          else
+            git remote add upstream https://github.com/qianyiai/KuroCat.git
+          fi
+          git fetch --no-tags upstream main
+
+      - name: Check deduplication token availability
+        id: config
+        env:
+          UPSTREAM_WATCH_TOKEN: ${{ secrets.UPSTREAM_WATCH_TOKEN }}
+          VAR_LAST_SHA: ${{ vars.UPSTREAM_LAST_NOTIFIED_SHA }}
+        run: |
+          if [[ -n "$UPSTREAM_WATCH_TOKEN" ]]; then
+            echo "has_watch_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_watch_token=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$VAR_LAST_SHA" ]]; then
+            echo "has_var_last_sha=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_var_last_sha=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore fallback dedup cache
+        id: cache_restore
+        if: steps.config.outputs.has_var_last_sha != 'true' && steps.config.outputs.has_watch_token != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .upstream-watch-state
+          key: upstream-watch-sha-
+          restore-keys: |
+            upstream-watch-sha-
+
+      - name: Inspect Upstream Drift and build report
+        id: drift
+        env:
+          VAR_LAST_SHA: ${{ vars.UPSTREAM_LAST_NOTIFIED_SHA }}
+          HAS_WATCH_TOKEN: ${{ steps.config.outputs.has_watch_token }}
+          FORCE_NOTIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_notify || false }}
+        run: |
+          CACHE_SHA=""
+          if [[ -z "$VAR_LAST_SHA" && "$HAS_WATCH_TOKEN" != "true" && -f .upstream-watch-state/last-notified-sha ]]; then
+            CACHE_SHA="$(tr -d '[:space:]' < .upstream-watch-state/last-notified-sha)"
+          fi
+
+          LAST_SHA="$VAR_LAST_SHA"
+          LAST_SOURCE="repo-variable"
+          if [[ -z "$LAST_SHA" && -n "$CACHE_SHA" ]]; then
+            LAST_SHA="$CACHE_SHA"
+            LAST_SOURCE="actions-cache"
+          elif [[ -z "$LAST_SHA" ]]; then
+            LAST_SOURCE="none"
+          fi
+
+          REPORT_MD="$RUNNER_TEMP/upstream-report.md"
+          CARD_JSON="$RUNNER_TEMP/upstream-card.json"
+          META_TXT="$RUNNER_TEMP/upstream-meta.txt"
+
+          bash scripts/check-upstream.sh \
+            --output "$REPORT_MD" \
+            --card-out "$CARD_JSON" \
+            --meta-out "$META_TXT" \
+            --last-notified-sha "$LAST_SHA"
+
+          cat "$REPORT_MD" >> "$GITHUB_STEP_SUMMARY"
+          cat "$META_TXT" >> "$GITHUB_OUTPUT"
+
+          UPSTREAM_SHA="$(awk -F= '$1=="upstream_sha"{print $2}' "$META_TXT")"
+          DRIFT_COUNT="$(awk -F= '$1=="drift_count"{print $2}' "$META_TXT")"
+
+          echo "last_notified_sha=$LAST_SHA" >> "$GITHUB_OUTPUT"
+          echo "last_notified_source=$LAST_SOURCE" >> "$GITHUB_OUTPUT"
+
+          SHOULD_NOTIFY="false"
+          SKIP_REASON=""
+          if [[ "$FORCE_NOTIFY" == "true" ]]; then
+            SHOULD_NOTIFY="true"
+          elif (( DRIFT_COUNT == 0 )); then
+            SKIP_REASON="无新增上游漂移 (Upstream Drift)，跳过飞书通知。"
+          elif [[ -n "$LAST_SHA" && "$LAST_SHA" == "$UPSTREAM_SHA" ]]; then
+            SKIP_REASON="上游 SHA (${UPSTREAM_SHA:0:7}) 已通过 ${LAST_SOURCE} 通知过，跳过重复通知。"
+          else
+            SHOULD_NOTIFY="true"
+          fi
+
+          echo "should_notify=$SHOULD_NOTIFY" >> "$GITHUB_OUTPUT"
+          if [[ -n "$SKIP_REASON" ]]; then
+            printf '\n> ℹ️ %s\n' "$SKIP_REASON" >> "$GITHUB_STEP_SUMMARY"
+            echo "$SKIP_REASON"
+          fi
+
+      - name: Send Feishu notification
+        id: notify
+        if: steps.drift.outputs.should_notify == 'true'
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+        run: |
+          if [[ -z "$FEISHU_WEBHOOK_URL" ]]; then
+            echo "::warning::FEISHU_WEBHOOK_URL secret is not configured; run scripts/setup-feishu-watch.sh to complete setup."
+            {
+              echo ""
+              echo "> ⚠️ 未配置 \`FEISHU_WEBHOOK_URL\` Secret，已跳过飞书推送。"
+              echo "> 请在本地运行 \`bash scripts/setup-feishu-watch.sh\` 完成专用飞书机器人配置。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "notified=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          bash scripts/check-upstream.sh \
+            --send-feishu-file "$RUNNER_TEMP/upstream-card.json"
+          echo "notified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Persist notified upstream SHA
+        id: persist
+        if: steps.notify.outputs.notified == 'true' && steps.drift.outputs.drift_count != '0'
+        env:
+          UPSTREAM_SHA: ${{ steps.drift.outputs.upstream_sha }}
+          UPSTREAM_WATCH_TOKEN: ${{ secrets.UPSTREAM_WATCH_TOKEN }}
+        run: |
+          # GitHub's automatic GITHUB_TOKEN cannot write repository variables (/actions/variables)
+          # even with `actions: write`. Use UPSTREAM_WATCH_TOKEN (fine-grained PAT with
+          # "Variables: Read and write") when available; otherwise fall back to actions/cache.
+          if [[ -n "$UPSTREAM_WATCH_TOKEN" ]]; then
+            GH_TOKEN="$UPSTREAM_WATCH_TOKEN" gh variable set UPSTREAM_LAST_NOTIFIED_SHA \
+              --repo "$GITHUB_REPOSITORY" \
+              --body "$UPSTREAM_SHA"
+            echo "Updated repository variable UPSTREAM_LAST_NOTIFIED_SHA=${UPSTREAM_SHA:0:7}."
+            echo "save_cache=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::UPSTREAM_WATCH_TOKEN is unset; GITHUB_TOKEN cannot write repo variables (even with actions: write). Falling back to actions/cache for deduplication."
+            mkdir -p .upstream-watch-state
+            printf '%s\n' "$UPSTREAM_SHA" > .upstream-watch-state/last-notified-sha
+            {
+              echo ""
+              echo "> ℹ️ 未配置 \`UPSTREAM_WATCH_TOKEN\` Secret：由于 \`GITHUB_TOKEN\` 无权写入仓库变量（即使声明 \`actions: write\`），已回退为 Actions Cache 保存去重 SHA（\`${UPSTREAM_SHA:0:7}\`）。"
+              echo "> 如需永久写入 \`UPSTREAM_LAST_NOTIFIED_SHA\` 仓库变量，请添加仅授予本仓库 **Variables: Read and write** 的 Fine-grained PAT 作为 \`UPSTREAM_WATCH_TOKEN\`。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "save_cache=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save fallback dedup cache
+        if: steps.persist.outputs.save_cache == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .upstream-watch-state
+          key: upstream-watch-sha-${{ steps.drift.outputs.upstream_sha }}-${{ github.run_id }}

@@ -1,0 +1,117 @@
+name: Wayland Bug Report
+description: Report a Linux Wayland issue in kurocat-wayland (compositor, scaling, Overlay Surface, Panel Window, input, or IME).
+title: "[Wayland]: "
+labels:
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a Wayland issue in **kurocat-wayland**!
+        Please file fork-specific Wayland / `gtk-layer-shell` bugs here — do not open them on upstream `qianyiai/KuroCat`.
+        请将分支特有的 Wayland / `gtk-layer-shell` 问题提交至本仓库，勿提交至上游 `qianyiai/KuroCat`。
+
+  - type: input
+    id: summary
+    attributes:
+      label: Summary / 问题摘要
+      description: One-sentence description of what went wrong.
+      placeholder: e.g. Overlay Surface does not anchor to bottom-right on fractional scale 1.5x
+    validations:
+      required: true
+
+  - type: dropdown
+    id: compositor
+    attributes:
+      label: Wayland Compositor / 合成器
+      options:
+        - Niri
+        - Hyprland
+        - Sway
+        - River
+        - LabWC
+        - KDE Plasma Wayland
+        - GNOME Wayland
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: compositor_version
+    attributes:
+      label: Compositor & Distro Version / 合成器与发行版版本
+      placeholder: e.g. niri 25.05 / Arch Linux
+    validations:
+      required: true
+
+  - type: textarea
+    id: session_type
+    attributes:
+      label: Session & Environment Variables / 会话与环境变量
+      description: Share `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`, and whether `KUROCAT_X11=1` (or `KUROCAT_WAYLAND` / `GDK_BACKEND`) was set.
+      placeholder: |
+        WAYLAND_DISPLAY=wayland-1
+        XDG_SESSION_TYPE=wayland
+        KUROCAT_X11=(unset)
+        GDK_BACKEND=(unset)
+        LC_CTYPE=en_US.UTF-8
+    validations:
+      required: true
+
+  - type: input
+    id: display_scale
+    attributes:
+      label: Monitor Resolution & Fractional Scale / 分辨率与分数缩放
+      placeholder: e.g. 2880x1800 @ 1.5x (or 3840x2160 @ 2.67x)
+    validations:
+      required: true
+
+  - type: input
+    id: package_versions
+    attributes:
+      label: Package Versions / 依赖与软件版本
+      description: Versions of `webkit2gtk-4.1`, `gtk-layer-shell` (or "not installed"), and `kurocat-wayland` commit/version.
+      placeholder: e.g. webkit2gtk-4.1 2.54.5, gtk-layer-shell 0.10.1, kurocat-wayland 5.2.7
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: affected_surface
+    attributes:
+      label: Affected Surface / 受影响界面
+      options:
+        - label: Overlay Surface (`main` pet canvas)
+        - label: Overlay Surface (`visit-guest` companion canvas)
+        - label: Panel Window (Settings / Wardrobe / Piano Hall / other utility window)
+        - label: Global input (`evdev`) or `fcitx5` IME
+        - label: System tray / startup / Graceful Fallback
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Reproduction Steps / 复现步骤
+      placeholder: |
+        1. Launch kurocat-wayland with ...
+        2. Drag / resize / open ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior / 预期与实际表现
+      placeholder: |
+        Expected:
+        Actual:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Terminal / stderr Logs / 终端日志
+      description: "Paste relevant stderr output, especially `[kurocat] linux display:` and `[kurocat] wayland layer-shell:` lines."
+      render: shell
+    validations:
+      required: false
