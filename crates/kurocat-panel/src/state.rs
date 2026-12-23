@@ -1,0 +1,1193 @@
+//! Pure, headless state and reducer (`PanelModel::update`) for the `--panel` `Panel Process`.
+//!
+//! Decouples all state transitions, clamping, `>= 4px` resize persistence thresholding,
+//! `menuPinned` focus-loss behavior, status banner synthesis, UID validation, and IPC
+//! command generation from `iced` windowing so every behavior is unit-tested headless.
+
+use kurocat_core::breeds::{all_breeds, canonical_breed_id};
+use kurocat_core::ipc::{
+    DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitSessionPhase,
+};
+use kurocat_core::profile::{
+    normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
+    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN,
+};
+use kurocat_core::state::GuestDockMode;
+
+use crate::ipc::{DoorPolicy, PanelToDaemon};
+
+/// Default logical width when `ProfileSettings.menu_width` has not been customized yet.
+pub const DEFAULT_PANEL_WIDTH: f64 = 410.0;
+
+/// Default logical height when `ProfileSettings.menu_height` has not been customized yet.
+pub const DEFAULT_PANEL_HEIGHT: f64 = 640.0;
+
+/// Minimum delta in logical pixels required before persisting a window resize over IPC.
+pub const RESIZE_PERSIST_THRESHOLD_PX: f64 = 4.0;
+
+/// Breakpoint below which UI rows switch to compact vertical/wrapped layout (`260..360` px).
+pub const COMPACT_LAYOUT_WIDTH_PX: f64 = 360.0;
+
+/// Maximum Unicode scalar count accepted from the quick chat box in one submission.
+pub const MAX_CHAT_INPUT_CHARS: usize = 64;
+
+/// Selectable dock modes shown in the Active Visit banner (`beside`, `free`, `stack`, `stack-host-top`).
+pub const PANEL_DOCK_MODES: [GuestDockMode; 4] = [
+    GuestDockMode::Beside,
+    GuestDockMode::Free,
+    GuestDockMode::Stack,
+    GuestDockMode::StackHostTop,
+];
+
+///Official unambiguous 31-character Visit UID alphabet (`visitTypes.ts`).
+const VISIT_UID_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const VISIT_UID_DIGITS: &[u8] = b"23456789";
+
+/// Clamp raw logical `(width, height)` into `260..=720` x `360..=1100`.
+pub fn clamp_panel_size(width: f64, height: f64) -> (f64, f64) {
+    let w = if width.is_finite() {
+        width.clamp(MENU_WIDTH_MIN, MENU_WIDTH_MAX)
+    } else {
+        DEFAULT_PANEL_WIDTH
+    };
+    let h = if height.is_finite() {
+        height.clamp(MENU_HEIGHT_MIN, MENU_HEIGHT_MAX)
+    } else {
+        DEFAULT_PANEL_HEIGHT
+    };
+    (w, h)
+}
+
+/// Resolve initial logical `(width, height)` from `DaemonSnapshot` settings, clamped to valid bounds.
+pub fn initial_panel_size(snapshot: &DaemonSnapshot) -> (f64, f64) {
+    let w = normalize_menu_width(snapshot.settings.menu_width).unwrap_or(DEFAULT_PANEL_WIDTH);
+    let h = normalize_menu_height(snapshot.settings.menu_height).unwrap_or(DEFAULT_PANEL_HEIGHT);
+    clamp_panel_size(w, h)
+}
+
+/// Normalize and validate a user-entered friend UID string.
+///
+/// Supports:
+/// - Official `KC-XXXXXXX` (7-char unambiguous alphabet) or bare `7K9M3P2` / `kc7k9m3p2`
+/// - Legacy `KC-DDDDDD` (6 digits) or bare `123456`
+/// - Canonical vanity UIDs (`3..=20` lowercase `[a-z0-9_-]`, starting with `[a-z0-9]`,
+///   not starting with `kc-` or `anon-`)
+pub fn normalize_friend_uid_input(raw: &str) -> Option<String> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+
+    let upper = compact.to_ascii_uppercase();
+    let is_7char = |b: &str| b.len() == 7 && b.bytes().all(|ch| VISIT_UID_ALPHABET.contains(&ch));
+    let is_6digit = |b: &str| b.len() == 6 && b.bytes().all(|ch| ch.is_ascii_digit());
+
+    if let Some(body) = upper.strip_prefix("KC-") {
+        if is_7char(body) || is_6digit(body) {
+            return Some(upper);
+        }
+        return None;
+    }
+
+    if let Some(rest) = upper.strip_prefix("KC") {
+        let body: String = rest.chars().filter(|c| *c != '-').collect();
+        if is_7char(&body) || is_6digit(&body) {
+            return Some(format!("KC-{body}"));
+        }
+    }
+
+    let no_dash: String = upper.chars().filter(|c| *c != '-').collect();
+    if is_6digit(&no_dash) {
+        return Some(format!("KC-{no_dash}"));
+    }
+    if is_7char(&no_dash)
+        && no_dash.bytes().any(|b| VISIT_UID_DIGITS.contains(&b))
+        && !compact.contains('_')
+    {
+        return Some(format!("KC-{no_dash}"));
+    }
+
+    let lower = compact.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if (3..=20).contains(&bytes.len())
+        && !lower.starts_with("kc-")
+        && !lower.starts_with("anon-")
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return Some(lower);
+    }
+
+    None
+}
+
+/// Top-level utility panel tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PanelTab {
+    #[default]
+    Settings,
+    Visit,
+}
+
+/// Active color scheme of the `Panel Process` UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PanelThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl PanelThemeMode {
+    /// Detect initial light/dark mode from environment hints, defaulting to `Dark`.
+    pub fn detect_from_env() -> Self {
+        if let Ok(explicit) = std::env::var("KUROCAT_PANEL_THEME") {
+            if explicit.trim().eq_ignore_ascii_case("light") {
+                return Self::Light;
+            }
+            if explicit.trim().eq_ignore_ascii_case("dark") {
+                return Self::Dark;
+            }
+        }
+        if let Ok(gtk_theme) = std::env::var("GTK_THEME") {
+            let lower = gtk_theme.to_ascii_lowercase();
+            if lower.contains("dark") {
+                return Self::Dark;
+            }
+            if lower.contains("light") {
+                return Self::Light;
+            }
+        }
+        if let Ok(colorfgbg) = std::env::var("COLORFGBG") {
+            if let Some(bg_part) = colorfgbg.rsplit(';').next() {
+                if let Ok(bg_code) = bg_part.trim().parse::<u8>() {
+                    if bg_code >= 7 && bg_code != 8 {
+                        return Self::Light;
+                    }
+                }
+            }
+        }
+        Self::Dark
+    }
+
+    /// Flip between `Dark` and `Light`.
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+}
+
+/// Visual severity of a status banner rendered at the top of the Settings tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerTone {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Semantic category of a Settings status banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBannerKind {
+    DaemonDisconnected,
+    GracefulFallback,
+    EvdevInputHint,
+    DaemonNotice,
+}
+
+/// Actionable diagnostic banner surfaced in the Settings tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBanner {
+    pub kind: StatusBannerKind,
+    pub tone: BannerTone,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Pure side-effect description returned by [`PanelModel::update`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelEffect {
+    /// Transmit a [`PanelToDaemon`] message over the Unix domain socket.
+    SendIpc(PanelToDaemon),
+    /// Write text (e.g. own Visit UID) to the Wayland system clipboard.
+    CopyToClipboard(String),
+    /// Close the window and exit the `--panel` child process cleanly.
+    ExitPanel,
+}
+
+/// UI, window, and IPC messages processed by [`PanelModel::update`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelMessage {
+    // Header controls
+    SelectTab(PanelTab),
+    TogglePinned,
+    SetPinned(bool),
+    ToggleTheme,
+
+    // Settings tab controls
+    SelectBreed(String),
+    ScaleChanged(f32),
+    OpacityChanged(f32),
+    ToggleAlwaysOnTop(bool),
+    ToggleYieldOnFullscreen(bool),
+    ToggleClickThroughLocked(bool),
+    ToggleWhiteKeyboard(bool),
+    ToggleSoundEnabled(bool),
+    ToggleTypingSound(bool),
+    ToggleSoundMuted(bool),
+    ToggleGuestTypingFeedback(bool),
+    TogglePaused(bool),
+    ResetPosition,
+
+    // Visit tab controls
+    ToggleVisitConnection,
+    CopyOwnUid,
+    SelectDoorPolicy(DoorPolicy),
+    FriendUidInputChanged(String),
+    SubmitAddFriend,
+    KnockFriend(String),
+    CancelOutgoingKnock,
+    ReplyIncomingKnock(bool),
+    RemoveFriend(String),
+    RefreshFriends,
+    SelectDockMode(GuestDockMode),
+    LeaveVisit,
+    ChatInputChanged(String),
+    SubmitChat,
+
+    // Window lifecycle events
+    WindowOpened { width: f32, height: f32 },
+    WindowResized { width: f32, height: f32 },
+    WindowFocused,
+    WindowUnfocused,
+    WindowCloseRequested,
+
+    // IPC events from daemon
+    IpcSnapshotReceived(Box<DaemonSnapshot>),
+    IpcCloseRequested,
+    IpcDisconnected,
+}
+
+/// Pure state container for the `--panel` `Panel Process`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelModel {
+    pub active_tab: PanelTab,
+    pub theme_mode: PanelThemeMode,
+    pub snapshot: DaemonSnapshot,
+    pub door_policy: DoorPolicy,
+    pub daemon_connected: bool,
+    pub live_window_size: (f64, f64),
+    pub last_persisted_size: (f64, f64),
+    pub has_focused: bool,
+    pub uid_copied_feedback: bool,
+    pub add_friend_uid_input: String,
+    pub add_friend_error: Option<String>,
+    pub chat_input: String,
+}
+
+impl Default for PanelModel {
+    fn default() -> Self {
+        Self::from_snapshot(DaemonSnapshot::default())
+    }
+}
+
+impl PanelModel {
+    /// Initialize a `PanelModel` from a [`DaemonSnapshot`] (focused=true by default for headless tests).
+    pub fn from_snapshot(mut snapshot: DaemonSnapshot) -> Self {
+        snapshot.settings.normalize();
+        let size = initial_panel_size(&snapshot);
+        let door_policy = DoorPolicy::from_settings(&snapshot.settings);
+        Self {
+            active_tab: PanelTab::Settings,
+            theme_mode: PanelThemeMode::Dark,
+            snapshot,
+            door_policy,
+            daemon_connected: true,
+            live_window_size: size,
+            last_persisted_size: size,
+            has_focused: true,
+            uid_copied_feedback: false,
+            add_friend_uid_input: String::new(),
+            add_friend_error: None,
+            chat_input: String::new(),
+        }
+    }
+
+    /// Configure initial window state for a newly spawned Wayland window (`has_focused = false`
+    /// until the compositor delivers the first `WindowFocused` event).
+    pub fn with_runtime_launch_defaults(mut self, theme_mode: PanelThemeMode) -> Self {
+        self.theme_mode = theme_mode;
+        self.has_focused = false;
+        self
+    }
+
+    /// Returns `true` when `menuPinned` is active (suppressing blur auto-hide).
+    pub fn is_pinned(&self) -> bool {
+        self.snapshot.settings.menu_pinned
+    }
+
+    /// Returns `true` when the live window width is narrow (`< 360` logical px).
+    pub fn is_compact_width(&self) -> bool {
+        self.live_window_size.0 < COMPACT_LAYOUT_WIDTH_PX
+    }
+
+    /// Canonical active breed ID resolved against `kurocat_core::breeds`.
+    pub fn active_breed_id(&self) -> &'static str {
+        canonical_breed_id(&self.snapshot.settings.cat_breed)
+    }
+
+    /// Returns `true` when an active Visit session with a guest/host peer is underway.
+    pub fn has_active_visit(&self) -> bool {
+        self.snapshot.visit.phase == VisitSessionPhase::Visiting
+            || self.snapshot.visit.active_guest_uid.is_some()
+    }
+
+    /// Build status banners for the Settings tab (**Graceful Fallback**, `evdev` permission denied,
+    /// daemon disconnect, and custom daemon status notices).
+    pub fn settings_status_banners(&self) -> Vec<StatusBanner> {
+        let mut banners = Vec::new();
+
+        if !self.daemon_connected {
+            banners.push(StatusBanner {
+                kind: StatusBannerKind::DaemonDisconnected,
+                tone: BannerTone::Error,
+                title: "守护进程已断开 · Daemon Disconnected".to_string(),
+                detail: "与 kurocat-wayland 后台进程的连接已关闭，设置变更将无法保存。请重新启动主程序。".to_string(),
+            });
+        }
+
+        if self.snapshot.overlay_mode == OverlayMode::GracefulFallback {
+            banners.push(StatusBanner {
+                kind: StatusBannerKind::GracefulFallback,
+                tone: BannerTone::Info,
+                title: "兼容顶层窗口模式 · Graceful Fallback (xdg_toplevel)".to_string(),
+                detail: "当前合成器未提供 zwlr_layer_shell_v1（如 GNOME Wayland），已自动切换至无边框透明 xdg_toplevel 窗口并启用原生窗口拖拽。".to_string(),
+            });
+        }
+
+        let notice_text = self
+            .snapshot
+            .status_notice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let notice_mentions_evdev = notice_text.is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("evdev")
+                || lower.contains("permission denied")
+                || lower.contains("/dev/input")
+                || lower.contains("input group")
+        });
+
+        let notice_duplicates_fallback = notice_text.is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            self.snapshot.overlay_mode == OverlayMode::GracefulFallback
+                && (lower.contains("graceful fallback") || lower.contains("xdg_toplevel"))
+        });
+
+        if !self.snapshot.global_input_active || notice_mentions_evdev {
+            let detail = match notice_text {
+                Some(n) if notice_mentions_evdev => n.to_string(),
+                _ => "未启用全局键鼠监听 (/dev/input/event* 权限不足或无可用设备)。可执行 `sudo usermod -aG input $USER` 后重新登录，或运行 `sudo setfacl -m u:$USER:r /dev/input/event*` 授权只读访问。".to_string(),
+            };
+            banners.push(StatusBanner {
+                kind: StatusBannerKind::EvdevInputHint,
+                tone: BannerTone::Warning,
+                title: "全局按键捕获受限 · Global Input (evdev) Inactive".to_string(),
+                detail,
+            });
+        }
+
+        if let Some(n) = notice_text {
+            if !notice_mentions_evdev && !notice_duplicates_fallback {
+                banners.push(StatusBanner {
+                    kind: StatusBannerKind::DaemonNotice,
+                    tone: BannerTone::Info,
+                    title: "运行状态提示 · Runtime Notice".to_string(),
+                    detail: n.to_string(),
+                });
+            }
+        }
+
+        banners
+    }
+
+    fn emit_ipc(&self, effects: &mut Vec<PanelEffect>, msg: PanelToDaemon) {
+        if self.daemon_connected {
+            effects.push(PanelEffect::SendIpc(msg));
+        }
+    }
+
+    fn emit_settings_update(&self, effects: &mut Vec<PanelEffect>) {
+        self.emit_ipc(
+            effects,
+            PanelToDaemon::Command(PanelCommand::UpdateSettings {
+                settings: Box::new(self.snapshot.settings.clone()),
+            }),
+        );
+    }
+
+    fn emit_sound_update(&self, effects: &mut Vec<PanelEffect>) {
+        let s = &self.snapshot.settings;
+        self.emit_ipc(
+            effects,
+            PanelToDaemon::Command(PanelCommand::SetSoundConfig {
+                sound_enabled: s.sound_enabled,
+                typing_sound_enabled: s.typing_sound_enabled,
+                idle_purr_enabled: s.idle_purr_enabled,
+                sound_muted: s.sound_muted,
+                sound_volume: s.sound_volume,
+            }),
+        );
+    }
+
+    /// Pure state transition function returning declarative [`PanelEffect`]s.
+    pub fn update(&mut self, message: PanelMessage) -> Vec<PanelEffect> {
+        let mut effects = Vec::new();
+
+        match message {
+            PanelMessage::SelectTab(tab) => {
+                self.active_tab = tab;
+                self.uid_copied_feedback = false;
+            }
+
+            PanelMessage::TogglePinned => {
+                let next = !self.snapshot.settings.menu_pinned;
+                return self.update(PanelMessage::SetPinned(next));
+            }
+
+            PanelMessage::SetPinned(pinned) => {
+                if self.snapshot.settings.menu_pinned != pinned {
+                    self.snapshot.settings.menu_pinned = pinned;
+                    self.emit_ipc(&mut effects, PanelToDaemon::SetPinned(pinned));
+                }
+            }
+
+            PanelMessage::ToggleTheme => {
+                self.theme_mode = self.theme_mode.toggled();
+            }
+
+            PanelMessage::SelectBreed(breed_id) => {
+                let canonical = if all_breeds().iter().any(|b| b.id == breed_id.trim()) {
+                    breed_id.trim().to_string()
+                } else {
+                    canonical_breed_id(&breed_id).to_string()
+                };
+                if self.snapshot.settings.cat_breed != canonical {
+                    self.snapshot.settings.cat_breed = canonical.clone();
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetBreed { breed: canonical }),
+                    );
+                }
+            }
+
+            PanelMessage::ScaleChanged(raw_scale) => {
+                let clamped = normalize_scale((f64::from(raw_scale) * 100.0).round() / 100.0);
+                if (self.snapshot.settings.scale - clamped).abs() >= 0.005 {
+                    self.snapshot.settings.scale = clamped;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetScale { scale: clamped }),
+                    );
+                }
+            }
+
+            PanelMessage::OpacityChanged(raw_opacity) => {
+                let clamped = normalize_opacity((f64::from(raw_opacity) * 100.0).round() / 100.0);
+                if (self.snapshot.settings.opacity - clamped).abs() >= 0.005 {
+                    self.snapshot.settings.opacity = clamped;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetOpacity { opacity: clamped }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleAlwaysOnTop(enabled) => {
+                if self.snapshot.settings.always_on_top != enabled {
+                    self.snapshot.settings.always_on_top = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleYieldOnFullscreen(enabled) => {
+                if self.snapshot.settings.yield_on_fullscreen != enabled {
+                    self.snapshot.settings.yield_on_fullscreen = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleClickThroughLocked(locked) => {
+                if self.snapshot.settings.click_through_locked != locked {
+                    self.snapshot.settings.click_through_locked = locked;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetClickThroughLocked { locked }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleWhiteKeyboard(white) => {
+                if self.snapshot.settings.white_keyboard != white {
+                    self.snapshot.settings.white_keyboard = white;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleSoundEnabled(enabled) => {
+                if self.snapshot.settings.sound_enabled != enabled {
+                    self.snapshot.settings.sound_enabled = enabled;
+                    self.emit_sound_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleTypingSound(enabled) => {
+                if self.snapshot.settings.typing_sound_enabled != enabled {
+                    self.snapshot.settings.typing_sound_enabled = enabled;
+                    self.emit_sound_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleSoundMuted(muted) => {
+                if self.snapshot.settings.sound_muted != muted {
+                    self.snapshot.settings.sound_muted = muted;
+                    self.emit_sound_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleGuestTypingFeedback(enabled) => {
+                if self.snapshot.settings.visit_guest_show_typing != enabled {
+                    self.snapshot.settings.visit_guest_show_typing = enabled;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetVisitGuestShowTyping { enabled }),
+                    );
+                }
+            }
+
+            PanelMessage::TogglePaused(paused) => {
+                if self.snapshot.paused != paused {
+                    self.snapshot.paused = paused;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetPaused { paused }),
+                    );
+                }
+            }
+
+            PanelMessage::ResetPosition => {
+                self.snapshot.settings.x = None;
+                self.snapshot.settings.y = None;
+                self.emit_ipc(&mut effects, PanelToDaemon::ResetPosition);
+            }
+
+            PanelMessage::ToggleVisitConnection => {
+                let cmd = match self.snapshot.visit.connection {
+                    VisitConnectionState::Offline => PanelCommand::VisitConnect,
+                    VisitConnectionState::Connecting
+                    | VisitConnectionState::Online
+                    | VisitConnectionState::Reconnecting => PanelCommand::VisitDisconnect,
+                };
+                self.emit_ipc(&mut effects, PanelToDaemon::Command(cmd));
+            }
+
+            PanelMessage::CopyOwnUid => {
+                let uid = self.snapshot.visit.my_uid.trim().to_string();
+                if !uid.is_empty() {
+                    self.uid_copied_feedback = true;
+                    effects.push(PanelEffect::CopyToClipboard(uid));
+                }
+            }
+
+            PanelMessage::SelectDoorPolicy(policy) => {
+                if self.door_policy != policy {
+                    self.door_policy = policy;
+                    policy.apply_to_settings(&mut self.snapshot.settings);
+                    self.emit_ipc(&mut effects, PanelToDaemon::SetDoorPolicy(policy));
+                }
+            }
+
+            PanelMessage::FriendUidInputChanged(value) => {
+                self.add_friend_uid_input = value;
+                self.add_friend_error = None;
+            }
+
+            PanelMessage::SubmitAddFriend => {
+                let raw = self.add_friend_uid_input.trim();
+                if raw.is_empty() {
+                    return effects;
+                }
+                match normalize_friend_uid_input(raw) {
+                    Some(uid) => {
+                        if !self.snapshot.visit.my_uid.is_empty()
+                            && uid.eq_ignore_ascii_case(self.snapshot.visit.my_uid.trim())
+                        {
+                            self.add_friend_error =
+                                Some("不能添加自己的 UID · Cannot add your own UID".to_string());
+                            return effects;
+                        }
+                        self.add_friend_uid_input.clear();
+                        self.add_friend_error = None;
+                        self.emit_ipc(
+                            &mut effects,
+                            PanelToDaemon::Command(PanelCommand::VisitSaveFriend {
+                                uid,
+                                nick: None,
+                                remark: None,
+                            }),
+                        );
+                    }
+                    None => {
+                        self.add_friend_error =
+                            Some("UID 格式无效（如 KC-7K9M3P2）· Invalid UID format".to_string());
+                    }
+                }
+            }
+
+            PanelMessage::KnockFriend(target_uid) => {
+                let clean = target_uid.trim();
+                if !clean.is_empty() {
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::VisitKnock {
+                            target_uid: clean.to_string(),
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::CancelOutgoingKnock => {
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::VisitCancelKnock),
+                );
+            }
+
+            PanelMessage::ReplyIncomingKnock(accept) => {
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::VisitReplyKnock { accept }),
+                );
+            }
+
+            PanelMessage::RemoveFriend(uid) => {
+                let clean = uid.trim();
+                if !clean.is_empty() {
+                    self.snapshot.visit.friends.retain(|f| f.uid != clean);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::VisitRemoveFriend {
+                            uid: clean.to_string(),
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::RefreshFriends => {
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::VisitRefreshFriends),
+                );
+            }
+
+            PanelMessage::SelectDockMode(mode) => {
+                if self.snapshot.visit.dock_mode != mode {
+                    self.snapshot.visit.dock_mode = mode;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::VisitSetDockMode { mode }),
+                    );
+                }
+            }
+
+            PanelMessage::LeaveVisit => {
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::VisitLeave),
+                );
+            }
+
+            PanelMessage::ChatInputChanged(text) => {
+                self.chat_input = text;
+            }
+
+            PanelMessage::SubmitChat => {
+                let trimmed: String = self
+                    .chat_input
+                    .trim()
+                    .chars()
+                    .take(MAX_CHAT_INPUT_CHARS)
+                    .collect();
+                if !trimmed.is_empty() {
+                    self.chat_input.clear();
+                    self.emit_ipc(&mut effects, PanelToDaemon::send_chat(trimmed));
+                }
+            }
+
+            PanelMessage::WindowOpened { width, height } => {
+                let clamped = clamp_panel_size(f64::from(width), f64::from(height));
+                self.live_window_size = clamped;
+                self.last_persisted_size = clamped;
+            }
+
+            PanelMessage::WindowResized { width, height } => {
+                let (cw, ch) = clamp_panel_size(f64::from(width), f64::from(height));
+                self.live_window_size = (cw, ch);
+
+                let dw = (cw - self.last_persisted_size.0).abs();
+                let dh = (ch - self.last_persisted_size.1).abs();
+                if dw >= RESIZE_PERSIST_THRESHOLD_PX || dh >= RESIZE_PERSIST_THRESHOLD_PX {
+                    self.last_persisted_size = (cw, ch);
+                    self.snapshot.settings.menu_width = Some(cw);
+                    self.snapshot.settings.menu_height = Some(ch);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::PanelResized {
+                            width: cw,
+                            height: ch,
+                        },
+                    );
+                }
+            }
+
+            PanelMessage::WindowFocused => {
+                self.has_focused = true;
+            }
+
+            PanelMessage::WindowUnfocused => {
+                if self.has_focused && !self.snapshot.settings.menu_pinned {
+                    effects.push(PanelEffect::ExitPanel);
+                }
+            }
+
+            PanelMessage::WindowCloseRequested | PanelMessage::IpcCloseRequested => {
+                effects.push(PanelEffect::ExitPanel);
+            }
+
+            PanelMessage::IpcSnapshotReceived(mut incoming) => {
+                incoming.settings.normalize();
+                self.daemon_connected = true;
+                self.door_policy = DoorPolicy::from_settings(&incoming.settings);
+                if let (Some(w), Some(h)) =
+                    (incoming.settings.menu_width, incoming.settings.menu_height)
+                {
+                    self.last_persisted_size = clamp_panel_size(w, h);
+                }
+                self.snapshot = *incoming;
+            }
+
+            PanelMessage::IpcDisconnected => {
+                self.daemon_connected = false;
+            }
+        }
+
+        effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurocat_core::ipc::{VisitFriendSummary, VisitStatusSummary};
+
+    #[test]
+    fn tab_switching_and_pin_toggle_suppresses_blur_autohide() {
+        let mut model = PanelModel::default();
+        assert_eq!(model.active_tab, PanelTab::Settings);
+        assert!(!model.is_pinned());
+
+        // Switch to Visit tab
+        let effects = model.update(PanelMessage::SelectTab(PanelTab::Visit));
+        assert!(effects.is_empty());
+        assert_eq!(model.active_tab, PanelTab::Visit);
+
+        // Unpinned focus loss -> auto-exits panel
+        let blur_unpinned = model.update(PanelMessage::WindowUnfocused);
+        assert_eq!(blur_unpinned, vec![PanelEffect::ExitPanel]);
+
+        // Pin -> persists SetPinned(true) via IPC and suppresses blur auto-hide
+        let pin_effects = model.update(PanelMessage::TogglePinned);
+        assert!(model.is_pinned());
+        assert_eq!(
+            pin_effects,
+            vec![PanelEffect::SendIpc(PanelToDaemon::SetPinned(true))]
+        );
+
+        let blur_pinned = model.update(PanelMessage::WindowUnfocused);
+        assert!(blur_pinned.is_empty(), "pinned panel must not exit on blur");
+
+        // Explicit window close always exits even when pinned
+        let close_pinned = model.update(PanelMessage::WindowCloseRequested);
+        assert_eq!(close_pinned, vec![PanelEffect::ExitPanel]);
+    }
+
+    #[test]
+    fn resize_enforces_4px_threshold_and_clamps_to_260_720_by_360_1100() {
+        let mut model = PanelModel::default();
+        let _ = model.update(PanelMessage::WindowOpened {
+            width: 400.0,
+            height: 600.0,
+        });
+        assert_eq!(model.last_persisted_size, (400.0, 600.0));
+
+        // Sub-4px jitter (< 4px on both axes) -> updates live size, emits zero IPC traffic
+        let jitter_effects = model.update(PanelMessage::WindowResized {
+            width: 403.5,
+            height: 597.0,
+        });
+        assert!(jitter_effects.is_empty());
+        assert_eq!(model.live_window_size, (403.5, 597.0));
+        assert_eq!(model.last_persisted_size, (400.0, 600.0));
+
+        // Real resize >= 4px -> persists clamped size via IPC
+        let resize_effects = model.update(PanelMessage::WindowResized {
+            width: 404.0,
+            height: 600.0,
+        });
+        assert_eq!(
+            resize_effects,
+            vec![PanelEffect::SendIpc(PanelToDaemon::PanelResized {
+                width: 404.0,
+                height: 600.0,
+            })]
+        );
+        assert_eq!(model.snapshot.settings.menu_width, Some(404.0));
+
+        // Below minimum -> clamped to 260 x 360
+        let too_small = model.update(PanelMessage::WindowResized {
+            width: 180.0,
+            height: 240.0,
+        });
+        assert_eq!(
+            too_small,
+            vec![PanelEffect::SendIpc(PanelToDaemon::PanelResized {
+                width: 260.0,
+                height: 360.0,
+            })]
+        );
+        assert!(model.is_compact_width());
+
+        // Above maximum -> clamped to 720 x 1100
+        let too_large = model.update(PanelMessage::WindowResized {
+            width: 1200.0,
+            height: 1600.0,
+        });
+        assert_eq!(
+            too_large,
+            vec![PanelEffect::SendIpc(PanelToDaemon::PanelResized {
+                width: 720.0,
+                height: 1100.0,
+            })]
+        );
+        assert!(!model.is_compact_width());
+    }
+
+    #[test]
+    fn settings_controls_clamp_ranges_emit_commands_and_reset_position() {
+        let mut model = PanelModel::default();
+        model.snapshot.settings.x = Some(840);
+        model.snapshot.settings.y = Some(520);
+
+        // Breed selection
+        let breed_fx = model.update(PanelMessage::SelectBreed("ragdoll".to_string()));
+        assert_eq!(
+            breed_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetBreed {
+                    breed: "ragdoll".to_string()
+                }
+            ))]
+        );
+
+        // Scale & opacity clamping
+        let scale_fx = model.update(PanelMessage::ScaleChanged(9.0));
+        assert_eq!(
+            scale_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetScale { scale: 2.5 }
+            ))]
+        );
+        let opacity_fx = model.update(PanelMessage::OpacityChanged(0.05));
+        assert_eq!(
+            opacity_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetOpacity { opacity: 0.2 }
+            ))]
+        );
+
+        // Guest Typing Feedback toggle
+        let typing_fx = model.update(PanelMessage::ToggleGuestTypingFeedback(false));
+        assert_eq!(
+            typing_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetVisitGuestShowTyping { enabled: false }
+            ))]
+        );
+
+        // Sound toggles
+        let sound_fx = model.update(PanelMessage::ToggleTypingSound(true));
+        assert_eq!(
+            sound_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetSoundConfig {
+                    sound_enabled: true,
+                    typing_sound_enabled: true,
+                    idle_purr_enabled: false,
+                    sound_muted: false,
+                    sound_volume: 1.0,
+                }
+            ))]
+        );
+
+        // Reset position clears x/y and emits ResetPosition
+        let reset_fx = model.update(PanelMessage::ResetPosition);
+        assert_eq!(model.snapshot.settings.x, None);
+        assert_eq!(model.snapshot.settings.y, None);
+        assert_eq!(
+            reset_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::ResetPosition)]
+        );
+    }
+
+    #[test]
+    fn visit_controls_door_policy_friend_uid_dock_mode_and_chat_submission() {
+        let snap = DaemonSnapshot {
+            visit: VisitStatusSummary {
+                my_uid: "KC-7K9M3P2".to_string(),
+                my_nick: "小黑".to_string(),
+                connection: VisitConnectionState::Online,
+                phase: VisitSessionPhase::Visiting,
+                rtt_ms: Some(28),
+                online_count: 142,
+                active_guest_uid: Some("KC-9P4Q2W8".to_string()),
+                active_guest_nick: Some("布偶".to_string()),
+                friends: vec![VisitFriendSummary {
+                    uid: "KC-9P4Q2W8".to_string(),
+                    nick: "布偶".to_string(),
+                    remark: None,
+                    breed: Some("ragdoll".to_string()),
+                    online: true,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut model = PanelModel::from_snapshot(snap);
+
+        // Copy UID
+        assert_eq!(
+            model.update(PanelMessage::CopyOwnUid),
+            vec![PanelEffect::CopyToClipboard("KC-7K9M3P2".to_string())]
+        );
+        assert!(model.uid_copied_feedback);
+
+        // Door policy selection -> open / closed
+        assert_eq!(
+            model.update(PanelMessage::SelectDoorPolicy(DoorPolicy::Open)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::SetDoorPolicy(
+                DoorPolicy::Open
+            ))]
+        );
+        assert_eq!(
+            DoorPolicy::from_settings(&model.snapshot.settings),
+            DoorPolicy::Open
+        );
+
+        // Add Friend rejects own UID and invalid strings, normalizes compact KC UIDs
+        let _ = model.update(PanelMessage::FriendUidInputChanged("kc7k9m3p2".to_string()));
+        assert!(model.update(PanelMessage::SubmitAddFriend).is_empty());
+        assert!(model.add_friend_error.is_some());
+
+        let _ = model.update(PanelMessage::FriendUidInputChanged(" 9p4q2w8 ".to_string()));
+        let add_fx = model.update(PanelMessage::SubmitAddFriend);
+        assert!(model.add_friend_uid_input.is_empty());
+        assert!(model.add_friend_error.is_none());
+        assert_eq!(
+            add_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitSaveFriend {
+                    uid: "KC-9P4Q2W8".to_string(),
+                    nick: None,
+                    remark: None,
+                }
+            ))]
+        );
+
+        // Dock mode selection
+        assert_eq!(
+            model.update(PanelMessage::SelectDockMode(GuestDockMode::StackHostTop)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitSetDockMode {
+                    mode: GuestDockMode::StackHostTop
+                }
+            ))]
+        );
+
+        // Quick chat submission (Chinese fcitx5 text) trims & clears input; ignores empty
+        let _ = model.update(PanelMessage::ChatInputChanged("   ".to_string()));
+        assert!(model.update(PanelMessage::SubmitChat).is_empty());
+
+        let _ = model.update(PanelMessage::ChatInputChanged(
+            "  今天一起摸鱼敲代码呀！  ".to_string(),
+        ));
+        let chat_fx = model.update(PanelMessage::SubmitChat);
+        assert!(model.chat_input.is_empty());
+        assert_eq!(
+            chat_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitSendChat {
+                    text: "今天一起摸鱼敲代码呀！".to_string()
+                }
+            ))]
+        );
+    }
+
+    #[test]
+    fn snapshot_sync_preserves_in_progress_text_inputs_and_builds_status_banners() {
+        let mut model = PanelModel::default();
+        let _ = model.update(PanelMessage::ChatInputChanged("正在输入中文".to_string()));
+        let _ = model.update(PanelMessage::FriendUidInputChanged("KC-234".to_string()));
+
+        let mut incoming = DaemonSnapshot {
+            overlay_mode: OverlayMode::GracefulFallback,
+            global_input_active: false,
+            status_notice: Some(
+                "Cannot read /dev/input/event* (permission denied). Add user to input group."
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        DoorPolicy::Closed.apply_to_settings(&mut incoming.settings);
+
+        let fx = model.update(PanelMessage::IpcSnapshotReceived(Box::new(incoming)));
+        assert!(fx.is_empty());
+        assert_eq!(model.chat_input, "正在输入中文");
+        assert_eq!(model.add_friend_uid_input, "KC-234");
+        assert_eq!(model.door_policy, DoorPolicy::Closed);
+
+        let banners = model.settings_status_banners();
+        assert!(banners
+            .iter()
+            .any(|b| b.kind == StatusBannerKind::GracefulFallback));
+        assert!(banners
+            .iter()
+            .any(|b| b.kind == StatusBannerKind::EvdevInputHint
+                && b.detail.contains("permission denied")));
+
+        // Disconnect suppresses subsequent IPC sends cleanly without panicking
+        let _ = model.update(PanelMessage::IpcDisconnected);
+        assert!(!model.daemon_connected);
+        assert!(model
+            .settings_status_banners()
+            .iter()
+            .any(|b| b.kind == StatusBannerKind::DaemonDisconnected));
+        assert!(model.update(PanelMessage::ResetPosition).is_empty());
+    }
+
+    #[test]
+    fn remaining_toggles_visit_actions_and_wayland_initial_focus_guard_work() {
+        let mut model = PanelModel::default().with_runtime_launch_defaults(PanelThemeMode::Dark);
+        assert!(!model.has_focused);
+
+        // Pre-focus Wayland Unfocused configure must not prematurely exit on launch
+        assert!(model.update(PanelMessage::WindowUnfocused).is_empty());
+        let _ = model.update(PanelMessage::WindowFocused);
+        assert!(model.has_focused);
+        assert_eq!(
+            model.update(PanelMessage::WindowUnfocused),
+            vec![PanelEffect::ExitPanel]
+        );
+
+        // Theme toggle
+        let _ = model.update(PanelMessage::ToggleTheme);
+        assert_eq!(model.theme_mode, PanelThemeMode::Light);
+
+        // Window & keyboard toggles
+        assert_eq!(
+            model.update(PanelMessage::ToggleAlwaysOnTop(false)).len(),
+            1
+        );
+        assert!(!model.snapshot.settings.always_on_top);
+        assert_eq!(
+            model
+                .update(PanelMessage::ToggleYieldOnFullscreen(true))
+                .len(),
+            1
+        );
+        assert!(model.snapshot.settings.yield_on_fullscreen);
+        assert_eq!(
+            model.update(PanelMessage::ToggleClickThroughLocked(true)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetClickThroughLocked { locked: true }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::ToggleWhiteKeyboard(true)).len(),
+            1
+        );
+        assert!(model.snapshot.settings.white_keyboard);
+        assert_eq!(
+            model.update(PanelMessage::ToggleSoundEnabled(false)).len(),
+            1
+        );
+        assert_eq!(model.update(PanelMessage::ToggleSoundMuted(true)).len(), 1);
+        assert_eq!(
+            model.update(PanelMessage::TogglePaused(true)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetPaused { paused: true }
+            ))]
+        );
+
+        // Visit knock / reply / cancel / leave / refresh / remove / connect
+        assert_eq!(
+            model.update(PanelMessage::ToggleVisitConnection),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitConnect
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::KnockFriend("KC-9P4Q2W8".to_string())),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitKnock {
+                    target_uid: "KC-9P4Q2W8".to_string()
+                }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::CancelOutgoingKnock),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitCancelKnock
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::ReplyIncomingKnock(true)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitReplyKnock { accept: true }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::RemoveFriend("KC-9P4Q2W8".to_string())),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitRemoveFriend {
+                    uid: "KC-9P4Q2W8".to_string()
+                }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::RefreshFriends),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitRefreshFriends
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::LeaveVisit),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitLeave
+            ))]
+        );
+    }
+}
