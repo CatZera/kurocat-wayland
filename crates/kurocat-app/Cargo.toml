@@ -11,10 +11,21 @@ name = "kurocat-wayland"
 path = "src/main.rs"
 
 [dependencies]
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 kurocat-core.workspace = true
 kurocat-input.workspace = true
 kurocat-panel.workspace = true
 kurocat-render.workspace = true
 kurocat-visit.workspace = true
 kurocat-wayland.workspace = true
+libc = "0.2"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std"] }
+
+[dev-dependencies]
+tempfile.workspace = true

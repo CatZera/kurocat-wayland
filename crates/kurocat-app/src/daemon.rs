@@ -1,0 +1,2414 @@
+//! Resident daemon state coordinator (`DaemonCore`), `--panel` child process manager,
+//! signal handling, and Wayland + Tokio + `evdev` + D-Bus + IPC runtime orchestration.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kurocat_core::ipc::{
+    DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, VisitConnectionState,
+    VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+};
+use kurocat_core::profile::{
+    atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
+    load_or_create_client_uid_in, load_settings_or_default_in, normalize_menu_height,
+    normalize_menu_width, normalize_opacity, normalize_scale, normalize_sound_volume,
+    save_settings_in, ProfileSettings,
+};
+use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
+use kurocat_core::{breed_palette, PawSide, PetExpression};
+use kurocat_input::{
+    spawn_evdev_listener_with_callback, EvdevListenerConfig, GlobalInputEvent, InputAccessStatus,
+};
+use kurocat_panel::{default_socket_path, DoorPolicy, IpcError, PanelIpcServer, PanelToDaemon};
+use kurocat_render::{
+    GuestPetScene, HitZone, MainPetScene, RenderScene, TinySkia2dRenderer, DEFAULT_LOGICAL_HEIGHT,
+    DEFAULT_LOGICAL_WIDTH,
+};
+use kurocat_visit::{
+    is_valid_visit_uid, normalize_uid_input, sanitize_friend_uids, EndpointPolicy,
+    VisitCatAppearance, VisitClientConfig, VisitClientHandle, VisitCommand, VisitDoorPolicy,
+    VisitEvent, VisitHubMode, VisitIncomingKnock, VisitPetKind, VisitWireProp,
+    DEFAULT_VISIT_WS_URL,
+};
+use kurocat_wayland::{
+    default_bottom_right_logical, scaled_logical_size, should_recover_origin, ShellCommand,
+    ShellWaker, SurfaceId, WaylandError, WaylandEvent, WaylandShell, WaylandShellConfig,
+    DEFAULT_BOTTOM_RIGHT_PADDING,
+};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+use crate::audio::{AudioConfig, AudioEngine, SoundCue};
+use crate::tray::{TrayAction, TrayController, TrayState};
+
+/// Frame tick interval (~30 Hz) when driving procedural animations; `WaylandShell` automatically
+/// skips rasterization whenever surfaces are clean or occluded (`wl_surface.frame` throttle).
+const DAEMON_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Interval between polls of `EvdevListenerHandle::status()` to reflect live hotplug/ACL grants.
+const INPUT_STATUS_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Minimum cooldown (seconds) between outbound `v_key` typing frames during fast typing bursts.
+const OUTBOUND_KEY_PULSE_COOLDOWN_SECS: f32 = 0.035;
+
+/// `ProfileSettings.extra` keys storing local Visit metadata while preserving unknown fields.
+pub const EXTRA_KEY_VISIT_NICK: &str = "visitNick";
+pub const EXTRA_KEY_VISIT_FRIENDS: &str = "visitFriends";
+pub const EXTRA_KEY_VISIT_DOCK_MODE: &str = "visitGuestDockMode";
+pub const EXTRA_KEY_VISIT_PROP: &str = "visitGuestProp";
+pub const EXTRA_KEY_VISIT_TOKEN: &str = "visitToken";
+
+/// Top-level daemon startup or runtime error.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("Wayland connection / protocol error: {0}")]
+    Wayland(#[from] WaylandError),
+    #[error("failed to bind panel IPC socket: {0}")]
+    Ipc(#[from] IpcError),
+    #[error("failed to initialize Tokio async runtime: {0}")]
+    Runtime(#[from] io::Error),
+}
+
+/// Declarative side effects emitted by [`DaemonCore`] state transitions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DaemonEffect {
+    Shell(Box<ShellCommand>),
+    Visit(Box<VisitCommand>),
+    PlaySound(SoundCue),
+    SyncAudioConfig(AudioConfig),
+    SetPauseHotkey(String),
+    SetExpressionHotkeys(bool),
+    SaveSettings,
+    SaveClientUid(String),
+    BroadcastSnapshot,
+    OpenPanel,
+    Shutdown,
+}
+
+impl DaemonEffect {
+    #[inline]
+    pub fn shell(cmd: ShellCommand) -> Self {
+        Self::Shell(Box::new(cmd))
+    }
+
+    #[inline]
+    pub fn visit(cmd: VisitCommand) -> Self {
+        Self::Visit(Box::new(cmd))
+    }
+}
+
+#[inline]
+pub fn door_policy_to_wire(policy: DoorPolicy) -> VisitDoorPolicy {
+    match policy {
+        DoorPolicy::Open => VisitDoorPolicy::All,
+        DoorPolicy::Friends => VisitDoorPolicy::Friends,
+        DoorPolicy::Closed => VisitDoorPolicy::Dnd,
+    }
+}
+
+/// Map a logical XKB `key_id` + hand classification into official 4-zone (`0..=3`) `v_key` pulse.
+#[inline]
+pub fn classify_visit_key_zone(key_id: &str, is_left_hand: bool) -> u8 {
+    match key_id {
+        "tab" | "caps" | "shift" | "ctrl" | "alt" | "super" | "esc" | "grave" => 0,
+        "enter" | "backspace" | "delete" | "space" | "up" | "down" | "left" | "right" => 3,
+        _ if is_left_hand => 1,
+        _ => 2,
+    }
+}
+
+fn map_expression_slot(slot: u8) -> Option<PetExpression> {
+    match slot {
+        0 => Some(PetExpression::Neutral),
+        1 => Some(PetExpression::Happy),
+        2 => Some(PetExpression::Squint),
+        3 => Some(PetExpression::Surprised),
+        4 => Some(PetExpression::Sleepy),
+        5 => Some(PetExpression::Love),
+        6 => Some(PetExpression::Wink),
+        _ => None,
+    }
+}
+
+fn status_notice_for_input(status: &InputAccessStatus) -> Option<String> {
+    match status {
+        InputAccessStatus::Active { .. } => None,
+        InputAccessStatus::PermissionDenied { hint } => Some(hint.clone()),
+        InputAccessStatus::NoDevices => {
+            Some("No readable /dev/input/event* keyboard or pointer devices detected.".to_string())
+        }
+    }
+}
+
+fn load_friends_from_extra(settings: &ProfileSettings) -> Vec<VisitFriendSummary> {
+    let Some(arr) = settings
+        .extra
+        .get(EXTRA_KEY_VISIT_FRIENDS)
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<VisitFriendSummary> = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_uid = obj.get("uid").and_then(Value::as_str).unwrap_or("");
+        let uid = normalize_uid_input(raw_uid);
+        if uid.is_empty() || !is_valid_visit_uid(&uid) {
+            continue;
+        }
+        if out.iter().any(|f| f.uid.eq_ignore_ascii_case(&uid)) {
+            continue;
+        }
+        let nick = obj
+            .get("nick")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&uid)
+            .to_string();
+        let remark = obj
+            .get("remark")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let breed = obj
+            .get("breed")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(VisitFriendSummary {
+            uid,
+            nick,
+            remark,
+            breed,
+            online: false,
+        });
+    }
+    out
+}
+
+fn resolve_initial_visit_nick(settings: &ProfileSettings, pet: &PetState) -> String {
+    if let Some(saved) = settings
+        .extra
+        .get(EXTRA_KEY_VISIT_NICK)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return saved.chars().take(16).collect();
+    }
+    let main_scene = MainPetScene::from_profile(pet.clone(), settings);
+    if let Some(tag) = main_scene.name_tag {
+        return tag.chars().take(16).collect();
+    }
+    breed_palette(&settings.cat_breed).name_zh.to_string()
+}
+
+/// Pure, headless-testable daemon orchestrator state machine.
+#[derive(Debug, Clone)]
+pub struct DaemonCore {
+    pub settings: ProfileSettings,
+    pub pet: PetState,
+    pub guest: Option<GuestPetState>,
+    pub overlay_mode: OverlayMode,
+    pub grab_coordinate_mode: GrabCoordinateMode,
+    pub output_logical_size: Option<(u32, u32)>,
+    pub input_status: InputAccessStatus,
+    pub virtual_cursor: [f32; 2],
+    pub visit: VisitStatusSummary,
+    pub door_policy: DoorPolicy,
+    pub pending_incoming_knock: Option<VisitIncomingKnock>,
+    pub outgoing_knock_target: Option<String>,
+    key_pulse_cooldown_secs: f32,
+}
+
+impl DaemonCore {
+    /// Construct a fresh `DaemonCore` from loaded `ProfileSettings`, `.client-uid`, and `evdev` status.
+    pub fn new(
+        mut settings: ProfileSettings,
+        client_uid: String,
+        input_status: InputAccessStatus,
+    ) -> Self {
+        settings.normalize();
+        let pet = PetState::from_profile(&settings);
+        let door_policy = DoorPolicy::from_settings(&settings);
+        let my_nick = resolve_initial_visit_nick(&settings, &pet);
+        let dock_mode = settings
+            .extra
+            .get(EXTRA_KEY_VISIT_DOCK_MODE)
+            .and_then(Value::as_str)
+            .map(GuestDockMode::from_wire_str)
+            .unwrap_or(GuestDockMode::Beside);
+        let my_prop = settings
+            .extra
+            .get(EXTRA_KEY_VISIT_PROP)
+            .and_then(Value::as_str)
+            .map(CompanionProp::from_wire_str)
+            .unwrap_or(CompanionProp::Cushion);
+        let friends = load_friends_from_extra(&settings);
+
+        let visit = VisitStatusSummary {
+            my_uid: client_uid,
+            my_nick,
+            connection: VisitConnectionState::Offline,
+            phase: VisitSessionPhase::Idle,
+            rtt_ms: None,
+            online_count: 1,
+            active_guest_uid: None,
+            active_guest_nick: None,
+            active_guest_breed: None,
+            dock_mode,
+            my_prop,
+            guest_prop: CompanionProp::Cushion,
+            incoming_knock_from: None,
+            friends,
+            notice: None,
+        };
+
+        Self {
+            settings,
+            pet,
+            guest: None,
+            overlay_mode: OverlayMode::OverlaySurface,
+            grab_coordinate_mode: GrabCoordinateMode::Unprobed,
+            output_logical_size: None,
+            input_status,
+            virtual_cursor: [0.5, 0.5],
+            visit,
+            door_policy,
+            pending_incoming_knock: None,
+            outgoing_knock_target: None,
+            key_pulse_cooldown_secs: 0.0,
+        }
+    }
+
+    /// Build the live [`DaemonSnapshot`] pushed to connected `--panel` clients.
+    pub fn snapshot(&self) -> DaemonSnapshot {
+        DaemonSnapshot {
+            settings: self.settings.clone(),
+            paused: self.pet.paused,
+            overlay_mode: self.overlay_mode,
+            grab_coordinate_mode: self.grab_coordinate_mode,
+            global_input_active: self.input_status.is_active(),
+            status_notice: status_notice_for_input(&self.input_status),
+            visit: self.visit.clone(),
+        }
+    }
+
+    /// Build the initial [`RenderScene`] for `SurfaceId::Main`.
+    pub fn build_main_scene(&self) -> RenderScene {
+        RenderScene::main_with_profile(self.pet.clone(), &self.settings)
+    }
+
+    /// Build the [`RenderScene`] for `SurfaceId::VisitGuest`.
+    pub fn build_guest_scene(&self, guest: &GuestPetState) -> RenderScene {
+        RenderScene::Guest(
+            GuestPetScene::new(guest.clone())
+                .with_opacity(self.pet.opacity)
+                .with_white_keyboard(self.settings.white_keyboard),
+        )
+    }
+
+    /// Build [`VisitClientConfig`] for `kurocat-visit` startup.
+    pub fn build_visit_client_config(&self, ws_url: &str) -> VisitClientConfig {
+        let token = self
+            .settings
+            .extra
+            .get(EXTRA_KEY_VISIT_TOKEN)
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let mut cfg = VisitClientConfig::new(
+            self.visit.my_uid.clone(),
+            self.visit.my_nick.clone(),
+            self.settings.cat_breed.clone(),
+        )
+        .with_ws_url(ws_url.to_string())
+        .with_endpoint_policy(EndpointPolicy::AllowLoopback)
+        .with_door_policy(door_policy_to_wire(self.door_policy), self.friend_uids());
+        cfg.token = token;
+        cfg
+    }
+
+    /// Update live `InputAccessStatus` (e.g. after hotplug rescan or live ACL grant).
+    pub fn sync_input_status(&mut self, next: InputAccessStatus) -> Vec<DaemonEffect> {
+        if self.input_status == next {
+            return Vec::new();
+        }
+        self.input_status = next;
+        vec![DaemonEffect::BroadcastSnapshot]
+    }
+
+    fn friend_uids(&self) -> Vec<String> {
+        sanitize_friend_uids(self.visit.friends.iter().map(|f| f.uid.as_str()))
+    }
+
+    fn local_visit_appearance(&self) -> VisitCatAppearance {
+        let name_tag = MainPetScene::from_profile(self.pet.clone(), &self.settings).name_tag;
+        VisitCatAppearance::from_breed(&self.settings.cat_breed, name_tag.as_deref())
+    }
+
+    fn update_main_scene_effect(&self) -> DaemonEffect {
+        DaemonEffect::shell(ShellCommand::UpdateScene {
+            surface: SurfaceId::Main,
+            scene: Box::new(self.build_main_scene()),
+        })
+    }
+
+    fn sync_friends_to_extra(&mut self) {
+        let serialized: Vec<Value> = self
+            .visit
+            .friends
+            .iter()
+            .map(|f| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("uid".to_string(), json!(f.uid));
+                obj.insert("nick".to_string(), json!(f.nick));
+                if let Some(remark) = &f.remark {
+                    obj.insert("remark".to_string(), json!(remark));
+                }
+                if let Some(breed) = &f.breed {
+                    obj.insert("breed".to_string(), json!(breed));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        self.settings.extra.insert(
+            EXTRA_KEY_VISIT_FRIENDS.to_string(),
+            Value::Array(serialized),
+        );
+    }
+
+    fn upsert_saved_friend(
+        &mut self,
+        raw_uid: &str,
+        nick: Option<String>,
+        remark: Option<String>,
+        breed: Option<String>,
+    ) -> Option<String> {
+        let clean_uid = normalize_uid_input(raw_uid);
+        if clean_uid.is_empty()
+            || !is_valid_visit_uid(&clean_uid)
+            || clean_uid.eq_ignore_ascii_case(&self.visit.my_uid)
+        {
+            return None;
+        }
+
+        let clean_nick = nick
+            .map(|s| s.trim().chars().take(16).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let clean_remark = remark
+            .map(|s| s.trim().chars().take(16).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let clean_breed = breed
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(existing) = self
+            .visit
+            .friends
+            .iter_mut()
+            .find(|f| f.uid.eq_ignore_ascii_case(&clean_uid))
+        {
+            if let Some(n) = clean_nick {
+                existing.nick = n;
+            }
+            if clean_remark.is_some() {
+                existing.remark = clean_remark;
+            }
+            if clean_breed.is_some() {
+                existing.breed = clean_breed;
+            }
+        } else {
+            self.visit.friends.push(VisitFriendSummary {
+                uid: clean_uid.clone(),
+                nick: clean_nick.unwrap_or_else(|| clean_uid.clone()),
+                remark: clean_remark,
+                breed: clean_breed,
+                online: false,
+            });
+        }
+
+        Some(clean_uid)
+    }
+
+    fn clear_active_guest_fields(&mut self) {
+        self.visit.active_guest_uid = None;
+        self.visit.active_guest_nick = None;
+        self.visit.active_guest_breed = None;
+    }
+
+    fn reset_position(&mut self) -> Vec<DaemonEffect> {
+        let mut effects = Vec::new();
+        self.settings.x = None;
+        self.settings.y = None;
+
+        if let Some((mon_w, mon_h)) = self.output_logical_size {
+            let (lw, lh) = scaled_logical_size(
+                DEFAULT_LOGICAL_WIDTH,
+                DEFAULT_LOGICAL_HEIGHT,
+                self.settings.scale,
+            );
+            let (bx, by) = default_bottom_right_logical(
+                lw,
+                lh,
+                mon_w,
+                mon_h,
+                DEFAULT_BOTTOM_RIGHT_PADDING.0,
+                DEFAULT_BOTTOM_RIGHT_PADDING.1,
+            );
+            effects.push(DaemonEffect::shell(ShellCommand::SetPosition {
+                surface: SurfaceId::Main,
+                x: bx,
+                y: by,
+            }));
+        }
+
+        effects.push(DaemonEffect::SaveSettings);
+        effects.push(DaemonEffect::BroadcastSnapshot);
+        effects
+    }
+
+    fn set_door_policy(&mut self, policy: DoorPolicy) -> Vec<DaemonEffect> {
+        self.door_policy = policy;
+        policy.apply_to_settings(&mut self.settings);
+        let mut effects = vec![
+            DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                policy: door_policy_to_wire(policy),
+                friend_uids: self.friend_uids(),
+            }),
+            DaemonEffect::SaveSettings,
+            DaemonEffect::BroadcastSnapshot,
+        ];
+        if policy != DoorPolicy::Closed && self.visit.connection == VisitConnectionState::Offline {
+            effects.push(DaemonEffect::visit(VisitCommand::Connect));
+        }
+        effects
+    }
+
+    fn submit_local_chat(&mut self, raw_text: &str) -> Vec<DaemonEffect> {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.pet.show_default_bubble(trimmed);
+        let mut effects = vec![
+            DaemonEffect::PlaySound(SoundCue::BubblePop),
+            self.update_main_scene_effect(),
+        ];
+        if self.visit.phase == VisitSessionPhase::Visiting {
+            effects.push(DaemonEffect::visit(VisitCommand::SendBubble {
+                text: trimmed.to_string(),
+                preset_id: None,
+            }));
+        }
+        effects
+    }
+
+    /// Advance host and guest animation timelines by `dt_secs`.
+    pub fn on_tick(&mut self, dt_secs: f32) -> Vec<DaemonEffect> {
+        if dt_secs.is_finite() && dt_secs > 0.0 {
+            self.key_pulse_cooldown_secs = (self.key_pulse_cooldown_secs - dt_secs).max(0.0);
+        }
+
+        let mut effects = Vec::with_capacity(2);
+        self.pet.tick(dt_secs);
+        effects.push(self.update_main_scene_effect());
+
+        if self.guest.is_some() {
+            if let Some(guest) = &mut self.guest {
+                guest.tick(dt_secs);
+            }
+            if let Some(guest_ref) = &self.guest {
+                let scene = self.build_guest_scene(guest_ref);
+                effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                    surface: SurfaceId::VisitGuest,
+                    scene: Box::new(scene),
+                }));
+            }
+        }
+
+        effects
+    }
+
+    /// Process a [`WaylandEvent`] emitted by [`WaylandShell`].
+    pub fn on_wayland_event(&mut self, event: WaylandEvent) -> Vec<DaemonEffect> {
+        let mut effects = Vec::new();
+
+        match event {
+            WaylandEvent::ModeDetected { mode } => {
+                if self.overlay_mode != mode {
+                    self.overlay_mode = mode;
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            WaylandEvent::GrabCoordinateModeDetected { mode } => {
+                if self.grab_coordinate_mode != mode {
+                    self.grab_coordinate_mode = mode;
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            WaylandEvent::OutputLogicalSizeChanged { width, height } => {
+                self.output_logical_size = Some((width, height));
+            }
+            WaylandEvent::SurfaceMoved {
+                surface: SurfaceId::Main,
+                x,
+                y,
+            } => {
+                if !should_recover_origin(x, y)
+                    && (self.settings.x, self.settings.y) != (Some(x), Some(y))
+                {
+                    self.settings.x = Some(x);
+                    self.settings.y = Some(y);
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            WaylandEvent::SurfaceMoved {
+                surface: SurfaceId::VisitGuest,
+                ..
+            } => {}
+            WaylandEvent::PointerMoved {
+                surface: SurfaceId::Main,
+                logical_x,
+                logical_y,
+            } => {
+                if !self.pet.paused {
+                    let (lw, lh) = scaled_logical_size(
+                        DEFAULT_LOGICAL_WIDTH,
+                        DEFAULT_LOGICAL_HEIGHT,
+                        self.settings.scale,
+                    );
+                    let nx = (logical_x as f32 / lw.max(1) as f32).clamp(0.0, 1.0);
+                    let ny = (logical_y as f32 / lh.max(1) as f32).clamp(0.0, 1.0);
+                    self.virtual_cursor = [nx, ny];
+                    self.pet.set_cursor_target(nx, ny);
+                }
+            }
+            WaylandEvent::PointerMoved {
+                surface: SurfaceId::VisitGuest,
+                ..
+            }
+            | WaylandEvent::PointerLeft { .. } => {}
+            WaylandEvent::SurfaceClicked {
+                surface: SurfaceId::Main,
+                zone,
+            } => match zone {
+                HitZone::Nose => {
+                    self.pet.trigger_nose_click();
+                    self.pet.set_timed_expression(PetExpression::Happy, 1.2);
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    effects.push(self.update_main_scene_effect());
+                }
+                HitZone::Tail => {
+                    self.pet.trigger_tail_click();
+                    self.pet.set_timed_expression(PetExpression::Surprised, 1.2);
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
+                    effects.push(self.update_main_scene_effect());
+                }
+                HitZone::Body => {
+                    self.pet.trigger_blink();
+                    self.pet.set_timed_expression(PetExpression::Happy, 1.0);
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    effects.push(self.update_main_scene_effect());
+                }
+                HitZone::Keyboard | HitZone::NameTag => {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
+                        surface: SurfaceId::Main,
+                        active: true,
+                    }));
+                }
+                HitZone::None => {}
+            },
+            WaylandEvent::SurfaceClicked {
+                surface: SurfaceId::VisitGuest,
+                zone,
+            } => match zone {
+                HitZone::Nose => {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                            kind: VisitPetKind::Chin,
+                        }));
+                    }
+                }
+                HitZone::Body => {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                            kind: VisitPetKind::Head,
+                        }));
+                    }
+                }
+                HitZone::Tail => {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                            kind: VisitPetKind::Chin,
+                        }));
+                    }
+                }
+                HitZone::Keyboard | HitZone::NameTag => {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
+                        surface: SurfaceId::Main,
+                        active: true,
+                    }));
+                }
+                HitZone::None => {}
+            },
+            WaylandEvent::OpenPanelRequested { .. } => {
+                effects.push(DaemonEffect::OpenPanel);
+            }
+            WaylandEvent::InlineChatSubmitted { text, .. } => {
+                effects.extend(self.submit_local_chat(&text));
+            }
+            WaylandEvent::InlineChatClosed { .. } => {}
+            WaylandEvent::SurfaceClosed {
+                surface: SurfaceId::Main,
+            } => {
+                effects.push(DaemonEffect::Shutdown);
+            }
+            WaylandEvent::SurfaceClosed {
+                surface: SurfaceId::VisitGuest,
+            } => {
+                self.guest = None;
+                self.clear_active_guest_fields();
+                if self.visit.phase == VisitSessionPhase::Visiting {
+                    self.visit.phase = VisitSessionPhase::Idle;
+                    effects.push(DaemonEffect::visit(VisitCommand::Leave));
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+        }
+
+        effects
+    }
+
+    /// Process a [`GlobalInputEvent`] from `kurocat-input` (`evdev` + `xkbcommon`).
+    pub fn on_input_event(&mut self, event: GlobalInputEvent) -> Vec<DaemonEffect> {
+        let mut effects = Vec::new();
+
+        match event {
+            GlobalInputEvent::PauseHotkeyTriggered => {
+                self.pet.toggle_paused();
+                effects.push(self.update_main_scene_effect());
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            GlobalInputEvent::ExpressionHotkeyTriggered(slot) => {
+                if let Some(expr) = map_expression_slot(slot) {
+                    self.pet.set_expression(expr);
+                    effects.push(self.update_main_scene_effect());
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            GlobalInputEvent::KeyDown {
+                key_id,
+                is_left_hand,
+            } => {
+                if !self.pet.paused {
+                    let trimmed = key_id.trim();
+                    let was_new = !trimmed.is_empty() && !self.pet.pressed_keys.contains(trimmed);
+                    let paw = if is_left_hand {
+                        PawSide::Left
+                    } else {
+                        PawSide::Right
+                    };
+                    self.pet.on_key_down(trimmed, Some(paw));
+
+                    if was_new {
+                        effects.push(DaemonEffect::PlaySound(SoundCue::TypingTap));
+                        if self.visit.phase == VisitSessionPhase::Visiting
+                            && self.key_pulse_cooldown_secs <= 0.0
+                        {
+                            self.key_pulse_cooldown_secs = OUTBOUND_KEY_PULSE_COOLDOWN_SECS;
+                            let zone = classify_visit_key_zone(trimmed, is_left_hand);
+                            effects.push(DaemonEffect::visit(VisitCommand::SendKeyPulse { zone }));
+                        }
+                        effects.push(self.update_main_scene_effect());
+                    }
+                }
+            }
+            GlobalInputEvent::KeyUp { key_id } => {
+                let had = self.pet.pressed_keys.contains(key_id.trim());
+                self.pet.on_key_up(&key_id);
+                if had {
+                    effects.push(self.update_main_scene_effect());
+                }
+            }
+            GlobalInputEvent::MouseMove { dx, dy } => {
+                if !self.pet.paused && dx.is_finite() && dy.is_finite() {
+                    let (mon_w, mon_h) = self.output_logical_size.unwrap_or((1920, 1080));
+                    let nx =
+                        (self.virtual_cursor[0] + dx / (mon_w.max(320) as f32)).clamp(0.0, 1.0);
+                    let ny =
+                        (self.virtual_cursor[1] + dy / (mon_h.max(240) as f32)).clamp(0.0, 1.0);
+                    self.virtual_cursor = [nx, ny];
+                    self.pet.set_cursor_target(nx, ny);
+                }
+            }
+            GlobalInputEvent::MouseButton { .. } => {}
+        }
+
+        effects
+    }
+
+    /// Process a [`TrayAction`] dispatched by the D-Bus StatusNotifierItem tray.
+    pub fn on_tray_action(&mut self, action: TrayAction) -> Vec<DaemonEffect> {
+        match action {
+            TrayAction::OpenPanel => vec![DaemonEffect::OpenPanel],
+            TrayAction::TogglePaused => self.on_panel_command(PanelCommand::SetPaused {
+                paused: !self.pet.paused,
+            }),
+            TrayAction::ToggleClickThroughLock => {
+                self.on_panel_command(PanelCommand::SetClickThroughLocked {
+                    locked: !self.settings.click_through_locked,
+                })
+            }
+            TrayAction::ToggleAlwaysOnTop => {
+                self.settings.always_on_top = !self.settings.always_on_top;
+                vec![
+                    DaemonEffect::shell(ShellCommand::ApplyLayerPolicy {
+                        always_on_top: self.settings.always_on_top,
+                        yield_on_fullscreen: self.settings.yield_on_fullscreen,
+                        dock_mode: Some(self.visit.dock_mode),
+                        main_priority_on_top: true,
+                    }),
+                    DaemonEffect::SaveSettings,
+                    DaemonEffect::BroadcastSnapshot,
+                ]
+            }
+            TrayAction::ResetPosition => self.reset_position(),
+            TrayAction::Quit => vec![DaemonEffect::Shutdown],
+        }
+    }
+
+    /// Process a raw [`PanelToDaemon`] IPC message from `PanelIpcServer`.
+    pub fn on_panel_message(&mut self, msg: PanelToDaemon) -> Vec<DaemonEffect> {
+        match msg {
+            PanelToDaemon::Command(cmd) => self.on_panel_command(cmd),
+            PanelToDaemon::RequestSnapshot => vec![DaemonEffect::BroadcastSnapshot],
+            PanelToDaemon::PanelResized { width, height } => {
+                self.on_panel_command(PanelCommand::SetMenuGeometry {
+                    width: Some(width),
+                    height: Some(height),
+                    pinned: self.settings.menu_pinned,
+                })
+            }
+            PanelToDaemon::SetPinned(pinned) => {
+                self.on_panel_command(PanelCommand::SetMenuGeometry {
+                    width: self.settings.menu_width,
+                    height: self.settings.menu_height,
+                    pinned,
+                })
+            }
+            PanelToDaemon::ResetPosition => self.reset_position(),
+            PanelToDaemon::SetDoorPolicy(policy) => self.set_door_policy(policy),
+        }
+    }
+
+    /// Process a [`PanelCommand`] from the `--panel` `Panel Process` or tray toggles.
+    pub fn on_panel_command(&mut self, cmd: PanelCommand) -> Vec<DaemonEffect> {
+        let mut effects = Vec::new();
+
+        match cmd {
+            PanelCommand::GetSnapshot => {
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::UpdateSettings { settings } => {
+                let mut next = (*settings).normalized();
+                // Preserve daemon-managed Visit metadata keys if omitted by caller while honoring
+                // all unknown Phase 2 fields and explicit extra mutations (such as visitDoorPolicy).
+                for key in [
+                    EXTRA_KEY_VISIT_FRIENDS,
+                    EXTRA_KEY_VISIT_NICK,
+                    EXTRA_KEY_VISIT_DOCK_MODE,
+                    EXTRA_KEY_VISIT_PROP,
+                    EXTRA_KEY_VISIT_TOKEN,
+                ] {
+                    if !next.extra.contains_key(key) {
+                        if let Some(existing) = self.settings.extra.get(key) {
+                            next.extra.insert(key.to_string(), existing.clone());
+                        }
+                    }
+                }
+
+                let prev = self.settings.clone();
+                let next_door_policy = DoorPolicy::from_settings(&next);
+                let position_was_reset = prev.x.is_some() && next.x.is_none() && next.y.is_none();
+
+                self.settings = next;
+                self.pet.apply_profile(&self.settings);
+
+                if (prev.scale - self.settings.scale).abs() > f64::EPSILON {
+                    let (lw, lh) = scaled_logical_size(
+                        DEFAULT_LOGICAL_WIDTH,
+                        DEFAULT_LOGICAL_HEIGHT,
+                        self.settings.scale,
+                    );
+                    effects.push(DaemonEffect::shell(ShellCommand::SetLogicalSize {
+                        surface: SurfaceId::Main,
+                        width: lw,
+                        height: lh,
+                    }));
+                    if self.guest.is_some() {
+                        effects.push(DaemonEffect::shell(ShellCommand::SetLogicalSize {
+                            surface: SurfaceId::VisitGuest,
+                            width: lw,
+                            height: lh,
+                        }));
+                    }
+                }
+
+                if position_was_reset {
+                    if let Some((mon_w, mon_h)) = self.output_logical_size {
+                        let (lw, lh) = scaled_logical_size(
+                            DEFAULT_LOGICAL_WIDTH,
+                            DEFAULT_LOGICAL_HEIGHT,
+                            self.settings.scale,
+                        );
+                        let (bx, by) = default_bottom_right_logical(
+                            lw,
+                            lh,
+                            mon_w,
+                            mon_h,
+                            DEFAULT_BOTTOM_RIGHT_PADDING.0,
+                            DEFAULT_BOTTOM_RIGHT_PADDING.1,
+                        );
+                        effects.push(DaemonEffect::shell(ShellCommand::SetPosition {
+                            surface: SurfaceId::Main,
+                            x: bx,
+                            y: by,
+                        }));
+                    }
+                } else if let (Some(nx), Some(ny)) = (self.settings.x, self.settings.y) {
+                    if (prev.x, prev.y) != (Some(nx), Some(ny)) && !should_recover_origin(nx, ny) {
+                        effects.push(DaemonEffect::shell(ShellCommand::SetPosition {
+                            surface: SurfaceId::Main,
+                            x: nx,
+                            y: ny,
+                        }));
+                    }
+                }
+
+                if prev.always_on_top != self.settings.always_on_top
+                    || prev.yield_on_fullscreen != self.settings.yield_on_fullscreen
+                {
+                    effects.push(DaemonEffect::shell(ShellCommand::ApplyLayerPolicy {
+                        always_on_top: self.settings.always_on_top,
+                        yield_on_fullscreen: self.settings.yield_on_fullscreen,
+                        dock_mode: Some(self.visit.dock_mode),
+                        main_priority_on_top: true,
+                    }));
+                }
+
+                if prev.click_through_locked != self.settings.click_through_locked {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetClickThroughLocked {
+                        locked: self.settings.click_through_locked,
+                    }));
+                }
+
+                if prev.pause_hotkey != self.settings.pause_hotkey {
+                    effects.push(DaemonEffect::SetPauseHotkey(
+                        self.settings.pause_hotkey.clone(),
+                    ));
+                }
+                if prev.expression_hotkeys != self.settings.expression_hotkeys {
+                    effects.push(DaemonEffect::SetExpressionHotkeys(
+                        self.settings.expression_hotkeys,
+                    ));
+                }
+
+                let next_audio = AudioConfig::from_profile(&self.settings);
+                if AudioConfig::from_profile(&prev) != next_audio {
+                    effects.push(DaemonEffect::SyncAudioConfig(next_audio));
+                }
+
+                if prev.visit_guest_show_typing != self.settings.visit_guest_show_typing {
+                    if let Some(guest) = &mut self.guest {
+                        guest.set_show_guest_typing(self.settings.visit_guest_show_typing);
+                    }
+                }
+
+                if prev.cat_breed != self.settings.cat_breed {
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateProfile {
+                        nick: self.visit.my_nick.clone(),
+                        breed: self.settings.cat_breed.clone(),
+                    }));
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
+                }
+
+                if next_door_policy != self.door_policy {
+                    self.door_policy = next_door_policy;
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                        policy: door_policy_to_wire(next_door_policy),
+                        friend_uids: self.friend_uids(),
+                    }));
+                }
+
+                effects.push(self.update_main_scene_effect());
+                if let Some(guest_ref) = &self.guest {
+                    let guest_scene = self.build_guest_scene(guest_ref);
+                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        scene: Box::new(guest_scene),
+                    }));
+                }
+                effects.push(DaemonEffect::SaveSettings);
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::SetBreed { breed } => {
+                let clean = breed.trim();
+                if !clean.is_empty() && self.settings.cat_breed != clean {
+                    self.settings.cat_breed = clean.to_string();
+                    self.pet.apply_profile(&self.settings);
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateProfile {
+                        nick: self.visit.my_nick.clone(),
+                        breed: self.settings.cat_breed.clone(),
+                    }));
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
+                    effects.push(self.update_main_scene_effect());
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetScale { scale } => {
+                let clamped = normalize_scale(scale);
+                if (self.settings.scale - clamped).abs() > f64::EPSILON {
+                    self.settings.scale = clamped;
+                    self.pet.apply_profile(&self.settings);
+                    let (lw, lh) =
+                        scaled_logical_size(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT, clamped);
+                    effects.push(DaemonEffect::shell(ShellCommand::SetLogicalSize {
+                        surface: SurfaceId::Main,
+                        width: lw,
+                        height: lh,
+                    }));
+                    if self.guest.is_some() {
+                        effects.push(DaemonEffect::shell(ShellCommand::SetLogicalSize {
+                            surface: SurfaceId::VisitGuest,
+                            width: lw,
+                            height: lh,
+                        }));
+                    }
+                    effects.push(self.update_main_scene_effect());
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetOpacity { opacity } => {
+                let clamped = normalize_opacity(opacity);
+                if (self.settings.opacity - clamped).abs() > f64::EPSILON {
+                    self.settings.opacity = clamped;
+                    self.pet.apply_profile(&self.settings);
+                    effects.push(self.update_main_scene_effect());
+                    if let Some(guest_ref) = &self.guest {
+                        let guest_scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(guest_scene),
+                        }));
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetPaused { paused } => {
+                if self.pet.paused != paused {
+                    self.pet.set_paused(paused);
+                    effects.push(self.update_main_scene_effect());
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetClickThroughLocked { locked } => {
+                if self.settings.click_through_locked != locked {
+                    self.settings.click_through_locked = locked;
+                    effects.push(DaemonEffect::shell(ShellCommand::SetClickThroughLocked {
+                        locked,
+                    }));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetSoundConfig {
+                sound_enabled,
+                typing_sound_enabled,
+                idle_purr_enabled,
+                sound_muted,
+                sound_volume,
+            } => {
+                self.settings.sound_enabled = sound_enabled;
+                self.settings.typing_sound_enabled = typing_sound_enabled;
+                self.settings.idle_purr_enabled = idle_purr_enabled;
+                self.settings.sound_muted = sound_muted;
+                self.settings.sound_volume = normalize_sound_volume(sound_volume);
+                effects.push(DaemonEffect::SyncAudioConfig(AudioConfig::from_profile(
+                    &self.settings,
+                )));
+                effects.push(DaemonEffect::SaveSettings);
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::SetPauseHotkey { hotkey } => {
+                let clean = hotkey.trim().to_string();
+                if self.settings.pause_hotkey != clean {
+                    self.settings.pause_hotkey = clean.clone();
+                    effects.push(DaemonEffect::SetPauseHotkey(clean));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetMenuGeometry {
+                width,
+                height,
+                pinned,
+            } => {
+                let next_w = width
+                    .and_then(|w| normalize_menu_width(Some(w)))
+                    .or(self.settings.menu_width);
+                let next_h = height
+                    .and_then(|h| normalize_menu_height(Some(h)))
+                    .or(self.settings.menu_height);
+                if self.settings.menu_width != next_w
+                    || self.settings.menu_height != next_h
+                    || self.settings.menu_pinned != pinned
+                {
+                    self.settings.menu_width = next_w;
+                    self.settings.menu_height = next_h;
+                    self.settings.menu_pinned = pinned;
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetVisitGuestShowTyping { enabled } => {
+                if self.settings.visit_guest_show_typing != enabled {
+                    self.settings.visit_guest_show_typing = enabled;
+                    if let Some(guest) = &mut self.guest {
+                        guest.set_show_guest_typing(enabled);
+                    }
+                    if let Some(guest_ref) = &self.guest {
+                        let scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(scene),
+                        }));
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetExpression { expression } => {
+                self.pet.set_expression(expression);
+                effects.push(self.update_main_scene_effect());
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::VisitConnect => {
+                effects.push(DaemonEffect::visit(VisitCommand::Connect));
+            }
+            PanelCommand::VisitDisconnect => {
+                if self.guest.take().is_some() {
+                    effects.push(DaemonEffect::shell(ShellCommand::DetachGuest));
+                }
+                self.clear_active_guest_fields();
+                self.pending_incoming_knock = None;
+                self.outgoing_knock_target = None;
+                self.visit.incoming_knock_from = None;
+                self.visit.phase = VisitSessionPhase::Idle;
+                effects.push(DaemonEffect::visit(VisitCommand::Disconnect));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::VisitUpdateNick { nick } => {
+                let clean: String = nick.trim().chars().take(16).collect();
+                if !clean.is_empty() && self.visit.my_nick != clean {
+                    self.visit.my_nick = clean.clone();
+                    self.settings
+                        .extra
+                        .insert(EXTRA_KEY_VISIT_NICK.to_string(), Value::String(clean));
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateProfile {
+                        nick: self.visit.my_nick.clone(),
+                        breed: self.settings.cat_breed.clone(),
+                    }));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitKnock { target_uid } => {
+                let clean_target = normalize_uid_input(&target_uid);
+                if !clean_target.is_empty() && is_valid_visit_uid(&clean_target) {
+                    if self.visit.connection == VisitConnectionState::Offline {
+                        effects.push(DaemonEffect::visit(VisitCommand::Connect));
+                    }
+                    self.outgoing_knock_target = Some(clean_target.clone());
+                    self.visit.phase = VisitSessionPhase::OutgoingKnock;
+                    self.visit.notice = Some(format!("正在敲 {clean_target} 的门…"));
+                    effects.push(DaemonEffect::visit(VisitCommand::Knock {
+                        target_uid: clean_target,
+                        mode: VisitHubMode::Desk,
+                        appearance: Some(self.local_visit_appearance()),
+                    }));
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitCancelKnock => {
+                if let Some(target_uid) = self.outgoing_knock_target.take() {
+                    effects.push(DaemonEffect::visit(VisitCommand::CancelKnock {
+                        target_uid,
+                    }));
+                }
+                if self.visit.phase == VisitSessionPhase::OutgoingKnock {
+                    self.visit.phase = VisitSessionPhase::Idle;
+                    self.visit.notice = None;
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::VisitReplyKnock { accept } => {
+                if let Some(knock) = self.pending_incoming_knock.take() {
+                    self.visit.incoming_knock_from = None;
+                    if !accept && self.visit.phase == VisitSessionPhase::IncomingKnock {
+                        self.visit.phase = VisitSessionPhase::Idle;
+                    }
+                    effects.push(DaemonEffect::visit(VisitCommand::ReplyKnock {
+                        from_uid: knock.from_uid,
+                        accept,
+                        mode: knock.mode,
+                    }));
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitLeave => {
+                if self.guest.take().is_some() {
+                    effects.push(DaemonEffect::shell(ShellCommand::DetachGuest));
+                }
+                self.clear_active_guest_fields();
+                self.visit.phase = VisitSessionPhase::Idle;
+                self.visit.notice = None;
+                effects.push(DaemonEffect::visit(VisitCommand::Leave));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::VisitSetDockMode { mode } => {
+                if self.visit.dock_mode != mode {
+                    self.visit.dock_mode = mode;
+                    if let Some(guest) = &mut self.guest {
+                        guest.dock_mode = mode;
+                    }
+                    self.settings.extra.insert(
+                        EXTRA_KEY_VISIT_DOCK_MODE.to_string(),
+                        Value::String(mode.as_wire_str().to_string()),
+                    );
+                    effects.push(DaemonEffect::shell(ShellCommand::ApplyLayerPolicy {
+                        always_on_top: self.settings.always_on_top,
+                        yield_on_fullscreen: self.settings.yield_on_fullscreen,
+                        dock_mode: Some(mode),
+                        main_priority_on_top: true,
+                    }));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitSetProp { prop } => {
+                if self.visit.my_prop != prop {
+                    self.visit.my_prop = prop;
+                    self.settings.extra.insert(
+                        EXTRA_KEY_VISIT_PROP.to_string(),
+                        Value::String(prop.as_wire_str().to_string()),
+                    );
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendProp {
+                            prop: VisitWireProp::from(prop),
+                            detach: false,
+                        }));
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitSendChat { text } => {
+                effects.extend(self.submit_local_chat(&text));
+            }
+            PanelCommand::VisitSaveFriend { uid, nick, remark } => {
+                if self.upsert_saved_friend(&uid, nick, remark, None).is_some() {
+                    self.sync_friends_to_extra();
+                    let friend_uids = self.friend_uids();
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                        policy: door_policy_to_wire(self.door_policy),
+                        friend_uids: friend_uids.clone(),
+                    }));
+                    if self.door_policy != DoorPolicy::Closed
+                        && self.visit.connection == VisitConnectionState::Offline
+                    {
+                        effects.push(DaemonEffect::visit(VisitCommand::Connect));
+                    }
+                    if !friend_uids.is_empty() {
+                        effects.push(DaemonEffect::visit(VisitCommand::CheckFriends {
+                            uids: friend_uids,
+                        }));
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitRemoveFriend { uid } => {
+                let clean_uid = normalize_uid_input(&uid);
+                let before = self.visit.friends.len();
+                self.visit
+                    .friends
+                    .retain(|f| !f.uid.eq_ignore_ascii_case(&clean_uid));
+                if self.visit.friends.len() != before {
+                    self.sync_friends_to_extra();
+                    effects.push(DaemonEffect::visit(VisitCommand::RemoveUidFriend {
+                        target_uid: clean_uid,
+                    }));
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                        policy: door_policy_to_wire(self.door_policy),
+                        friend_uids: self.friend_uids(),
+                    }));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::VisitRefreshFriends => {
+                let uids = self.friend_uids();
+                if !uids.is_empty() {
+                    effects.push(DaemonEffect::visit(VisitCommand::CheckFriends { uids }));
+                }
+            }
+            PanelCommand::QuitDaemon => {
+                effects.push(DaemonEffect::Shutdown);
+            }
+        }
+
+        effects
+    }
+
+    /// Process a [`VisitEvent`] received from `kurocat-visit` (`wss://*.kurocat.org`).
+    pub fn on_visit_event(&mut self, event: VisitEvent) -> Vec<DaemonEffect> {
+        let mut effects = Vec::new();
+
+        match event {
+            VisitEvent::ConnectionChanged {
+                state,
+                rtt_ms,
+                online_count,
+                ..
+            } => {
+                self.visit.connection = state;
+                self.visit.rtt_ms = rtt_ms;
+                self.visit.online_count = online_count;
+                if state == VisitConnectionState::Offline {
+                    self.pending_incoming_knock = None;
+                    self.outgoing_knock_target = None;
+                    self.visit.incoming_knock_from = None;
+                    if self.guest.take().is_some() {
+                        effects.push(DaemonEffect::shell(ShellCommand::DetachGuest));
+                    }
+                    self.clear_active_guest_fields();
+                    self.visit.phase = VisitSessionPhase::Idle;
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::Registered {
+                uid,
+                reassigned,
+                nick,
+                online_count,
+                ..
+            } => {
+                self.visit.my_uid = uid.clone();
+                self.visit.my_nick = nick;
+                self.visit.online_count = online_count;
+                self.visit.connection = VisitConnectionState::Online;
+                if reassigned {
+                    effects.push(DaemonEffect::SaveClientUid(uid));
+                }
+                let uids = self.friend_uids();
+                if !uids.is_empty() {
+                    effects.push(DaemonEffect::visit(VisitCommand::CheckFriends { uids }));
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::UidRenamed { uid, token } => {
+                self.visit.my_uid = uid.clone();
+                effects.push(DaemonEffect::SaveClientUid(uid));
+                if let Some(tok) = token {
+                    self.settings
+                        .extra
+                        .insert(EXTRA_KEY_VISIT_TOKEN.to_string(), Value::String(tok));
+                    effects.push(DaemonEffect::SaveSettings);
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::Pong { rtt_ms, .. } => {
+                if self.visit.rtt_ms != Some(rtt_ms) {
+                    self.visit.rtt_ms = Some(rtt_ms);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::FriendsStatus { friends } => {
+                let mut nick_persisted = false;
+                for item in &mut self.visit.friends {
+                    if let Some(status) = friends.get(&item.uid).or_else(|| {
+                        friends
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&item.uid))
+                            .map(|(_, v)| v)
+                    }) {
+                        item.online = status.online;
+                        if let Some(n) = status
+                            .nick
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if item.nick != n {
+                                item.nick = n.to_string();
+                                nick_persisted = true;
+                            }
+                        }
+                    }
+                }
+                if nick_persisted {
+                    self.sync_friends_to_extra();
+                    effects.push(DaemonEffect::SaveSettings);
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::IncomingKnock(knock) => {
+                let remark = self
+                    .visit
+                    .friends
+                    .iter()
+                    .find(|f| f.uid.eq_ignore_ascii_case(&knock.from_uid))
+                    .and_then(|f| f.remark.clone());
+                let who = remark.clone().unwrap_or_else(|| knock.from_nick.clone());
+                self.pending_incoming_knock = Some(knock.clone());
+                self.visit.phase = VisitSessionPhase::IncomingKnock;
+                self.visit.incoming_knock_from = Some(VisitFriendSummary {
+                    uid: knock.from_uid,
+                    nick: knock.from_nick,
+                    remark,
+                    breed: Some(knock.from_breed),
+                    online: true,
+                });
+                self.pet
+                    .show_default_bubble(format!("🔔 {who} 来敲门串门啦！"));
+                effects.push(DaemonEffect::PlaySound(SoundCue::KnockChime));
+                effects.push(self.update_main_scene_effect());
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::KnockSent {
+                target_uid,
+                target_nick,
+            } => {
+                self.outgoing_knock_target = Some(target_uid);
+                self.visit.phase = VisitSessionPhase::OutgoingKnock;
+                self.visit.notice = Some(format!("正在等待 {target_nick} 应门…"));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::KnockDeclined { target_nick, .. } => {
+                self.outgoing_knock_target = None;
+                if self.visit.phase == VisitSessionPhase::OutgoingKnock {
+                    self.visit.phase = VisitSessionPhase::Idle;
+                }
+                self.visit.notice = Some(format!("{target_nick} 暂时不方便接待"));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::KnockCancelled { from_uid, .. } => {
+                let matches_pending = self
+                    .pending_incoming_knock
+                    .as_ref()
+                    .is_some_and(|k| k.from_uid.eq_ignore_ascii_case(&from_uid));
+                if matches_pending {
+                    self.pending_incoming_knock = None;
+                    self.visit.incoming_knock_from = None;
+                    if self.visit.phase == VisitSessionPhase::IncomingKnock {
+                        self.visit.phase = VisitSessionPhase::Idle;
+                    }
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::RoomJoined {
+                room,
+                peer_appearance,
+            } => {
+                self.pending_incoming_knock = None;
+                self.outgoing_knock_target = None;
+                self.visit.incoming_knock_from = None;
+                self.visit.notice = None;
+
+                let guest_breed = peer_appearance
+                    .as_ref()
+                    .map(|a| a.skin.id.as_str())
+                    .unwrap_or(room.peer.breed.as_str());
+                let mut guest = GuestPetState::new(
+                    &room.peer.uid,
+                    &room.peer.nick,
+                    guest_breed,
+                    self.settings.visit_guest_show_typing,
+                );
+                guest.dock_mode = self.visit.dock_mode;
+                guest.set_prop(self.visit.guest_prop);
+
+                self.visit.phase = VisitSessionPhase::Visiting;
+                self.visit.active_guest_uid = Some(room.peer.uid);
+                self.visit.active_guest_nick = Some(room.peer.nick);
+                self.visit.active_guest_breed = Some(guest.breed.clone());
+
+                let guest_scene = self.build_guest_scene(&guest);
+                let logical_size = scaled_logical_size(
+                    DEFAULT_LOGICAL_WIDTH,
+                    DEFAULT_LOGICAL_HEIGHT,
+                    self.settings.scale,
+                );
+                self.guest = Some(guest);
+
+                effects.push(DaemonEffect::PlaySound(SoundCue::KnockChime));
+                effects.push(DaemonEffect::shell(ShellCommand::AttachGuest {
+                    scene: Box::new(guest_scene),
+                    logical_size: Some(logical_size),
+                    position: None,
+                    dock_mode: self.visit.dock_mode,
+                }));
+                effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                    appearance: self.local_visit_appearance(),
+                }));
+                effects.push(DaemonEffect::visit(VisitCommand::SendProp {
+                    prop: VisitWireProp::from(self.visit.my_prop),
+                    detach: false,
+                }));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::PeerProfile(peer) => {
+                if let Some(guest) = &mut self.guest {
+                    guest.nick = peer.nick.clone();
+                    guest.breed = peer.breed.clone();
+                }
+                if let Some(guest_ref) = &self.guest {
+                    self.visit.active_guest_nick = Some(peer.nick);
+                    self.visit.active_guest_breed = Some(peer.breed);
+                    let scene = self.build_guest_scene(guest_ref);
+                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        scene: Box::new(scene),
+                    }));
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::PeerLeft { nick, .. } => {
+                let had_guest = self.guest.take().is_some();
+                self.clear_active_guest_fields();
+                self.visit.phase = VisitSessionPhase::Idle;
+                self.visit.notice = Some(format!("{nick} 已离开串门"));
+                self.pet.show_default_bubble(format!("👋 {nick} 先走啦~"));
+                if had_guest {
+                    effects.push(DaemonEffect::shell(ShellCommand::DetachGuest));
+                }
+                effects.push(self.update_main_scene_effect());
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::RemoteKeyPulse { .. } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.on_remote_key_pulse();
+                }
+                if let Some(guest_ref) = &self.guest {
+                    let scene = self.build_guest_scene(guest_ref);
+                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        scene: Box::new(scene),
+                    }));
+                }
+            }
+            VisitEvent::RemoteSkin { appearance } => {
+                if let (Some(guest), Some(app)) = (&mut self.guest, appearance) {
+                    guest.breed = app.skin.id;
+                    self.visit.active_guest_breed = Some(guest.breed.clone());
+                }
+                if let Some(guest_ref) = &self.guest {
+                    let scene = self.build_guest_scene(guest_ref);
+                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        scene: Box::new(scene),
+                    }));
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::RemoteProp { prop, detach } => {
+                let mapped = if detach {
+                    CompanionProp::Pure
+                } else {
+                    CompanionProp::from(prop)
+                };
+                self.visit.guest_prop = mapped;
+                if let Some(guest) = &mut self.guest {
+                    guest.set_prop(mapped);
+                }
+                if let Some(guest_ref) = &self.guest {
+                    let scene = self.build_guest_scene(guest_ref);
+                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        scene: Box::new(scene),
+                    }));
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::RemoteBubble { text, .. } => {
+                if !text.trim().is_empty() {
+                    if let Some(guest) = &mut self.guest {
+                        guest.show_default_chat_bubble(&text);
+                    }
+                    if let Some(guest_ref) = &self.guest {
+                        let scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::PlaySound(SoundCue::BubblePop));
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(scene),
+                        }));
+                    }
+                }
+            }
+            VisitEvent::BubbleModerated { text, muted, .. } => {
+                if !muted && !text.trim().is_empty() {
+                    self.pet.show_default_bubble(&text);
+                    effects.push(self.update_main_scene_effect());
+                }
+            }
+            VisitEvent::RemotePet { .. } | VisitEvent::RemotePat => {
+                self.pet.trigger_nose_click();
+                self.pet.set_timed_expression(PetExpression::Love, 1.4);
+                effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                effects.push(self.update_main_scene_effect());
+            }
+            VisitEvent::RemoteBoop => {
+                self.pet.trigger_nose_click();
+                self.pet.set_timed_expression(PetExpression::Surprised, 1.2);
+                effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                effects.push(self.update_main_scene_effect());
+            }
+            VisitEvent::RemoteTail { .. } => {
+                self.pet.trigger_tail_click();
+                self.pet.set_timed_expression(PetExpression::Happy, 1.4);
+                effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
+                effects.push(self.update_main_scene_effect());
+            }
+            VisitEvent::UidFriendIncoming(req) => {
+                let already_saved = self
+                    .visit
+                    .friends
+                    .iter()
+                    .any(|f| f.uid.eq_ignore_ascii_case(&req.from_uid));
+                if already_saved {
+                    effects.push(DaemonEffect::visit(VisitCommand::ReplyUidFriendRequest {
+                        req_id: req.req_id,
+                        from_uid: req.from_uid,
+                        accept: true,
+                    }));
+                } else if !req.from_uid.is_empty() {
+                    self.visit.notice = Some(format!(
+                        "收到来自 {} ({}) 的好友请求",
+                        req.from_nick, req.from_uid
+                    ));
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::UidFriendAccepted {
+                peer_uid,
+                peer_nick,
+                peer_breed,
+            }
+            | VisitEvent::RoomFriendExchanged {
+                peer_uid,
+                peer_nick,
+                peer_breed,
+                ..
+            } => {
+                if self
+                    .upsert_saved_friend(&peer_uid, Some(peer_nick), None, Some(peer_breed))
+                    .is_some()
+                {
+                    self.sync_friends_to_extra();
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::ProfileModerated { nick, .. } => {
+                let clean = nick.trim();
+                if !clean.is_empty() {
+                    self.visit.my_nick = clean.to_string();
+                    self.settings.extra.insert(
+                        EXTRA_KEY_VISIT_NICK.to_string(),
+                        Value::String(clean.to_string()),
+                    );
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::ServerError { code, message } => {
+                if self.visit.phase == VisitSessionPhase::OutgoingKnock {
+                    self.outgoing_knock_target = None;
+                    self.visit.phase = VisitSessionPhase::Idle;
+                }
+                self.visit.notice = Some(format!("{message} ({code})"));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::MatchWaiting { .. }
+            | VisitEvent::MatchCancelled { .. }
+            | VisitEvent::MatchStats(_)
+            | VisitEvent::RoomFriendReqSent
+            | VisitEvent::RoomFriendReqReceived { .. }
+            | VisitEvent::RoomFriendReqDeclined
+            | VisitEvent::RoomFriendReqClosed
+            | VisitEvent::UidFriendPending { .. }
+            | VisitEvent::UidFriendSent { .. }
+            | VisitEvent::UidFriendDeclined { .. }
+            | VisitEvent::UidFriendReqRemoved { .. }
+            | VisitEvent::UidFriendRemoved { .. }
+            | VisitEvent::OtherRelay { .. } => {}
+        }
+
+        effects
+    }
+}
+
+/// Manages the single on-demand `--panel` `Panel Process` child PID, avoiding duplicate spawns
+/// and reaping exited children cleanly (`try_wait`) so zero zombie processes linger.
+pub struct PanelProcessManager {
+    socket_path: PathBuf,
+    active_child: Option<Child>,
+}
+
+impl PanelProcessManager {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            active_child: None,
+        }
+    }
+
+    /// Reap the `--panel` child process if it has exited (`try_wait`).
+    pub fn reap_if_exited(&mut self) {
+        let should_clear = match &mut self.active_child {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => {
+                    tracing::debug!("--panel child (pid={}) exited ({status})", child.id());
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::warn!("failed polling --panel child status: {err}");
+                    true
+                }
+            },
+            None => false,
+        };
+        if should_clear {
+            self.active_child = None;
+        }
+    }
+
+    /// Spawn `current_exe() --panel --socket <socket_path>` if no `--panel` child is active.
+    pub fn open_panel(&mut self) -> io::Result<bool> {
+        self.reap_if_exited();
+        if let Some(existing) = &self.active_child {
+            tracing::debug!(
+                "--panel child (pid={}) already active; skipping duplicate spawn",
+                existing.id()
+            );
+            return Ok(false);
+        }
+
+        let exe = std::env::current_exe()?;
+        let child = Command::new(exe)
+            .arg("--panel")
+            .arg("--socket")
+            .arg(&self.socket_path)
+            .stdin(Stdio::null())
+            .spawn()?;
+
+        tracing::info!("spawned --panel child process (pid={})", child.id());
+        self.active_child = Some(child);
+        Ok(true)
+    }
+
+    /// Politely close via IPC, then `SIGTERM` and reap any active `--panel` child on shutdown.
+    pub fn shutdown(&mut self, ipc_server: &PanelIpcServer) {
+        self.reap_if_exited();
+        let Some(mut child) = self.active_child.take() else {
+            return;
+        };
+
+        ipc_server.broadcast_close();
+        if wait_child_bounded(&mut child, Duration::from_millis(160)) {
+            return;
+        }
+
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        if wait_child_bounded(&mut child, Duration::from_millis(160)) {
+            return;
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+fn persist_settings_safely(profile_dir: &Path, settings: &ProfileSettings) {
+    if let Err(err) = save_settings_in(profile_dir, settings) {
+        tracing::warn!(
+            "failed saving Drop-In Profile settings to {}: {err}",
+            profile_dir.display()
+        );
+    }
+}
+
+fn persist_client_uid_safely(profile_dir: &Path, uid: &str) {
+    let path = client_uid_path_in(profile_dir);
+    if let Err(err) = atomic_write_bytes(&path, uid.as_bytes()) {
+        tracing::warn!(
+            "failed saving Drop-In Profile .client-uid to {}: {err}",
+            path.display()
+        );
+    }
+}
+
+fn spawn_signal_watcher(
+    rt_handle: &tokio::runtime::Handle,
+    shutdown_flag: Arc<AtomicBool>,
+    waker: ShellWaker,
+) {
+    rt_handle.spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                tracing::warn!("failed registering SIGINT handler: {err}");
+                None
+            }
+        };
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                tracing::warn!("failed registering SIGTERM handler: {err}");
+                None
+            }
+        };
+
+        tokio::select! {
+            _ = async {
+                match &mut sigint {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                tracing::info!("received SIGINT; shutting down kurocat-wayland cleanly");
+            }
+            _ = async {
+                match &mut sigterm {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                tracing::info!("received SIGTERM; shutting down kurocat-wayland cleanly");
+            }
+        }
+
+        shutdown_flag.store(true, Ordering::SeqCst);
+        waker.wake();
+    });
+}
+
+/// Launch and drive the resident `kurocat-wayland` daemon until clean exit or `SIGINT`/`SIGTERM`.
+pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError> {
+    let profile_dir = default_profile_dir();
+    let settings = load_settings_or_default_in(&profile_dir);
+    let client_uid = match load_or_create_client_uid_in(&profile_dir) {
+        Ok(uid) => uid,
+        Err(err) => {
+            let fallback = generate_client_uid();
+            tracing::warn!(
+                "could not persist .client-uid in {} ({err}); using ephemeral {fallback}",
+                profile_dir.display()
+            );
+            fallback
+        }
+    };
+
+    let socket_path = custom_socket_path.unwrap_or_else(default_socket_path);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("kurocat-async")
+        .enable_all()
+        .build()?;
+    let rt_handle = rt.handle().clone();
+    let _rt_enter = rt.enter();
+
+    // 1. Connect Wayland shell (`Overlay Surface` or automatic `xdg_toplevel` `Graceful Fallback`)
+    let boot_pet = PetState::from_profile(&settings);
+    let initial_main_scene = RenderScene::main_with_profile(boot_pet, &settings);
+    let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
+    let mut shell = WaylandShell::connect(shell_cfg)?;
+    let mut renderer = TinySkia2dRenderer::new();
+    let shell_waker = shell.waker();
+
+    // 2. Start read-only `evdev` + `xkbcommon` global input listener (non-fatal on PermissionDenied)
+    let (input_tx, input_rx) = mpsc::channel::<GlobalInputEvent>();
+    let input_stop = Arc::new(AtomicBool::new(false));
+    let input_waker = shell_waker.clone();
+    let evdev_cfg = EvdevListenerConfig {
+        pause_hotkey: settings.pause_hotkey.clone(),
+        expression_hotkeys_enabled: settings.expression_hotkeys,
+        ..EvdevListenerConfig::default()
+    };
+    let (initial_input_status, evdev_handle) =
+        spawn_evdev_listener_with_callback(evdev_cfg, input_stop, move |ev| {
+            let _ = input_tx.send(ev);
+            input_waker.wake();
+        });
+
+    // 3. Initialize pure daemon state machine + Unix domain socket IPC server
+    let mut core = DaemonCore::new(settings, client_uid, initial_input_status);
+    core.overlay_mode = shell.overlay_mode();
+    core.grab_coordinate_mode = shell.grab_coordinate_mode();
+    core.output_logical_size = shell.output_logical_size();
+
+    let mut ipc_server = PanelIpcServer::bind_at(&socket_path, core.snapshot())?;
+    let mut panel_mgr = PanelProcessManager::new(socket_path);
+
+    // 4. Initialize lightweight procedural audio engine (`rodio`, silent fallback if no device)
+    let mut audio = AudioEngine::new(AudioConfig::from_profile(&core.settings));
+
+    // 5. Spawn native D-Bus StatusNotifierItem tray (`ksni`, non-fatal if no watcher/D-Bus)
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayAction>();
+    let tray_waker = shell_waker.clone();
+    let mut tray = TrayController::spawn(
+        &rt_handle,
+        TrayState::from_snapshot(&core.snapshot()),
+        move |action| {
+            let _ = tray_tx.send(action);
+            tray_waker.wake();
+        },
+    );
+
+    // 6. Start official `wss://kurocat.org/ws/visit` WebSocket client (non-fatal offline fallback)
+    let ws_url = std::env::var("KUROCAT_VISIT_WS_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_VISIT_WS_URL.to_string());
+
+    let (visit_event_tx, visit_event_rx) = mpsc::channel::<VisitEvent>();
+    let mut visit_handle: Option<VisitClientHandle> =
+        match VisitClientHandle::connect(core.build_visit_client_config(&ws_url)) {
+            Ok(mut handle) => {
+                if let Some(mut tokio_rx) = handle.take_receiver() {
+                    let visit_waker = shell_waker.clone();
+                    rt_handle.spawn(async move {
+                        while let Some(ev) = tokio_rx.recv().await {
+                            if visit_event_tx.send(ev).is_err() {
+                                break;
+                            }
+                            visit_waker.wake();
+                        }
+                    });
+                }
+                Some(handle)
+            }
+            Err(err) => {
+                tracing::warn!("Visit client disabled / offline fallback ({err})");
+                core.visit.connection = VisitConnectionState::Offline;
+                core.visit.notice = Some(format!("联机离线：{err}"));
+                ipc_server.broadcast_snapshot(core.snapshot());
+                None
+            }
+        };
+
+    // 7. Register SIGINT / SIGTERM clean shutdown signal watcher
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    spawn_signal_watcher(
+        &rt_handle,
+        Arc::clone(&shutdown_requested),
+        shell_waker.clone(),
+    );
+
+    let mut last_tick = Instant::now();
+    let mut last_input_status_check = Instant::now();
+    let mut settings_dirty = false;
+
+    // Helper closure applying batches of declarative `DaemonEffect`s to live adapters.
+    let dispatch_effects = |effects: Vec<DaemonEffect>,
+                            core: &mut DaemonCore,
+                            shell: &mut WaylandShell,
+                            visit_handle: &Option<VisitClientHandle>,
+                            audio: &mut AudioEngine,
+                            evdev_handle: &kurocat_input::EvdevListenerHandle,
+                            ipc_server: &PanelIpcServer,
+                            tray: &mut TrayController,
+                            panel_mgr: &mut PanelProcessManager,
+                            settings_dirty: &mut bool,
+                            shutdown_requested: &AtomicBool| {
+        let mut need_save = false;
+        let mut need_broadcast = false;
+
+        for effect in effects {
+            match effect {
+                DaemonEffect::Shell(cmd) => {
+                    shell.enqueue_command(*cmd);
+                }
+                DaemonEffect::Visit(cmd) => {
+                    if let Some(vh) = visit_handle {
+                        let _ = vh.send(*cmd);
+                    }
+                }
+                DaemonEffect::PlaySound(cue) => {
+                    audio.play(cue);
+                }
+                DaemonEffect::SyncAudioConfig(cfg) => {
+                    audio.set_config(cfg);
+                }
+                DaemonEffect::SetPauseHotkey(spec) => {
+                    if let Err(err) = evdev_handle.set_pause_hotkey(&spec) {
+                        tracing::warn!("ignoring invalid pauseHotkey {spec:?}: {err}");
+                    }
+                }
+                DaemonEffect::SetExpressionHotkeys(enabled) => {
+                    evdev_handle.set_expression_hotkeys_enabled(enabled);
+                }
+                DaemonEffect::SaveSettings => {
+                    need_save = true;
+                }
+                DaemonEffect::SaveClientUid(uid) => {
+                    persist_client_uid_safely(&profile_dir, &uid);
+                }
+                DaemonEffect::BroadcastSnapshot => {
+                    need_broadcast = true;
+                }
+                DaemonEffect::OpenPanel => {
+                    if let Err(err) = panel_mgr.open_panel() {
+                        tracing::warn!("failed spawning --panel child process: {err}");
+                    }
+                }
+                DaemonEffect::Shutdown => {
+                    shutdown_requested.store(true, Ordering::SeqCst);
+                    shell.enqueue_command(ShellCommand::Shutdown);
+                }
+            }
+        }
+
+        if need_save {
+            persist_settings_safely(&profile_dir, &core.settings);
+            *settings_dirty = false;
+        }
+        if need_broadcast {
+            let snap = core.snapshot();
+            tray.sync_state(TrayState::from_snapshot(&snap));
+            ipc_server.broadcast_snapshot(snap);
+        }
+    };
+
+    // Initial non-blocking Wayland presentation pass
+    let initial_wl_events = shell.step(&mut renderer, Some(Duration::ZERO))?;
+    let mut boot_effects = Vec::new();
+    for ev in initial_wl_events {
+        boot_effects.extend(core.on_wayland_event(ev));
+    }
+    dispatch_effects(
+        boot_effects,
+        &mut core,
+        &mut shell,
+        &visit_handle,
+        &mut audio,
+        &evdev_handle,
+        &ipc_server,
+        &mut tray,
+        &mut panel_mgr,
+        &mut settings_dirty,
+        &shutdown_requested,
+    );
+
+    // Main event loop
+    while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
+        let wl_events = shell.step(&mut renderer, Some(DAEMON_FRAME_INTERVAL))?;
+        let now = Instant::now();
+        let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
+        last_tick = now;
+
+        panel_mgr.reap_if_exited();
+
+        let mut frame_effects = Vec::new();
+
+        for ev in wl_events {
+            frame_effects.extend(core.on_wayland_event(ev));
+        }
+        while let Ok(in_ev) = input_rx.try_recv() {
+            frame_effects.extend(core.on_input_event(in_ev));
+        }
+        while let Ok(tray_act) = tray_rx.try_recv() {
+            frame_effects.extend(core.on_tray_action(tray_act));
+        }
+        while let Some(panel_msg) = ipc_server.try_recv_message() {
+            frame_effects.extend(core.on_panel_message(panel_msg));
+        }
+        while let Ok(v_ev) = visit_event_rx.try_recv() {
+            frame_effects.extend(core.on_visit_event(v_ev));
+        }
+
+        if now.saturating_duration_since(last_input_status_check) >= INPUT_STATUS_SYNC_INTERVAL {
+            last_input_status_check = now;
+            frame_effects.extend(core.sync_input_status(evdev_handle.status()));
+        }
+
+        if dt_secs > 0.0 {
+            frame_effects.extend(core.on_tick(dt_secs));
+        }
+
+        dispatch_effects(
+            frame_effects,
+            &mut core,
+            &mut shell,
+            &visit_handle,
+            &mut audio,
+            &evdev_handle,
+            &ipc_server,
+            &mut tray,
+            &mut panel_mgr,
+            &mut settings_dirty,
+            &shutdown_requested,
+        );
+    }
+
+    // Deterministic clean teardown:
+    // 1. Flush any dirty settings
+    if settings_dirty {
+        persist_settings_safely(&profile_dir, &core.settings);
+    }
+    // 2. Close & reap `--panel` child process (zero zombies)
+    panel_mgr.shutdown(&ipc_server);
+    // 3. Close & unlink Unix domain socket IPC server
+    ipc_server.shutdown();
+    // 4. Stop & join `evdev` global input thread
+    evdev_handle.shutdown();
+    // 5. Unregister D-Bus StatusNotifierItem tray
+    tray.shutdown();
+    // 6. Gracefully close Visit WebSocket (`1000 "bye"`)
+    if let Some(mut vh) = visit_handle.take() {
+        let _ = rt.block_on(vh.shutdown());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurocat_visit::{VisitPeerProfile, VisitRoomInfo, VisitRoomRole};
+
+    fn sample_core_with_extra() -> DaemonCore {
+        let mut settings = ProfileSettings {
+            cat_breed: "black".to_string(),
+            typing_sound_enabled: true,
+            ..Default::default()
+        };
+        settings
+            .extra
+            .insert("futurePhase2Field".to_string(), json!({ "intact": true }));
+
+        DaemonCore::new(
+            settings,
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::PermissionDenied {
+                hint: "Add user to input group".to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn permission_denied_input_surfaces_hint_and_recovers_on_hotplug() {
+        let mut core = sample_core_with_extra();
+        let snap0 = core.snapshot();
+        assert!(!snap0.global_input_active);
+        assert_eq!(
+            snap0.status_notice.as_deref(),
+            Some("Add user to input group")
+        );
+
+        let fx = core.sync_input_status(InputAccessStatus::Active {
+            keyboards: 1,
+            pointers: 1,
+        });
+        assert_eq!(fx, vec![DaemonEffect::BroadcastSnapshot]);
+        let snap1 = core.snapshot();
+        assert!(snap1.global_input_active);
+        assert!(snap1.status_notice.is_none());
+    }
+
+    #[test]
+    fn full_visit_lifecycle_attaches_guest_wires_inbound_and_outbound_frames_and_detaches() {
+        let mut core = sample_core_with_extra();
+        let _ = core.on_wayland_event(WaylandEvent::OutputLogicalSizeChanged {
+            width: 1920,
+            height: 1080,
+        });
+
+        // 1. Incoming knock plays KnockChime and shows notification bubble
+        let knock = VisitIncomingKnock {
+            from_uid: "KC-9P4Q2W8".to_string(),
+            from_nick: "糯米".to_string(),
+            from_breed: "ragdoll".to_string(),
+            mode: VisitHubMode::Desk,
+            from_appearance: None,
+        };
+        let knock_fx = core.on_visit_event(VisitEvent::IncomingKnock(knock));
+        assert_eq!(core.visit.phase, VisitSessionPhase::IncomingKnock);
+        assert!(knock_fx.contains(&DaemonEffect::PlaySound(SoundCue::KnockChime)));
+
+        // Accept knock via PanelCommand
+        let reply_fx = core.on_panel_command(PanelCommand::VisitReplyKnock { accept: true });
+        assert!(
+            reply_fx.contains(&DaemonEffect::visit(VisitCommand::ReplyKnock {
+                from_uid: "KC-9P4Q2W8".to_string(),
+                accept: true,
+                mode: VisitHubMode::Desk,
+            }))
+        );
+
+        // 2. RoomJoined attaches VisitGuest Overlay Surface and broadcasts v_skin + v_prop
+        let room = VisitRoomInfo {
+            room_id: "room-42".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let join_fx = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+        assert_eq!(core.visit.phase, VisitSessionPhase::Visiting);
+        assert!(core.guest.is_some());
+        assert!(join_fx.iter().any(
+            |e| matches!(e, DaemonEffect::Shell(cmd) if matches!(cmd.as_ref(), ShellCommand::AttachGuest { .. }))
+        ));
+        assert!(join_fx.iter().any(
+            |e| matches!(e, DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. }))
+        ));
+
+        // 3. Inbound v_key triggers Guest Typing Feedback badge on GuestPetState
+        let vkey_fx = core.on_visit_event(VisitEvent::RemoteKeyPulse { zone: 2 });
+        assert!(core
+            .guest
+            .as_ref()
+            .expect("guest attached")
+            .is_typing_badge_visible());
+        assert!(vkey_fx.iter().any(|e| matches!(
+            e,
+            DaemonEffect::Shell(cmd)
+                if matches!(
+                    cmd.as_ref(),
+                    ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        ..
+                    }
+                )
+        )));
+
+        // 4. Inbound v_prop -> Pure, v_bubble -> chat bubble, v_skin -> breed update, v_pet -> Love expression
+        let _ = core.on_visit_event(VisitEvent::RemoteProp {
+            prop: VisitWireProp::Pure,
+            detach: false,
+        });
+        assert_eq!(core.visit.guest_prop, CompanionProp::Pure);
+        assert_eq!(core.guest.as_ref().unwrap().prop, CompanionProp::Pure);
+
+        let bubble_fx = core.on_visit_event(VisitEvent::RemoteBubble {
+            text: "一起摸鱼敲代码！".to_string(),
+            preset_id: None,
+        });
+        assert!(bubble_fx.contains(&DaemonEffect::PlaySound(SoundCue::BubblePop)));
+        assert_eq!(
+            core.guest
+                .as_ref()
+                .unwrap()
+                .chat_bubble
+                .as_ref()
+                .map(|b| b.text.as_str()),
+            Some("一起摸鱼敲代码！")
+        );
+
+        let _ = core.on_visit_event(VisitEvent::RemoteSkin {
+            appearance: Some(VisitCatAppearance::from_breed("calico", None)),
+        });
+        assert_eq!(core.guest.as_ref().unwrap().breed, "calico");
+
+        let pet_fx = core.on_visit_event(VisitEvent::RemotePet {
+            kind: VisitPetKind::Head,
+        });
+        assert_eq!(core.pet.expression, PetExpression::Love);
+        assert!(pet_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        // 5. Outbound v_key from local typing, v_pet from clicking guest, v_bubble from chat, v_skin from breed change
+        let type_fx = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "f".to_string(),
+            is_left_hand: true,
+        });
+        assert!(type_fx.contains(&DaemonEffect::PlaySound(SoundCue::TypingTap)));
+        assert!(type_fx.contains(&DaemonEffect::visit(VisitCommand::SendKeyPulse { zone: 1 })));
+
+        let click_guest_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::VisitGuest,
+            zone: HitZone::Body,
+        });
+        assert!(
+            click_guest_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+                kind: VisitPetKind::Head,
+            }))
+        );
+
+        let chat_fx = core.on_wayland_event(WaylandEvent::InlineChatSubmitted {
+            surface: SurfaceId::Main,
+            text: "下午好呀！".to_string(),
+        });
+        assert!(
+            chat_fx.contains(&DaemonEffect::visit(VisitCommand::SendBubble {
+                text: "下午好呀！".to_string(),
+                preset_id: None,
+            }))
+        );
+
+        let breed_fx = core.on_panel_command(PanelCommand::SetBreed {
+            breed: "siamese".to_string(),
+        });
+        assert!(breed_fx.iter().any(
+            |e| matches!(e, DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. }))
+        ));
+
+        // 6. PeerLeft detaches VisitGuest Overlay Surface cleanly
+        let leave_fx = core.on_visit_event(VisitEvent::PeerLeft {
+            uid: "KC-9P4Q2W8".to_string(),
+            nick: "糯米".to_string(),
+            reason: "left".to_string(),
+        });
+        assert!(core.guest.is_none());
+        assert_eq!(core.visit.phase, VisitSessionPhase::Idle);
+        assert!(leave_fx.contains(&DaemonEffect::shell(ShellCommand::DetachGuest)));
+    }
+
+    #[test]
+    fn panel_and_tray_commands_preserve_unknown_profile_fields_and_reset_position() {
+        let mut core = sample_core_with_extra();
+        let _ = core.on_wayland_event(WaylandEvent::OutputLogicalSizeChanged {
+            width: 1440,
+            height: 900,
+        });
+
+        // Drag move persists coordinates (ignoring bogus (0, 0))
+        assert!(core
+            .on_wayland_event(WaylandEvent::SurfaceMoved {
+                surface: SurfaceId::Main,
+                x: 0,
+                y: 0,
+            })
+            .is_empty());
+
+        let move_fx = core.on_wayland_event(WaylandEvent::SurfaceMoved {
+            surface: SurfaceId::Main,
+            x: 640,
+            y: 420,
+        });
+        assert_eq!((core.settings.x, core.settings.y), (Some(640), Some(420)));
+        assert!(move_fx.contains(&DaemonEffect::SaveSettings));
+
+        // Save friend + door policy + resize panel + tray toggles
+        let _ = core.on_panel_command(PanelCommand::VisitSaveFriend {
+            uid: "9p4q2w8".to_string(),
+            nick: Some("布偶".to_string()),
+            remark: Some("搭子".to_string()),
+        });
+        assert_eq!(core.visit.friends.len(), 1);
+        assert_eq!(core.visit.friends[0].uid, "KC-9P4Q2W8");
+
+        let door_fx = core.on_panel_message(PanelToDaemon::SetDoorPolicy(DoorPolicy::Open));
+        assert_eq!(core.door_policy, DoorPolicy::Open);
+        assert!(
+            door_fx.contains(&DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                policy: VisitDoorPolicy::All,
+                friend_uids: vec!["KC-9P4Q2W8".to_string()],
+            }))
+        );
+
+        let _ = core.on_panel_message(PanelToDaemon::PanelResized {
+            width: 480.0,
+            height: 700.0,
+        });
+        let _ = core.on_panel_message(PanelToDaemon::SetPinned(true));
+        assert_eq!(core.settings.menu_width, Some(480.0));
+        assert_eq!(core.settings.menu_height, Some(700.0));
+        assert!(core.settings.menu_pinned);
+
+        let tray_lock = core.on_tray_action(TrayAction::ToggleClickThroughLock);
+        assert!(core.settings.click_through_locked);
+        assert!(
+            tray_lock.contains(&DaemonEffect::shell(ShellCommand::SetClickThroughLocked {
+                locked: true,
+            }))
+        );
+
+        // Reset position clears settings.(x, y) AND snaps surface back to bottom-right (1077, 506)
+        let reset_fx = core.on_tray_action(TrayAction::ResetPosition);
+        assert_eq!((core.settings.x, core.settings.y), (None, None));
+        assert!(
+            reset_fx.contains(&DaemonEffect::shell(ShellCommand::SetPosition {
+                surface: SurfaceId::Main,
+                x: 1077,
+                y: 506,
+            }))
+        );
+
+        // Unknown Phase 2 flatten field survived every mutation losslessly!
+        assert_eq!(
+            core.settings.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
+        );
+    }
+}

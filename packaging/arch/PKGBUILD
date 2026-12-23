@@ -1,0 +1,74 @@
+# Maintainer: CatZera <https://github.com/CatZera>
+
+pkgname=kurocat-wayland
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Pure-Rust Wayland-native desktop typing companion (100% official KuroCat Visit & Drop-In Profile compatible)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/CatZera/kurocat-wayland"
+license=('MIT')
+provides=('kurocat-pet')
+conflicts=('kurocat-pet-bin' 'kurocat-pet')
+depends=(
+  'alsa-lib'
+  'gcc-libs'
+  'glibc'
+  'libxkbcommon'
+  'wayland'
+)
+optdepends=(
+  'acl: Per-device read ACL grants on /dev/input/event* for global evdev input without re-login'
+  'fcitx5: Native Wayland zwp_text_input_v3 CJK IME for inline and panel chat'
+  'pipewire-alsa: Route procedural audio cues through PipeWire'
+)
+makedepends=(
+  'cargo'
+  'pkg-config'
+)
+# Update sha256sums once the v${pkgver} release tag is published on GitHub.
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  cargo build --frozen --release --bin kurocat-wayland
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  local target_dir="${CARGO_TARGET_DIR:-target}"
+
+  install -Dm755 "${target_dir}/release/kurocat-wayland" "${pkgdir}/usr/bin/kurocat-wayland"
+
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/com.kurocat.pet.desktop" <<'EOF'
+[Desktop Entry]
+Name=KuroCat Wayland
+Name[zh_CN]=KuroCat 小黑猫 (Wayland)
+Comment=Pure-Rust Wayland-native desktop cat typing & online visit companion
+Comment[zh_CN]=纯 Rust 原生 Wayland 桌面打字伴侣猫（兼容官方联机串门）
+Exec=/usr/bin/kurocat-wayland
+Icon=input-keyboard
+Terminal=false
+Type=Application
+Categories=Utility;Amusement;
+StartupNotify=false
+StartupWMClass=org.kurocat.wayland
+EOF
+
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
