@@ -1,0 +1,1345 @@
+//! Pure-Rust `iced` window and responsive card UI for the on-demand `--panel` `Panel Process`.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use iced::futures::SinkExt;
+use iced::widget::{
+    button, column, container, row, rule, scrollable, slider, space, text, text_input, toggler,
+};
+use iced::window;
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Size, Subscription,
+    Task, Theme,
+};
+use kurocat_core::breeds::{all_breeds, BreedPalette};
+use kurocat_core::ipc::{VisitConnectionState, VisitFriendSummary, VisitSessionPhase};
+use kurocat_core::profile::{
+    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN,
+    SCALE_MAX, SCALE_MIN,
+};
+use kurocat_core::state::GuestDockMode;
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::ipc::{
+    default_socket_path, DoorPolicy, IpcError, PanelIpcClient, PanelIpcClientGuard, PanelIpcEvent,
+    PanelIpcSender,
+};
+use crate::state::{
+    initial_panel_size, BannerTone, PanelEffect, PanelMessage, PanelModel, PanelTab,
+    PanelThemeMode, StatusBanner, PANEL_DOCK_MODES,
+};
+
+/// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
+/// panel window opens at the user's persisted `menuWidth` x `menuHeight` on frame 1.
+const INITIAL_SNAPSHOT_WAIT: Duration = Duration::from_millis(120);
+
+/// Errors returned by [`run_panel_process`].
+#[derive(Debug, Error)]
+pub enum PanelError {
+    #[error("failed to connect to kurocat-wayland daemon IPC socket: {0}")]
+    Ipc(#[from] IpcError),
+    #[error("iced panel UI runtime error: {0}")]
+    Ui(#[from] iced::Error),
+}
+
+/// Launch the on-demand `--panel` `Panel Process`, connecting to `socket_path`
+/// (or `$XDG_RUNTIME_DIR/kurocat-wayland.sock` when `None`) and exiting cleanly when closed.
+pub fn run_panel_process(socket_path: Option<PathBuf>) -> Result<(), PanelError> {
+    let resolved_path = socket_path.unwrap_or_else(default_socket_path);
+    let mut client = PanelIpcClient::connect_at(&resolved_path)?;
+
+    // Attempt to receive the server's immediate welcome snapshot so initial window size
+    // and pinned state match settings.json from the very first Wayland configure.
+    let deadline = Instant::now() + INITIAL_SNAPSHOT_WAIT;
+    let mut initial_snapshot = None;
+    while Instant::now() < deadline {
+        match client.try_recv() {
+            Some(PanelIpcEvent::Snapshot(snap)) => {
+                initial_snapshot = Some(*snap);
+                break;
+            }
+            Some(PanelIpcEvent::CloseRequested) => {
+                return Ok(());
+            }
+            Some(PanelIpcEvent::Disconnected) => {
+                return Err(PanelError::Ipc(IpcError::Disconnected));
+            }
+            None => thread::sleep(Duration::from_millis(4)),
+        }
+    }
+
+    if initial_snapshot.is_none() {
+        let _ = client.request_snapshot();
+    }
+
+    let snapshot = initial_snapshot.unwrap_or_default();
+    let (init_w, init_h) = initial_panel_size(&snapshot);
+    let theme_mode = PanelThemeMode::detect_from_env();
+    let initial_model =
+        PanelModel::from_snapshot(snapshot).with_runtime_launch_defaults(theme_mode);
+
+    let (ipc_sender, ipc_rx, ipc_guard) = client.into_parts();
+    let shared_rx = Arc::new(Mutex::new(ipc_rx));
+    let shared_guard = Arc::new(ipc_guard);
+
+    let window_settings = window::Settings {
+        size: Size::new(init_w as f32, init_h as f32),
+        min_size: Some(Size::new(MENU_WIDTH_MIN as f32, MENU_HEIGHT_MIN as f32)),
+        max_size: Some(Size::new(MENU_WIDTH_MAX as f32, MENU_HEIGHT_MAX as f32)),
+        resizable: true,
+        exit_on_close_request: false,
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "kurocat-panel".to_string(),
+            override_redirect: false,
+        },
+        ..window::Settings::default()
+    };
+
+    let boot_model = initial_model;
+    let boot_sender = ipc_sender;
+    let boot_rx = Arc::clone(&shared_rx);
+    let boot_guard = Arc::clone(&shared_guard);
+
+    iced::application(
+        move || {
+            (
+                PanelRuntime {
+                    model: boot_model.clone(),
+                    ipc_sender: boot_sender.clone(),
+                    ipc_rx_slot: IpcReceiverSlot(Arc::clone(&boot_rx)),
+                    _ipc_guard: Arc::clone(&boot_guard),
+                },
+                Task::none(),
+            )
+        },
+        PanelRuntime::update,
+        PanelRuntime::view,
+    )
+    .title(PanelRuntime::title)
+    .theme(PanelRuntime::theme)
+    .subscription(PanelRuntime::subscription)
+    .window(window_settings)
+    .antialiasing(true)
+    .run()?;
+
+    Ok(())
+}
+
+/// Hashable wrapper around the single-consumer IPC event receiver so `Subscription::run_with`
+/// attaches cleanly to the pre-connected Unix domain socket stream.
+#[derive(Clone)]
+struct IpcReceiverSlot(Arc<Mutex<Option<mpsc::UnboundedReceiver<PanelIpcEvent>>>>);
+
+impl std::hash::Hash for IpcReceiverSlot {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+struct PanelRuntime {
+    model: PanelModel,
+    ipc_sender: PanelIpcSender,
+    ipc_rx_slot: IpcReceiverSlot,
+    _ipc_guard: Arc<Option<PanelIpcClientGuard>>,
+}
+
+#[derive(Debug, Clone)]
+enum RuntimeMessage {
+    Ui(PanelMessage),
+    WindowEvent(window::Event),
+}
+
+fn map_window_subscription((_, event): (window::Id, window::Event)) -> RuntimeMessage {
+    RuntimeMessage::WindowEvent(event)
+}
+
+fn build_ipc_stream(
+    slot: &IpcReceiverSlot,
+) -> impl iced::futures::Stream<Item = RuntimeMessage> + Send + 'static {
+    let maybe_rx = slot.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+    iced::stream::channel(64, async move |mut output| {
+        let Some(mut rx) = maybe_rx else {
+            return;
+        };
+
+        while let Some(event) = rx.recv().await {
+            let msg = match event {
+                PanelIpcEvent::Snapshot(snap) => {
+                    RuntimeMessage::Ui(PanelMessage::IpcSnapshotReceived(snap))
+                }
+                PanelIpcEvent::CloseRequested => {
+                    let _ = output
+                        .send(RuntimeMessage::Ui(PanelMessage::IpcCloseRequested))
+                        .await;
+                    break;
+                }
+                PanelIpcEvent::Disconnected => {
+                    let _ = output
+                        .send(RuntimeMessage::Ui(PanelMessage::IpcDisconnected))
+                        .await;
+                    break;
+                }
+            };
+
+            if output.send(msg).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+impl PanelRuntime {
+    fn title(&self) -> String {
+        if self.model.is_pinned() {
+            "KuroCat 面板 (已固定 · Pinned)".to_string()
+        } else {
+            "KuroCat 面板 · Panel".to_string()
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        match self.model.theme_mode {
+            PanelThemeMode::Dark => Theme::Dark,
+            PanelThemeMode::Light => Theme::Light,
+        }
+    }
+
+    fn subscription(&self) -> Subscription<RuntimeMessage> {
+        Subscription::batch([
+            window::events().map(map_window_subscription),
+            Subscription::run_with(self.ipc_rx_slot.clone(), build_ipc_stream),
+        ])
+    }
+
+    fn update(&mut self, message: RuntimeMessage) -> Task<RuntimeMessage> {
+        let maybe_panel_msg = match message {
+            RuntimeMessage::Ui(msg) => Some(msg),
+            RuntimeMessage::WindowEvent(event) => match event {
+                window::Event::Opened { size, .. } => Some(PanelMessage::WindowOpened {
+                    width: size.width,
+                    height: size.height,
+                }),
+                window::Event::Resized(size) => Some(PanelMessage::WindowResized {
+                    width: size.width,
+                    height: size.height,
+                }),
+                window::Event::Focused => Some(PanelMessage::WindowFocused),
+                window::Event::Unfocused => Some(PanelMessage::WindowUnfocused),
+                window::Event::CloseRequested | window::Event::Closed => {
+                    Some(PanelMessage::WindowCloseRequested)
+                }
+                _ => None,
+            },
+        };
+
+        let Some(panel_msg) = maybe_panel_msg else {
+            return Task::none();
+        };
+
+        let effects = self.model.update(panel_msg);
+        let mut tasks = Vec::new();
+
+        for effect in effects {
+            match effect {
+                PanelEffect::SendIpc(wire_msg) => {
+                    if let Err(IpcError::Disconnected) = self.ipc_sender.send(wire_msg) {
+                        let _ = self.model.update(PanelMessage::IpcDisconnected);
+                    }
+                }
+                PanelEffect::CopyToClipboard(content) => {
+                    tasks.push(iced::clipboard::write(content));
+                }
+                PanelEffect::ExitPanel => {
+                    return iced::exit();
+                }
+            }
+        }
+
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
+    fn view(&self) -> Element<'_, RuntimeMessage> {
+        render_panel(&self.model).map(RuntimeMessage::Ui)
+    }
+}
+
+/// High-contrast cozy color palette for Dark and Light themes.
+#[derive(Debug, Clone, Copy)]
+struct UiPalette {
+    bg_canvas: Color,
+    bg_card: Color,
+    bg_elevated: Color,
+    border_subtle: Color,
+    border_strong: Color,
+    text_primary: Color,
+    text_secondary: Color,
+    accent_bg: Color,
+    accent_bg_hover: Color,
+    accent_fg: Color,
+    accent_soft_bg: Color,
+    accent_border: Color,
+    pin_active_bg: Color,
+    pin_active_fg: Color,
+    pin_active_border: Color,
+    success: Color,
+    warning_bg: Color,
+    warning_border: Color,
+    warning_fg: Color,
+    info_bg: Color,
+    info_border: Color,
+    info_fg: Color,
+    danger_bg: Color,
+    danger_border: Color,
+    danger_fg: Color,
+}
+
+impl UiPalette {
+    const fn for_mode(mode: PanelThemeMode) -> Self {
+        match mode {
+            PanelThemeMode::Dark => Self {
+                bg_canvas: Color::from_rgb(0.090, 0.098, 0.118),
+                bg_card: Color::from_rgb(0.133, 0.145, 0.176),
+                bg_elevated: Color::from_rgb(0.176, 0.192, 0.231),
+                border_subtle: Color::from_rgb(0.220, 0.243, 0.294),
+                border_strong: Color::from_rgb(0.302, 0.333, 0.400),
+                text_primary: Color::from_rgb(0.953, 0.961, 0.976),
+                text_secondary: Color::from_rgb(0.659, 0.694, 0.757),
+                accent_bg: Color::from_rgb(0.310, 0.525, 0.965),
+                accent_bg_hover: Color::from_rgb(0.388, 0.588, 0.980),
+                accent_fg: Color::WHITE,
+                accent_soft_bg: Color::from_rgba(0.310, 0.525, 0.965, 0.20),
+                accent_border: Color::from_rgb(0.420, 0.616, 0.988),
+                pin_active_bg: Color::from_rgba(0.945, 0.675, 0.220, 0.24),
+                pin_active_fg: Color::from_rgb(0.992, 0.855, 0.475),
+                pin_active_border: Color::from_rgb(0.945, 0.710, 0.255),
+                success: Color::from_rgb(0.290, 0.835, 0.545),
+                warning_bg: Color::from_rgba(0.945, 0.655, 0.196, 0.16),
+                warning_border: Color::from_rgb(0.898, 0.612, 0.184),
+                warning_fg: Color::from_rgb(0.992, 0.867, 0.616),
+                info_bg: Color::from_rgba(0.278, 0.608, 0.965, 0.16),
+                info_border: Color::from_rgb(0.325, 0.635, 0.965),
+                info_fg: Color::from_rgb(0.816, 0.910, 1.000),
+                danger_bg: Color::from_rgba(0.925, 0.337, 0.365, 0.18),
+                danger_border: Color::from_rgb(0.910, 0.365, 0.392),
+                danger_fg: Color::from_rgb(0.996, 0.796, 0.808),
+            },
+            PanelThemeMode::Light => Self {
+                bg_canvas: Color::from_rgb(0.965, 0.957, 0.937),
+                bg_card: Color::from_rgb(1.000, 1.000, 1.000),
+                bg_elevated: Color::from_rgb(0.937, 0.929, 0.906),
+                border_subtle: Color::from_rgb(0.867, 0.851, 0.820),
+                border_strong: Color::from_rgb(0.757, 0.737, 0.698),
+                text_primary: Color::from_rgb(0.114, 0.129, 0.165),
+                text_secondary: Color::from_rgb(0.373, 0.400, 0.463),
+                accent_bg: Color::from_rgb(0.169, 0.416, 0.878),
+                accent_bg_hover: Color::from_rgb(0.133, 0.357, 0.796),
+                accent_fg: Color::WHITE,
+                accent_soft_bg: Color::from_rgba(0.169, 0.416, 0.878, 0.13),
+                accent_border: Color::from_rgb(0.220, 0.475, 0.910),
+                pin_active_bg: Color::from_rgb(0.996, 0.937, 0.780),
+                pin_active_fg: Color::from_rgb(0.510, 0.310, 0.024),
+                pin_active_border: Color::from_rgb(0.890, 0.620, 0.145),
+                success: Color::from_rgb(0.098, 0.592, 0.337),
+                warning_bg: Color::from_rgb(0.996, 0.953, 0.855),
+                warning_border: Color::from_rgb(0.875, 0.608, 0.165),
+                warning_fg: Color::from_rgb(0.455, 0.278, 0.035),
+                info_bg: Color::from_rgb(0.914, 0.957, 1.000),
+                info_border: Color::from_rgb(0.325, 0.588, 0.925),
+                info_fg: Color::from_rgb(0.094, 0.275, 0.545),
+                danger_bg: Color::from_rgb(0.996, 0.918, 0.922),
+                danger_border: Color::from_rgb(0.867, 0.325, 0.353),
+                danger_fg: Color::from_rgb(0.545, 0.118, 0.149),
+            },
+        }
+    }
+}
+
+/// Render the full panel widget tree from a pure [`PanelModel`].
+pub fn render_panel(model: &PanelModel) -> Element<'_, PanelMessage> {
+    let pal = UiPalette::for_mode(model.theme_mode);
+    let compact = model.is_compact_width();
+    let outer_pad = if compact { 8.0 } else { 12.0 };
+
+    let header = render_header(model, pal, compact);
+    let body_content = match model.active_tab {
+        PanelTab::Settings => render_settings_tab(model, pal, compact),
+        PanelTab::Visit => render_visit_tab(model, pal, compact),
+    };
+
+    let scroll_body = scrollable(
+        container(body_content)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: outer_pad,
+                bottom: 14.0,
+                left: outer_pad,
+            }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let root = column![
+        container(header).width(Length::Fill).padding(Padding {
+            top: outer_pad,
+            right: outer_pad,
+            bottom: 6.0,
+            left: outer_pad,
+        }),
+        scroll_body,
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(root)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(pal.bg_canvas)),
+            text_color: Some(pal.text_primary),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'_, PanelMessage> {
+    let title_label = if compact {
+        "KuroCat"
+    } else {
+        "KuroCat · 小黑猫"
+    };
+
+    let theme_label = match model.theme_mode {
+        PanelThemeMode::Dark => "☀",
+        PanelThemeMode::Light => "☾",
+    };
+    let theme_btn = button(text(theme_label).size(13))
+        .padding([5, 9])
+        .on_press(PanelMessage::ToggleTheme)
+        .style(move |_theme, status| pill_button_style(pal, false, status));
+
+    let pinned = model.is_pinned();
+    let pin_label = if compact {
+        if pinned {
+            "📌 固定"
+        } else {
+            "📍 固定"
+        }
+    } else if pinned {
+        "📌 已固定 Pinned"
+    } else {
+        "📍 固定 Pin"
+    };
+    let pin_btn = button(text(pin_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::TogglePinned)
+        .style(move |_theme, status| pin_button_style(pal, pinned, status));
+
+    let top_bar = row![
+        text(title_label).size(16).color(pal.text_primary),
+        space::horizontal(),
+        theme_btn,
+        pin_btn,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let settings_active = model.active_tab == PanelTab::Settings;
+    let visit_active = model.active_tab == PanelTab::Visit;
+
+    let settings_label = if compact {
+        "⚙ 设置"
+    } else {
+        "⚙ 设置 · Settings"
+    };
+    let visit_badge = if model.snapshot.visit.incoming_knock_from.is_some()
+        || model.snapshot.visit.phase == VisitSessionPhase::IncomingKnock
+    {
+        " 🔔"
+    } else if model.snapshot.visit.connection == VisitConnectionState::Online {
+        " ●"
+    } else {
+        ""
+    };
+    let visit_label = if compact {
+        format!("🚪 串门{visit_badge}")
+    } else {
+        format!("🚪 串门 · Visit{visit_badge}")
+    };
+
+    let tab_settings = button(
+        container(text(settings_label).size(13))
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+    )
+    .width(Length::FillPortion(1))
+    .padding([7, 8])
+    .on_press(PanelMessage::SelectTab(PanelTab::Settings))
+    .style(move |_theme, status| tab_button_style(pal, settings_active, status));
+
+    let tab_visit = button(
+        container(text(visit_label).size(13))
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+    )
+    .width(Length::FillPortion(1))
+    .padding([7, 8])
+    .on_press(PanelMessage::SelectTab(PanelTab::Visit))
+    .style(move |_theme, status| tab_button_style(pal, visit_active, status));
+
+    let tab_switcher = container(row![tab_settings, tab_visit].spacing(4).width(Length::Fill))
+        .padding(3)
+        .width(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(pal.bg_elevated)),
+            border: Border {
+                color: pal.border_subtle,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+    card_box(
+        pal,
+        column![top_bar, tab_switcher]
+            .spacing(8)
+            .width(Length::Fill)
+            .into(),
+    )
+}
+
+fn render_settings_tab(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let mut sections: Vec<Element<'_, PanelMessage>> = Vec::new();
+
+    // 1. Status Banners (Graceful Fallback, evdev PermissionDenied, Disconnected)
+    for banner in model.settings_status_banners() {
+        sections.push(render_status_banner(banner, pal));
+    }
+
+    // 2. Breed Picker Card
+    let active_breed = model.active_breed_id();
+    let breed_chips: Vec<Element<'_, PanelMessage>> = all_breeds()
+        .iter()
+        .map(|breed| render_breed_chip(*breed, active_breed == breed.id, pal, compact))
+        .collect();
+
+    let breed_card = card_box(
+        pal,
+        column![
+            section_heading("猫咪品种 · Cat Breed", pal),
+            row(breed_chips).spacing(6).wrap(),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into(),
+    );
+    sections.push(breed_card);
+
+    // 3. Scale & Opacity Sliders + Position Reset Card
+    let s = &model.snapshot.settings;
+    let scale_val = (s.scale as f32).clamp(SCALE_MIN as f32, SCALE_MAX as f32);
+    let opacity_val = (s.opacity as f32).clamp(OPACITY_MIN as f32, OPACITY_MAX as f32);
+
+    let scale_row = column![
+        row![
+            text("缩放大小 · Scale").size(13).color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(format!("{:.2}x", s.scale), pal),
+        ]
+        .align_y(Alignment::Center),
+        slider(
+            (SCALE_MIN as f32)..=(SCALE_MAX as f32),
+            scale_val,
+            PanelMessage::ScaleChanged
+        )
+        .step(0.01_f32),
+    ]
+    .spacing(4);
+
+    let opacity_row = column![
+        row![
+            text("不透明度 · Opacity").size(13).color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(format!("{:.0}%", s.opacity * 100.0), pal),
+        ]
+        .align_y(Alignment::Center),
+        slider(
+            (OPACITY_MIN as f32)..=(OPACITY_MAX as f32),
+            opacity_val,
+            PanelMessage::OpacityChanged
+        )
+        .step(0.01_f32),
+    ]
+    .spacing(4);
+
+    let pos_text = match (s.x, s.y) {
+        (Some(x), Some(y)) => format!("坐标 ({x}, {y})"),
+        _ => "默认位置 · Default".to_string(),
+    };
+    let reset_btn = button(text("↺ 重置位置 · Reset Position").size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::ResetPosition)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    let reset_row: Element<'_, PanelMessage> = if compact {
+        column![
+            text(pos_text).size(12).color(pal.text_secondary),
+            reset_btn.width(Length::Fill),
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        row![
+            text(pos_text).size(12).color(pal.text_secondary),
+            space::horizontal(),
+            reset_btn,
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    sections.push(card_box(
+        pal,
+        column![
+            section_heading("尺寸与位置 · Scale & Position", pal),
+            scale_row,
+            opacity_row,
+            rule::horizontal(1),
+            reset_row,
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .into(),
+    ));
+
+    // 4. Window & Appearance Toggles Card
+    let behavior_card = card_box(
+        pal,
+        column![
+            section_heading("窗口与外观 · Window & Keyboard", pal),
+            setting_toggle_row(
+                "置顶显示 · Always on Top",
+                s.always_on_top,
+                PanelMessage::ToggleAlwaysOnTop,
+                pal,
+            ),
+            setting_toggle_row(
+                "全屏避让 · Yield on Fullscreen",
+                s.yield_on_fullscreen,
+                PanelMessage::ToggleYieldOnFullscreen,
+                pal,
+            ),
+            setting_toggle_row(
+                "穿透锁定 · Click-Through Lock",
+                s.click_through_locked,
+                PanelMessage::ToggleClickThroughLocked,
+                pal,
+            ),
+            setting_toggle_row(
+                "白色键盘 · White Keyboard",
+                s.white_keyboard,
+                PanelMessage::ToggleWhiteKeyboard,
+                pal,
+            ),
+            setting_toggle_row(
+                "暂停动画 · Pause Pet",
+                model.snapshot.paused,
+                PanelMessage::TogglePaused,
+                pal,
+            ),
+        ]
+        .spacing(9)
+        .width(Length::Fill)
+        .into(),
+    );
+    sections.push(behavior_card);
+
+    // 5. Audio & Guest Typing Feedback Toggles Card
+    let audio_visit_card = card_box(
+        pal,
+        column![
+            section_heading("音效与访客反馈 · Audio & Guest Feedback", pal),
+            setting_toggle_row(
+                "启用音效 · Sound Enabled",
+                s.sound_enabled,
+                PanelMessage::ToggleSoundEnabled,
+                pal,
+            ),
+            setting_toggle_row(
+                "打字音效 · Typing Sound",
+                s.typing_sound_enabled,
+                PanelMessage::ToggleTypingSound,
+                pal,
+            ),
+            setting_toggle_row(
+                "全局静音 · Mute",
+                s.sound_muted,
+                PanelMessage::ToggleSoundMuted,
+                pal,
+            ),
+            rule::horizontal(1),
+            setting_toggle_row(
+                "访客打字反馈 · Guest Typing Feedback",
+                s.visit_guest_show_typing,
+                PanelMessage::ToggleGuestTypingFeedback,
+                pal,
+            ),
+            text("在到访好友桌宠旁显示本地打字状态角标与轻拍动作 (visitGuestShowTyping)")
+                .size(11)
+                .color(pal.text_secondary),
+        ]
+        .spacing(9)
+        .width(Length::Fill)
+        .into(),
+    );
+    sections.push(audio_visit_card);
+
+    column(sections).spacing(10).width(Length::Fill).into()
+}
+
+fn render_visit_tab(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let mut sections: Vec<Element<'_, PanelMessage>> = Vec::new();
+    let v = &model.snapshot.visit;
+
+    // 1. Connection Status, Own UID & Door Policy Card
+    let (conn_dot_color, conn_text, conn_btn_label) = match v.connection {
+        VisitConnectionState::Online => (pal.success, "● 在线 Online", "断开 · Disconnect"),
+        VisitConnectionState::Connecting => {
+            (pal.warning_border, "◌ 连接中 Connecting", "取消 · Cancel")
+        }
+        VisitConnectionState::Reconnecting => (
+            pal.warning_border,
+            "↻ 重连中 Reconnecting",
+            "断开 · Disconnect",
+        ),
+        VisitConnectionState::Offline => (pal.text_secondary, "○ 离线 Offline", "连接 · Connect"),
+    };
+
+    let stats_text = match v.rtt_ms {
+        Some(rtt) => format!("在线 {} · {} ms", v.online_count, rtt),
+        None => format!("在线 {}", v.online_count),
+    };
+
+    let conn_btn = button(text(conn_btn_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::ToggleVisitConnection)
+        .style(move |_theme, status| {
+            if v.connection == VisitConnectionState::Offline {
+                primary_button_style(pal, status)
+            } else {
+                secondary_button_style(pal, status)
+            }
+        });
+
+    let status_header = row![
+        text(conn_text).size(13).color(conn_dot_color),
+        badge_pill(stats_text, pal),
+        space::horizontal(),
+        conn_btn,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .wrap();
+
+    let display_uid = if v.my_uid.trim().is_empty() {
+        "未分配 · Pending"
+    } else {
+        v.my_uid.trim()
+    };
+    let copy_label = if model.uid_copied_feedback {
+        "✓ 已复制 Copied"
+    } else if compact {
+        "复制 UID"
+    } else {
+        "复制 UID · Copy"
+    };
+    let mut copy_btn = button(text(copy_label).size(12))
+        .padding([5, 10])
+        .style(move |_theme, status| secondary_button_style(pal, status));
+    if !v.my_uid.trim().is_empty() {
+        copy_btn = copy_btn.on_press(PanelMessage::CopyOwnUid);
+    }
+
+    let uid_row = row![
+        text("我的 UID:").size(12).color(pal.text_secondary),
+        badge_pill(display_uid.to_string(), pal),
+        space::horizontal(),
+        copy_btn,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .wrap();
+
+    let door_chips: Vec<Element<'_, PanelMessage>> = DoorPolicy::ALL
+        .into_iter()
+        .map(|policy| {
+            let active = model.door_policy == policy;
+            let label = match policy {
+                DoorPolicy::Open => "开放 open",
+                DoorPolicy::Friends => "仅好友 friends",
+                DoorPolicy::Closed => "免打扰 closed",
+            };
+            button(text(label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::SelectDoorPolicy(policy))
+                .style(move |_theme, status| pill_button_style(pal, active, status))
+                .into()
+        })
+        .collect();
+
+    let mut status_col = column![
+        section_heading("联机串门 · Online Visit", pal),
+        status_header,
+        uid_row,
+        rule::horizontal(1),
+        text("门禁策略 · Door Policy")
+            .size(12)
+            .color(pal.text_secondary),
+        row(door_chips).spacing(6).wrap(),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if let Some(notice) = v.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        status_col = status_col.push(
+            container(text(notice).size(12).color(pal.info_fg))
+                .width(Length::Fill)
+                .padding([6, 8])
+                .style(move |_theme| tinted_banner_style(pal.info_bg, pal.info_border)),
+        );
+    }
+
+    sections.push(card_box(pal, status_col.into()));
+
+    // 2. Incoming / Outgoing Knock Banner (when present)
+    if let Some(knocker) = &v.incoming_knock_from {
+        let who = friend_display_label(knocker);
+        let knock_card = container(
+            column![
+                text(format!("🔔 {who} 正在敲门串门！ · Incoming Knock"))
+                    .size(13)
+                    .color(pal.warning_fg),
+                row![
+                    button(text("接受 · Accept").size(12))
+                        .padding([6, 12])
+                        .on_press(PanelMessage::ReplyIncomingKnock(true))
+                        .style(move |_theme, status| primary_button_style(pal, status)),
+                    button(text("婉拒 · Decline").size(12))
+                        .padding([6, 12])
+                        .on_press(PanelMessage::ReplyIncomingKnock(false))
+                        .style(move |_theme, status| secondary_button_style(pal, status)),
+                ]
+                .spacing(8)
+                .wrap(),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(10)
+        .style(move |_theme| tinted_banner_style(pal.warning_bg, pal.warning_border));
+        sections.push(knock_card.into());
+    } else if v.phase == VisitSessionPhase::OutgoingKnock {
+        let outgoing_card = container(
+            row![
+                text("🚪 正在敲门等待好友回应… · Knocking…")
+                    .size(12)
+                    .color(pal.info_fg),
+                space::horizontal(),
+                button(text("取消 · Cancel").size(12))
+                    .padding([5, 10])
+                    .on_press(PanelMessage::CancelOutgoingKnock)
+                    .style(move |_theme, status| secondary_button_style(pal, status)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        )
+        .width(Length::Fill)
+        .padding(10)
+        .style(move |_theme| tinted_banner_style(pal.info_bg, pal.info_border));
+        sections.push(outgoing_card.into());
+    }
+
+    // 3. Active Visit Banner + Dock Mode Selector (beside / free / stack / stack-host-top) + Leave
+    sections.push(render_active_visit_card(model, pal));
+
+    // 4. Friends List + Add Friend by UID Card
+    let uid_input = text_input("输入好友 UID (如 KC-7K9M3P2)…", &model.add_friend_uid_input)
+        .on_input(PanelMessage::FriendUidInputChanged)
+        .on_submit(PanelMessage::SubmitAddFriend)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
+
+    let add_btn_label = if compact { "添加" } else { "添加 · Send" };
+    let add_btn = button(text(add_btn_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitAddFriend)
+        .style(move |_theme, status| primary_button_style(pal, status));
+
+    let mut friends_col = column![
+        row![
+            section_heading(&format!("好友列表 · Friends ({})", v.friends.len()), pal),
+            space::horizontal(),
+            button(text("↻ 刷新").size(11))
+                .padding([4, 8])
+                .on_press(PanelMessage::RefreshFriends)
+                .style(move |_theme, status| secondary_button_style(pal, status)),
+        ]
+        .align_y(Alignment::Center),
+        row![uid_input, add_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if let Some(err) = &model.add_friend_error {
+        friends_col = friends_col.push(text(err).size(11).color(pal.danger_fg));
+    }
+
+    if v.friends.is_empty() {
+        friends_col = friends_col.push(
+            text("暂无好友，添加好友 UID 后即可敲门串门 · No friends saved yet")
+                .size(12)
+                .color(pal.text_secondary),
+        );
+    } else {
+        let mut list_col = column![].spacing(6).width(Length::Fill);
+        for friend in &v.friends {
+            list_col = list_col.push(render_friend_row(friend, pal, compact));
+        }
+        friends_col = friends_col.push(list_col);
+    }
+
+    sections.push(card_box(pal, friends_col.into()));
+
+    // 5. Fallback Quick Chat Input Card (supports fcitx5 Chinese IME cleanly everywhere)
+    let chat_input = text_input("输入聊天内容 (支持 fcitx5 中文)…", &model.chat_input)
+        .on_input(PanelMessage::ChatInputChanged)
+        .on_submit(PanelMessage::SubmitChat)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
+
+    let send_label = if compact { "发送" } else { "发送 · Send" };
+    let send_btn = button(text(send_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitChat)
+        .style(move |_theme, status| primary_button_style(pal, status));
+
+    let chat_card = card_box(
+        pal,
+        column![
+            section_heading("快捷聊天 · Quick Chat", pal),
+            row![chat_input, send_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            text("回车或点击发送桌宠聊天气泡 · Press Enter or Send")
+                .size(11)
+                .color(pal.text_secondary),
+        ]
+        .spacing(7)
+        .width(Length::Fill)
+        .into(),
+    );
+    sections.push(chat_card);
+
+    column(sections).spacing(10).width(Length::Fill).into()
+}
+
+fn render_active_visit_card<'a>(
+    model: &'a PanelModel,
+    pal: UiPalette,
+) -> Element<'a, PanelMessage> {
+    let v = &model.snapshot.visit;
+    let active = model.has_active_visit();
+
+    let dock_chips: Vec<Element<'_, PanelMessage>> = PANEL_DOCK_MODES
+        .into_iter()
+        .map(|mode| {
+            let selected = v.dock_mode == mode;
+            let label = match mode {
+                GuestDockMode::Beside => "并排 beside",
+                GuestDockMode::Free => "自由 free",
+                GuestDockMode::Stack => "叠猫猫 stack",
+                GuestDockMode::StackHostTop => "主猫在上 stack-host-top",
+                _ => mode.as_wire_str(),
+            };
+            button(text(label).size(12))
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectDockMode(mode))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    if active {
+        let guest_name = v
+            .active_guest_nick
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("好友 · Guest");
+        let guest_uid = v.active_guest_uid.as_deref().unwrap_or("");
+        let guest_label = if guest_uid.is_empty() {
+            format!("🐾 串门进行中：{guest_name}")
+        } else {
+            format!("🐾 串门进行中：{guest_name} ({guest_uid})")
+        };
+
+        let leave_btn = button(text("离开 · Leave").size(12))
+            .padding([5, 10])
+            .on_press(PanelMessage::LeaveVisit)
+            .style(move |_theme, status| danger_button_style(pal, status));
+
+        container(
+            column![
+                row![
+                    text(guest_label).size(13).color(pal.text_primary),
+                    space::horizontal(),
+                    leave_btn,
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap(),
+                text("停靠模式 · Dock Mode")
+                    .size(12)
+                    .color(pal.text_secondary),
+                row(dock_chips).spacing(6).wrap(),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(11)
+        .style(move |_theme| tinted_banner_style(pal.accent_soft_bg, pal.accent_border))
+        .into()
+    } else {
+        card_box(
+            pal,
+            column![
+                section_heading("访客停靠布局 · Guest Dock Mode", pal),
+                text("当前无活跃串门房间，可预先选择访客停靠位置")
+                    .size(11)
+                    .color(pal.text_secondary),
+                row(dock_chips).spacing(6).wrap(),
+            ]
+            .spacing(7)
+            .width(Length::Fill)
+            .into(),
+        )
+    }
+}
+
+fn render_friend_row<'a>(
+    friend: &'a VisitFriendSummary,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let dot_color = if friend.online {
+        pal.success
+    } else {
+        pal.text_secondary
+    };
+    let dot = if friend.online { "●" } else { "○" };
+    let name = friend_display_label(friend);
+    let knock_label = if compact { "敲门" } else { "敲门 · Knock" };
+
+    let knock_btn = button(text(knock_label).size(12))
+        .padding([4, 9])
+        .on_press(PanelMessage::KnockFriend(friend.uid.clone()))
+        .style(move |_theme, status| pill_button_style(pal, friend.online, status));
+
+    let remove_btn = button(text("×").size(12))
+        .padding([4, 8])
+        .on_press(PanelMessage::RemoveFriend(friend.uid.clone()))
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    container(
+        row![
+            text(dot).size(13).color(dot_color),
+            column![
+                text(name).size(13).color(pal.text_primary),
+                text(&friend.uid).size(11).color(pal.text_secondary),
+            ]
+            .spacing(1),
+            space::horizontal(),
+            knock_btn,
+            remove_btn,
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .wrap(),
+    )
+    .width(Length::Fill)
+    .padding([7, 9])
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(pal.bg_elevated)),
+        border: Border {
+            color: pal.border_subtle,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn friend_display_label(friend: &VisitFriendSummary) -> String {
+    if let Some(remark) = friend
+        .remark
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return remark.to_string();
+    }
+    let nick = friend.nick.trim();
+    if nick.is_empty() {
+        friend.uid.clone()
+    } else {
+        nick.to_string()
+    }
+}
+
+fn render_breed_chip<'a>(
+    breed: BreedPalette,
+    selected: bool,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let swatch_color = Color::from_rgba8(
+        breed.collar_accent[0],
+        breed.collar_accent[1],
+        breed.collar_accent[2],
+        1.0,
+    );
+    let label = if compact {
+        breed.name_zh.to_string()
+    } else {
+        format!("{} · {}", breed.name_zh, breed.name_en)
+    };
+
+    button(
+        row![text("●").size(12).color(swatch_color), text(label).size(12),]
+            .spacing(5)
+            .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .on_press(PanelMessage::SelectBreed(breed.id.to_string()))
+    .style(move |_theme, status| pill_button_style(pal, selected, status))
+    .into()
+}
+
+fn render_status_banner<'a>(banner: StatusBanner, pal: UiPalette) -> Element<'a, PanelMessage> {
+    let (bg, border, fg) = match banner.tone {
+        BannerTone::Info => (pal.info_bg, pal.info_border, pal.info_fg),
+        BannerTone::Warning => (pal.warning_bg, pal.warning_border, pal.warning_fg),
+        BannerTone::Error => (pal.danger_bg, pal.danger_border, pal.danger_fg),
+    };
+
+    container(
+        column![
+            text(banner.title).size(13).color(fg),
+            text(banner.detail).size(11).color(fg),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([9, 11])
+    .style(move |_theme| tinted_banner_style(bg, border))
+    .into()
+}
+
+fn setting_toggle_row<'a>(
+    label: &'a str,
+    is_checked: bool,
+    on_toggle: fn(bool) -> PanelMessage,
+    pal: UiPalette,
+) -> Element<'a, PanelMessage> {
+    row![
+        text(label)
+            .size(13)
+            .color(pal.text_primary)
+            .width(Length::Fill),
+        toggler(is_checked).on_toggle(on_toggle).size(18),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn section_heading<'a>(title: &str, pal: UiPalette) -> Element<'a, PanelMessage> {
+    text(title.to_string())
+        .size(13)
+        .color(pal.text_secondary)
+        .into()
+}
+
+fn badge_pill<'a>(content: String, pal: UiPalette) -> Element<'a, PanelMessage> {
+    container(text(content).size(11).color(pal.text_primary))
+        .padding([3, 8])
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(pal.bg_elevated)),
+            border: Border {
+                color: pal.border_subtle,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn card_box<'a>(pal: UiPalette, content: Element<'a, PanelMessage>) -> Element<'a, PanelMessage> {
+    container(content)
+        .width(Length::Fill)
+        .padding(11)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(pal.bg_card)),
+            text_color: Some(pal.text_primary),
+            border: Border {
+                color: pal.border_subtle,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn tinted_banner_style(bg: Color, border_color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn primary_button_style(pal: UiPalette, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => pal.accent_bg_hover,
+        _ => pal.accent_bg,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: pal.accent_fg,
+        border: Border {
+            color: pal.accent_border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn secondary_button_style(pal: UiPalette, status: button::Status) -> button::Style {
+    let border_col = match status {
+        button::Status::Hovered | button::Status::Pressed => pal.border_strong,
+        _ => pal.border_subtle,
+    };
+    button::Style {
+        background: Some(Background::Color(pal.bg_elevated)),
+        text_color: pal.text_primary,
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn danger_button_style(pal: UiPalette, status: button::Status) -> button::Style {
+    let border_col = match status {
+        button::Status::Hovered | button::Status::Pressed => pal.danger_fg,
+        _ => pal.danger_border,
+    };
+    button::Style {
+        background: Some(Background::Color(pal.danger_bg)),
+        text_color: pal.danger_fg,
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn pill_button_style(pal: UiPalette, active: bool, status: button::Status) -> button::Style {
+    if active {
+        primary_button_style(pal, status)
+    } else {
+        secondary_button_style(pal, status)
+    }
+}
+
+fn tab_button_style(pal: UiPalette, active: bool, status: button::Status) -> button::Style {
+    if active {
+        primary_button_style(pal, status)
+    } else {
+        let bg = match status {
+            button::Status::Hovered => Some(Background::Color(pal.bg_card)),
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: pal.text_secondary,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+fn pin_button_style(pal: UiPalette, pinned: bool, status: button::Status) -> button::Style {
+    if pinned {
+        button::Style {
+            background: Some(Background::Color(pal.pin_active_bg)),
+            text_color: pal.pin_active_fg,
+            border: Border {
+                color: pal.pin_active_border,
+                width: 1.2,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    } else {
+        secondary_button_style(pal, status)
+    }
+}

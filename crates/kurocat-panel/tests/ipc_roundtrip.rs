@@ -1,0 +1,321 @@
+//! Integration tests for `kurocat-panel` Unix domain socket IPC and headless UI widget construction.
+
+use std::fs;
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::time::{Duration, Instant};
+
+use kurocat_core::ipc::{
+    DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitFriendSummary,
+    VisitSessionPhase, VisitStatusSummary,
+};
+use kurocat_core::state::GuestDockMode;
+use kurocat_panel::{
+    render_panel, DoorPolicy, IpcError, PanelIpcClient, PanelIpcEvent, PanelIpcServer,
+    PanelMessage, PanelModel, PanelTab, PanelThemeMode, PanelToDaemon,
+};
+use tempfile::tempdir;
+
+#[tokio::test]
+async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect() {
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-wayland.sock");
+
+    let mut initial = DaemonSnapshot {
+        visit: VisitStatusSummary {
+            my_uid: "KC-7K9M3P2".to_string(),
+            my_nick: "三花".to_string(),
+            connection: VisitConnectionState::Online,
+            online_count: 88,
+            rtt_ms: Some(19),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    initial.settings.cat_breed = "calico".to_string();
+    initial.settings.x = Some(640);
+    initial.settings.y = Some(480);
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial.clone()).expect("bind IPC server");
+    assert!(sock_path.exists());
+
+    // Client 1 connects and immediately receives the initial DaemonSnapshot
+    let mut client1 = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client1");
+    let welcome = tokio::time::timeout(Duration::from_secs(2), client1.recv())
+        .await
+        .expect("welcome timeout")
+        .expect("welcome event");
+    assert_eq!(welcome, PanelIpcEvent::Snapshot(Box::new(initial.clone())));
+    assert_eq!(server.connected_clients(), 1);
+
+    // Client 2 also connects to verify multi-client broadcast & disconnect
+    let mut client2 = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client2");
+    let welcome2 = tokio::time::timeout(Duration::from_secs(2), client2.recv())
+        .await
+        .expect("welcome2 timeout")
+        .expect("welcome2 event");
+    assert_eq!(welcome2, PanelIpcEvent::Snapshot(Box::new(initial)));
+
+    // Client 1 sends resize + pin back-to-back, breed change, reset position, door policy, and chat
+    client1
+        .send(PanelToDaemon::PanelResized {
+            width: 480.0,
+            height: 700.0,
+        })
+        .expect("send resize");
+    client1
+        .send(PanelToDaemon::SetPinned(true))
+        .expect("send pin");
+    client1
+        .send_command(PanelCommand::SetBreed {
+            breed: "ragdoll".to_string(),
+        })
+        .expect("send breed");
+    client1
+        .send(PanelToDaemon::ResetPosition)
+        .expect("send reset position");
+    client1
+        .send(PanelToDaemon::SetDoorPolicy(DoorPolicy::Open))
+        .expect("send door policy");
+    client1
+        .send(PanelToDaemon::send_chat("晚上好，来一起摸鱼！"))
+        .expect("send chat");
+
+    // Verify server yields converted PanelCommands in exact FIFO order
+    let cmd1 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd1,
+        PanelCommand::SetMenuGeometry {
+            width: Some(480.0),
+            height: Some(700.0),
+            pinned: false,
+        }
+    );
+
+    let cmd2 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd2,
+        PanelCommand::SetMenuGeometry {
+            width: Some(480.0),
+            height: Some(700.0),
+            pinned: true,
+        }
+    );
+
+    let cmd3 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd3,
+        PanelCommand::SetBreed {
+            breed: "ragdoll".to_string()
+        }
+    );
+
+    let cmd4 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match cmd4 {
+        PanelCommand::UpdateSettings { settings } => {
+            assert_eq!(settings.x, None);
+            assert_eq!(settings.y, None);
+        }
+        other => panic!("expected UpdateSettings for ResetPosition, got {other:?}"),
+    }
+
+    let cmd5 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match cmd5 {
+        PanelCommand::UpdateSettings { settings } => {
+            assert_eq!(DoorPolicy::from_settings(&settings), DoorPolicy::Open);
+        }
+        other => panic!("expected UpdateSettings for SetDoorPolicy, got {other:?}"),
+    }
+
+    let cmd6 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd6,
+        PanelCommand::VisitSendChat {
+            text: "晚上好，来一起摸鱼！".to_string()
+        }
+    );
+
+    // Server broadcasts updated DaemonSnapshot -> both clients receive it
+    let mut updated = server.latest_snapshot();
+    updated.settings.cat_breed = "ragdoll".to_string();
+    updated.visit.phase = VisitSessionPhase::Visiting;
+    updated.visit.active_guest_uid = Some("KC-9P4Q2W8".to_string());
+    updated.visit.active_guest_nick = Some("糯米".to_string());
+    updated.visit.dock_mode = GuestDockMode::Stack;
+    server.broadcast_snapshot(updated.clone());
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), client1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), client2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev1, PanelIpcEvent::Snapshot(Box::new(updated.clone())));
+    assert_eq!(ev2, PanelIpcEvent::Snapshot(Box::new(updated)));
+
+    // Client 1 disconnects; server drops client count cleanly
+    client1.disconnect();
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() > 1 && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.connected_clients(), 1);
+
+    // Server shuts down -> remaining client2 receives Disconnected and socket file is removed
+    server.shutdown();
+    assert!(!sock_path.exists());
+
+    let disconnect_ev = tokio::time::timeout(Duration::from_secs(2), client2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(disconnect_ev, PanelIpcEvent::Disconnected);
+    assert!(!client2.is_connected());
+}
+
+#[test]
+fn synchronous_non_tokio_ipc_stale_socket_cleanup_and_active_daemon_guard() {
+    let dir = tempdir().expect("create temp dir");
+
+    // 1. Refuses to delete a regular non-socket file
+    let regular_file = dir.path().join("not-a-socket.sock");
+    fs::write(&regular_file, b"important user data").unwrap();
+    let err = PanelIpcServer::bind_at(&regular_file, DaemonSnapshot::default())
+        .err()
+        .expect("must reject regular file");
+    assert!(matches!(err, IpcError::NotASocket(_)));
+    assert_eq!(fs::read(&regular_file).unwrap(), b"important user data");
+
+    // 2. Safely removes a genuinely stale Unix domain socket left by a crashed process
+    let sock_path = dir.path().join("kurocat-wayland.sock");
+    {
+        let _stale = StdUnixListener::bind(&sock_path).expect("create raw socket");
+    }
+    assert!(sock_path.exists(), "stale socket file remains on disk");
+
+    let mut live_server = PanelIpcServer::bind_at(&sock_path, DaemonSnapshot::default())
+        .expect("recover stale socket and bind");
+
+    // 3. Refuses to clobber a currently active daemon socket
+    let conflict = PanelIpcServer::bind_at(&sock_path, DaemonSnapshot::default())
+        .err()
+        .expect("must reject active daemon socket");
+    assert!(matches!(conflict, IpcError::SocketAlreadyActive(_)));
+
+    // 4. Synchronous client + non-blocking try_recv works outside any ambient Tokio runtime
+    let mut sync_client = PanelIpcClient::connect_at(&sock_path).expect("sync connect");
+    sync_client
+        .send_command(PanelCommand::VisitConnect)
+        .expect("sync send");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_welcome = false;
+    let mut got_cmd = None;
+    while (!got_welcome || got_cmd.is_none()) && Instant::now() < deadline {
+        if let Some(PanelIpcEvent::Snapshot(_)) = sync_client.try_recv() {
+            got_welcome = true;
+        }
+        if got_cmd.is_none() {
+            got_cmd = live_server.try_recv();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got_welcome);
+    assert_eq!(got_cmd, Some(PanelCommand::VisitConnect));
+
+    // Broadcast close signal -> client receives CloseRequested
+    live_server.broadcast_close();
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_close = false;
+    while Instant::now() < close_deadline {
+        if let Some(PanelIpcEvent::CloseRequested) = sync_client.try_recv() {
+            got_close = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got_close);
+}
+
+#[test]
+fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
+    let snap = DaemonSnapshot {
+        overlay_mode: OverlayMode::GracefulFallback,
+        global_input_active: false,
+        visit: VisitStatusSummary {
+            my_uid: "KC-7K9M3P2".to_string(),
+            my_nick: "小黑猫".to_string(),
+            connection: VisitConnectionState::Online,
+            phase: VisitSessionPhase::Visiting,
+            rtt_ms: Some(24),
+            online_count: 256,
+            active_guest_uid: Some("KC-9P4Q2W8".to_string()),
+            active_guest_nick: Some("布偶搭子".to_string()),
+            dock_mode: GuestDockMode::Beside,
+            incoming_knock_from: Some(VisitFriendSummary {
+                uid: "KC-3F8H2K9".to_string(),
+                nick: "大橘".to_string(),
+                remark: Some("饭搭子".to_string()),
+                breed: Some("orange-tabby".to_string()),
+                online: true,
+            }),
+            friends: vec![
+                VisitFriendSummary {
+                    uid: "KC-9P4Q2W8".to_string(),
+                    nick: "布偶".to_string(),
+                    remark: None,
+                    breed: Some("ragdoll".to_string()),
+                    online: true,
+                },
+                VisitFriendSummary {
+                    uid: "KC-5M7N8P4".to_string(),
+                    nick: "暹罗".to_string(),
+                    remark: Some("深夜码字".to_string()),
+                    breed: Some("siamese".to_string()),
+                    online: false,
+                },
+            ],
+            notice: Some("已连接官方串门中继服务器".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut model = PanelModel::from_snapshot(snap);
+    for width in [260.0_f32, 360.0, 480.0, 720.0] {
+        let _ = model.update(PanelMessage::WindowResized {
+            width,
+            height: 640.0,
+        });
+        for theme in [PanelThemeMode::Dark, PanelThemeMode::Light] {
+            model.theme_mode = theme;
+            for tab in [PanelTab::Settings, PanelTab::Visit] {
+                let _ = model.update(PanelMessage::SelectTab(tab));
+                let _element = render_panel(&model);
+            }
+        }
+    }
+}

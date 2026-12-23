@@ -1,1 +1,29 @@
-//! On-demand pure-Rust `Panel Process` (`--panel`) communicating over a local Unix socket.
+//! On-demand pure-Rust `iced` `Panel Process` (`--panel`) and Unix domain socket IPC
+//! (`$XDG_RUNTIME_DIR/kurocat-wayland.sock`) for `kurocat-wayland` (ADR 0004).
+//!
+//! Provides:
+//! - [`ipc`]: Newline-delimited JSON protocol (`DaemonToPanel` / `PanelToDaemon`),
+//!   [`PanelIpcServer`] (hosted by the resident daemon), and [`PanelIpcClient`]
+//!   (used by the on-demand `--panel` child process).
+//! - [`state`]: Pure, headless reducer ([`PanelModel::update`]) covering tab switching,
+//!   pin toggle & blur auto-hide suppression, `>= 4px` resize thresholding & clamping
+//!   (`260..=720` x `360..=1100`), Settings/Visit controls, status banners, and live
+//!   [`kurocat_core::ipc::DaemonSnapshot`] synchronization.
+//! - [`ui`]: Responsive `iced` card UI (`tiny-skia` + `cosmic-text` CJK + Wayland `winit`)
+//!   with [`run_panel_process`] entry point.
+
+pub mod ipc;
+pub mod state;
+pub mod ui;
+
+pub use ipc::{
+    default_socket_path, DaemonToPanel, DoorPolicy, IpcError, PanelIpcClient, PanelIpcEvent,
+    PanelIpcSender, PanelIpcServer, PanelToDaemon, EXTRA_KEY_VISIT_DOOR_POLICY, MAX_IPC_LINE_BYTES,
+};
+pub use state::{
+    clamp_panel_size, initial_panel_size, normalize_friend_uid_input, BannerTone, PanelEffect,
+    PanelMessage, PanelModel, PanelTab, PanelThemeMode, StatusBanner, StatusBannerKind,
+    COMPACT_LAYOUT_WIDTH_PX, DEFAULT_PANEL_HEIGHT, DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS,
+    PANEL_DOCK_MODES, RESIZE_PERSIST_THRESHOLD_PX,
+};
+pub use ui::{render_panel, run_panel_process, PanelError};
