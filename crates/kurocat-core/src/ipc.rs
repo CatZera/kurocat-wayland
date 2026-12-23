@@ -13,15 +13,33 @@ use crate::state::{CompanionProp, GuestDockMode};
 /// Default Unix domain socket filename inside `$XDG_RUNTIME_DIR`.
 pub const IPC_SOCKET_FILE_NAME: &str = "kurocat-wayland.sock";
 
-/// Resolve the default Unix socket path for daemon <-> `Panel Process` IPC.
-pub fn default_ipc_socket_path() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid(2)` is a thread-safe POSIX syscall with no arguments or preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
+}
+
+pub(crate) fn resolve_ipc_socket_path(xdg_runtime_dir: Option<&str>, euid: u32) -> PathBuf {
+    if let Some(runtime_dir) = xdg_runtime_dir {
         let trimmed = runtime_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join(IPC_SOCKET_FILE_NAME);
         }
     }
-    PathBuf::from("/tmp").join(IPC_SOCKET_FILE_NAME)
+    PathBuf::from("/tmp").join(format!("kurocat-wayland-{euid}.sock"))
+}
+
+/// Resolve the default Unix socket path for daemon <-> `Panel Process` IPC.
+pub fn default_ipc_socket_path() -> PathBuf {
+    resolve_ipc_socket_path(
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        effective_uid(),
+    )
 }
 
 /// Active Wayland presentation mode of the pet window.
@@ -84,6 +102,16 @@ pub struct VisitFriendSummary {
     pub online: bool,
 }
 
+/// Incoming asynchronous UID friend request awaiting Accept / Decline in the `Panel Process`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFriendRequest {
+    pub req_id: String,
+    pub from_uid: String,
+    pub from_nick: String,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// Snapshot of online Visit state surfaced by the daemon to the `Panel Process`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VisitStatusSummary {
@@ -105,6 +133,8 @@ pub struct VisitStatusSummary {
     pub guest_prop: CompanionProp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incoming_knock_from: Option<VisitFriendSummary>,
+    #[serde(default)]
+    pub pending_friend_requests: Vec<PendingFriendRequest>,
     #[serde(default)]
     pub friends: Vec<VisitFriendSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +243,16 @@ pub enum PanelCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remark: Option<String>,
     },
+    VisitSendFriendRequest {
+        target_uid: String,
+        #[serde(default)]
+        note: String,
+    },
+    VisitReplyFriendRequest {
+        req_id: String,
+        from_uid: String,
+        accept: bool,
+    },
     VisitRemoveFriend {
         uid: String,
     },
@@ -250,6 +290,15 @@ mod tests {
             PanelCommand::VisitSendChat {
                 text: "下午好呀！".to_string(),
             },
+            PanelCommand::VisitSendFriendRequest {
+                target_uid: "KC-9P4Q2W8".to_string(),
+                note: "一起云自习".to_string(),
+            },
+            PanelCommand::VisitReplyFriendRequest {
+                req_id: "req-42".to_string(),
+                from_uid: "KC-9P4Q2W8".to_string(),
+                accept: true,
+            },
             PanelCommand::UpdateSettings {
                 settings: Box::new(ProfileSettings::default()),
             },
@@ -269,6 +318,12 @@ mod tests {
                 my_uid: "KC-7K9M3P2".to_string(),
                 my_nick: "小黑".to_string(),
                 connection: VisitConnectionState::Online,
+                pending_friend_requests: vec![PendingFriendRequest {
+                    req_id: "req-42".to_string(),
+                    from_uid: "KC-9P4Q2W8".to_string(),
+                    from_nick: "布偶".to_string(),
+                    note: "加个好友喵".to_string(),
+                }],
                 friends: vec![VisitFriendSummary {
                     uid: "KC-9P4Q2W8".to_string(),
                     nick: "布偶".to_string(),
@@ -284,5 +339,21 @@ mod tests {
         let encoded = serde_json::to_string(&snapshot).expect("serialize snapshot");
         let decoded: DaemonSnapshot = serde_json::from_str(&encoded).expect("deserialize snapshot");
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn ipc_socket_fallback_scopes_tmp_path_by_effective_uid() {
+        assert_eq!(
+            resolve_ipc_socket_path(Some("/run/user/1000"), 1000),
+            PathBuf::from("/run/user/1000/kurocat-wayland.sock")
+        );
+        assert_eq!(
+            resolve_ipc_socket_path(None, 1000),
+            PathBuf::from("/tmp/kurocat-wayland-1000.sock")
+        );
+        assert_eq!(
+            resolve_ipc_socket_path(Some("   "), 1001),
+            PathBuf::from("/tmp/kurocat-wayland-1001.sock")
+        );
     }
 }

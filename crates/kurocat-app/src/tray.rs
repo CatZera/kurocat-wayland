@@ -415,7 +415,12 @@ impl Tray for KuroCatTray {
 }
 
 /// Non-blocking controller for the optional background `ksni` StatusNotifierItem service.
+///
+/// Serializes state updates through a `tokio::sync::watch` channel consumed by a single
+/// background task so rapid state transitions never apply out-of-order on D-Bus.
 pub struct TrayController {
+    state_tx: Option<tokio::sync::watch::Sender<TrayState>>,
+    worker_task: Option<tokio::task::JoinHandle<()>>,
     handle: Option<Handle<KuroCatTray>>,
     rt_handle: Option<tokio::runtime::Handle>,
     last_state: TrayState,
@@ -433,16 +438,35 @@ impl TrayController {
             rt_handle.block_on(async move { tray.assume_sni_available(true).spawn().await });
 
         match spawned {
-            Ok(handle) => Self {
-                handle: Some(handle),
-                rt_handle: Some(rt_handle.clone()),
-                last_state: initial,
-            },
+            Ok(handle) => {
+                let (state_tx, mut state_rx) = tokio::sync::watch::channel(initial.clone());
+                let worker_handle = handle.clone();
+                let worker_task = rt_handle.spawn(async move {
+                    while state_rx.changed().await.is_ok() {
+                        let next = state_rx.borrow_and_update().clone();
+                        let _ = worker_handle
+                            .update(move |tray| {
+                                tray.apply_state(next);
+                            })
+                            .await;
+                    }
+                });
+
+                Self {
+                    state_tx: Some(state_tx),
+                    worker_task: Some(worker_task),
+                    handle: Some(handle),
+                    rt_handle: Some(rt_handle.clone()),
+                    last_state: initial,
+                }
+            }
             Err(err) => {
                 tracing::info!(
                     "D-Bus StatusNotifierItem tray unavailable ({err}); continuing without tray"
                 );
                 Self {
+                    state_tx: None,
+                    worker_task: None,
                     handle: None,
                     rt_handle: None,
                     last_state: initial,
@@ -451,32 +475,49 @@ impl TrayController {
         }
     }
 
-    /// Push state changes to the D-Bus tray menu & icon only when tray-visible fields changed.
+    /// Push state changes to the D-Bus tray menu & icon sequentially when tray-visible fields changed.
     pub fn sync_state(&mut self, next: TrayState) {
         if next == self.last_state {
             return;
         }
         self.last_state = next.clone();
 
-        if let (Some(handle), Some(rt)) = (&self.handle, &self.rt_handle) {
-            let handle = handle.clone();
-            rt.spawn(async move {
-                let _ = handle
-                    .update(move |tray| {
-                        tray.apply_state(next);
-                    })
-                    .await;
-            });
+        if let Some(tx) = &self.state_tx {
+            let _ = tx.send(next);
         }
     }
 
-    /// Cleanly unregister and close the D-Bus tray connection.
+    /// Cleanly stop the update worker and unregister the D-Bus tray connection.
     pub fn shutdown(&mut self) {
+        drop(self.state_tx.take());
+        let worker = self.worker_task.take();
         if let (Some(handle), Some(rt)) = (self.handle.take(), self.rt_handle.take()) {
-            rt.block_on(async move {
-                handle.shutdown().await;
-            });
+            let in_async_context = std::thread::current().name() == Some("kurocat-async")
+                || tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+                });
+            if in_async_context {
+                rt.spawn(async move {
+                    if let Some(w) = worker {
+                        let _ = w.await;
+                    }
+                    handle.shutdown().await;
+                });
+            } else {
+                rt.block_on(async move {
+                    if let Some(w) = worker {
+                        let _ = w.await;
+                    }
+                    handle.shutdown().await;
+                });
+            }
         }
+    }
+}
+
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

@@ -300,7 +300,7 @@ pub fn guest_dock_position(
     Some((raw_x, raw_y))
 }
 
-/// Scale canonical logical dimensions `(base_w, base_h)` by user profile `scale` (`0.4..=2.5`).
+/// Scale canonical logical dimensions `(base_w, base_h)` by user profile `scale` (`0.2..=2.5`).
 #[inline]
 pub fn scaled_logical_size(base_w: u32, base_h: u32, scale: f64) -> (u32, u32) {
     let s = normalize_scale(scale);

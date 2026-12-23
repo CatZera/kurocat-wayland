@@ -255,7 +255,10 @@ pub enum WaylandEvent {
     InlineChatSubmitted { surface: SurfaceId, text: String },
     /// Inline chat closed or was cancelled (`Escape` / `SetInlineChat { active: false }`).
     InlineChatClosed { surface: SurfaceId },
-    /// Compositor closed `surface` (`zwlr_layer_surface_v1.closed` or `xdg_toplevel.close`).
+    /// Non-fatal compositor closure of an `Overlay Surface` (`zwlr_layer_surface_v1.closed`)
+    /// during output hotplug or DPMS sleep; automatically remapped when an active output returns.
+    OverlaySurfaceClosed { surface: SurfaceId },
+    /// User explicitly closed a `Graceful Fallback` window (`xdg_toplevel.close`).
     SurfaceClosed { surface: SurfaceId },
 }
 
@@ -331,6 +334,8 @@ struct MappedSurface {
     integer_scale: i32,
     configured: bool,
     frame_callback_pending: bool,
+    commit_seq: u64,
+    pending_frame_seq: Option<u64>,
     force_immediate_present: bool,
     needs_redraw: bool,
     applied_input_region: Option<Vec<LogicalRect>>,
@@ -376,6 +381,7 @@ struct SurfaceEntry {
     logical_height: u32,
     position: (i32, i32),
     needs_origin_recovery: bool,
+    needs_remap: bool,
     layer: SurfaceLayer,
     visible: bool,
     last_hit_mask: Vec<LogicalRect>,
@@ -385,6 +391,7 @@ struct SurfaceEntry {
 #[derive(Debug, Clone, Copy)]
 struct DragSyncData {
     surface: SurfaceId,
+    seq: u64,
 }
 
 #[derive(Debug)]
@@ -392,7 +399,39 @@ struct ActiveDrag {
     surface: SurfaceId,
     seat: Option<WlSeat>,
     press_serial: u32,
+    pending_ack_min_seq: Option<u64>,
     session: LayerDragSession,
+}
+
+#[inline]
+fn try_ack_drag_sequence(pending_ack_min_seq: &mut Option<u64>, ack_seq: u64) -> bool {
+    if pending_ack_min_seq.is_some_and(|min_seq| ack_seq >= min_seq) {
+        *pending_ack_min_seq = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn record_layer_surface_closed(
+    id: SurfaceId,
+    main: &mut SurfaceEntry,
+    guest: &mut Option<SurfaceEntry>,
+    should_exit: &mut bool,
+    events: &mut VecDeque<WaylandEvent>,
+) {
+    let entry = match id {
+        SurfaceId::Main => Some(main),
+        SurfaceId::VisitGuest => guest.as_mut(),
+    };
+    if let Some(entry) = entry {
+        entry.mapped = None;
+        if entry.visible {
+            entry.needs_remap = true;
+        }
+    }
+    let _ = should_exit;
+    events.push_back(WaylandEvent::OverlaySurfaceClosed { surface: id });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -422,9 +461,11 @@ struct ShellState {
     text_input: WaylandTextInput,
 
     keyboard: Option<WlKeyboard>,
+    keyboard_seat: Option<WlSeat>,
     keyboard_focus_surface: Option<SurfaceId>,
     modifiers: Modifiers,
     pointer: Option<WlPointer>,
+    pointer_seat: Option<WlSeat>,
 
     overlay_mode: OverlayMode,
     grab_coordinate_mode: GrabCoordinateMode,
@@ -516,6 +557,13 @@ impl ShellState {
             return;
         }
 
+        if self.overlay_mode == OverlayMode::OverlaySurface && self.output_logical_size.is_none() {
+            if let Some(entry) = self.entry_mut(id) {
+                entry.needs_remap = true;
+            }
+            return;
+        }
+
         let wl_surface = self.compositor.create_surface(&self.qh);
         let viewport = self
             .viewporter
@@ -560,6 +608,7 @@ impl ShellState {
         };
 
         if let Some(entry) = self.entry_mut(id) {
+            entry.needs_remap = false;
             entry.mapped = Some(MappedSurface {
                 role,
                 viewport,
@@ -568,11 +617,34 @@ impl ShellState {
                 integer_scale: 1,
                 configured: false,
                 frame_callback_pending: false,
+                commit_seq: 1,
+                pending_frame_seq: None,
                 force_immediate_present: true,
                 needs_redraw: true,
                 applied_input_region: None,
                 buffers: Vec::with_capacity(2),
             });
+        }
+    }
+
+    fn remap_pending_surfaces(&mut self) {
+        if self.output_logical_size.is_none() && self.overlay_mode == OverlayMode::OverlaySurface {
+            return;
+        }
+        let order = match &self.guest {
+            Some(guest) if self.main.layer > guest.layer => {
+                [SurfaceId::VisitGuest, SurfaceId::Main]
+            }
+            _ => [SurfaceId::Main, SurfaceId::VisitGuest],
+        };
+        for id in order {
+            let should_remap = self
+                .entry(id)
+                .is_some_and(|e| e.visible && (e.mapped.is_none() || e.needs_remap));
+            if should_remap {
+                tracing::info!("re-mapping Wayland surface {:?} on active output", id);
+                self.map_surface(id);
+            }
         }
     }
 
@@ -685,6 +757,7 @@ impl ShellState {
         }
 
         let Some((mon_w, mon_h)) = resolved else {
+            self.output_logical_size = None;
             return;
         };
 
@@ -720,6 +793,7 @@ impl ShellState {
         }
 
         self.sync_docked_guest_position();
+        self.remap_pending_surfaces();
     }
 
     fn extract_output_logical_size(&self, output: &WlOutput) -> Option<(u32, u32)> {
@@ -1019,6 +1093,7 @@ impl ShellState {
                         logical_height: gh,
                         position: clamped_pos,
                         needs_origin_recovery: false,
+                        needs_remap: true,
                         layer: guest_layer,
                         visible: true,
                         last_hit_mask: Vec::new(),
@@ -1039,6 +1114,9 @@ impl ShellState {
                         return;
                     }
                     entry.visible = visible;
+                    if !visible {
+                        entry.needs_remap = false;
+                    }
                 } else {
                     return;
                 }
@@ -1275,9 +1353,11 @@ impl ShellState {
             wl_surface.damage(0, 0, i32::MAX, i32::MAX);
         }
 
+        mapped.commit_seq = mapped.commit_seq.saturating_add(1);
         if !mapped.frame_callback_pending {
             wl_surface.frame(&qh, wl_surface.clone());
             mapped.frame_callback_pending = true;
+            mapped.pending_frame_seq = Some(mapped.commit_seq);
         }
         mapped.needs_redraw = false;
         mapped.force_immediate_present = false;
@@ -1286,10 +1366,73 @@ impl ShellState {
         Ok(())
     }
 
-    fn on_drag_compositor_ack(&mut self, surface: SurfaceId) {
+    fn on_drag_compositor_ack(&mut self, surface: SurfaceId, ack_seq: u64) {
         if let Some(drag) = &mut self.active_drag {
-            if drag.surface == surface {
+            if drag.surface == surface
+                && try_ack_drag_sequence(&mut drag.pending_ack_min_seq, ack_seq)
+            {
                 drag.session.on_compositor_ack();
+            }
+        }
+    }
+
+    fn finish_or_cancel_active_drag(&mut self, surface_id: SurfaceId) {
+        if !self
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.surface == surface_id)
+        {
+            return;
+        }
+        let drag = self.active_drag.take().expect("checked active_drag");
+        if drag.session.crossed_threshold() {
+            if self.sync_surface_input_region(surface_id) {
+                if let Some(mapped) = self.entry(surface_id).and_then(|e| e.mapped.as_ref()) {
+                    if mapped.configured {
+                        mapped.wl_surface().commit();
+                    }
+                }
+            }
+            if let Some(entry) = self.entry(surface_id) {
+                self.events.push_back(WaylandEvent::SurfaceMoved {
+                    surface: surface_id,
+                    x: entry.position.0,
+                    y: entry.position.1,
+                });
+            }
+        }
+    }
+
+    fn bind_remaining_seat_capabilities(&mut self, qh: &QueueHandle<Self>) {
+        let seats: Vec<WlSeat> = self.seat_state.seats().collect();
+        for seat in seats {
+            self.text_input.ensure_for_seat(&seat, qh);
+            let Some(info) = self.seat_state.info(&seat) else {
+                continue;
+            };
+            if info.has_keyboard && self.keyboard.is_none() {
+                let kbd = self
+                    .seat_state
+                    .get_keyboard_with_repeat(
+                        qh,
+                        &seat,
+                        None,
+                        self.loop_handle.clone(),
+                        Box::new(|state, _wl_kbd, event| {
+                            state.handle_keyboard_press(event, true);
+                        }),
+                    )
+                    .or_else(|_| self.seat_state.get_keyboard(qh, &seat, None));
+                if let Ok(keyboard) = kbd {
+                    self.keyboard = Some(keyboard);
+                    self.keyboard_seat = Some(seat.clone());
+                }
+            }
+            if info.has_pointer && self.pointer.is_none() {
+                if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+                    self.pointer = Some(pointer);
+                    self.pointer_seat = Some(seat);
+                }
             }
         }
     }
@@ -1353,31 +1496,49 @@ impl ShellState {
 
         self.active_drag = Some(drag);
 
-        if step.just_started_drag {
-            self.sync_surface_input_region(surface_id);
-        }
+        let region_changed = if step.just_started_drag {
+            self.sync_surface_input_region(surface_id)
+        } else {
+            false
+        };
 
         if let Some(target) = step.new_margin {
             self.set_layer_drag_margin(surface_id, target, step.request_compositor_ack);
+        } else if region_changed {
+            if let Some(mapped) = self.entry(surface_id).and_then(|e| e.mapped.as_ref()) {
+                if mapped.configured {
+                    mapped.wl_surface().commit();
+                }
+            }
         }
     }
 
     fn set_layer_drag_margin(&mut self, id: SurfaceId, target: (i32, i32), request_sync_ack: bool) {
+        let mut committed_seq = None;
         if let Some(entry) = self.entry_mut(id) {
             entry.position = target;
             entry.needs_origin_recovery = false;
-            if let Some(mapped) = &entry.mapped {
+            if let Some(mapped) = &mut entry.mapped {
                 if let SurfaceRole::Layer(ls) = &mapped.role {
+                    mapped.commit_seq = mapped.commit_seq.saturating_add(1);
+                    committed_seq = Some(mapped.commit_seq);
                     ls.set_margin(target.1, 0, 0, target.0);
                     ls.commit();
                 }
             }
         }
         if request_sync_ack {
-            let _ = self
-                .conn
-                .display()
-                .sync(&self.qh, DragSyncData { surface: id });
+            if let Some(seq) = committed_seq {
+                if let Some(drag) = &mut self.active_drag {
+                    if drag.surface == id {
+                        drag.pending_ack_min_seq = Some(seq);
+                    }
+                }
+                let _ = self
+                    .conn
+                    .display()
+                    .sync(&self.qh, DragSyncData { surface: id, seq });
+            }
         }
         if id == SurfaceId::Main {
             self.sync_docked_guest_position();
@@ -1479,10 +1640,14 @@ impl CompositorHandler for ShellState {
         let Some(id) = self.surface_id_for_wl(surface) else {
             return;
         };
+        let mut frame_seq = None;
         if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.as_mut()) {
             mapped.frame_callback_pending = false;
+            frame_seq = mapped.pending_frame_seq.take();
         }
-        self.on_drag_compositor_ack(id);
+        if let Some(seq) = frame_seq {
+            self.on_drag_compositor_ack(id, seq);
+        }
     }
 
     fn surface_enter(
@@ -1534,15 +1699,18 @@ impl LayerShellHandler for ShellState {
         let Some(id) = self.surface_id_for_layer(layer) else {
             return;
         };
-        self.events
-            .push_back(WaylandEvent::SurfaceClosed { surface: id });
-        if id == SurfaceId::Main {
-            self.should_exit = true;
-        } else {
-            self.unmap_surface(SurfaceId::VisitGuest);
-            self.guest = None;
-            self.refresh_layer_policy();
-        }
+        tracing::info!(
+            "Overlay Surface {:?} closed by compositor (output hotplug / DPMS); standing by for remap",
+            id
+        );
+        self.unmap_surface(id);
+        record_layer_surface_closed(
+            id,
+            &mut self.main,
+            &mut self.guest,
+            &mut self.should_exit,
+            &mut self.events,
+        );
     }
 
     fn configure(
@@ -1654,12 +1822,14 @@ impl SeatHandler for ShellState {
 
             if let Ok(keyboard) = kbd {
                 self.keyboard = Some(keyboard);
+                self.keyboard_seat = Some(seat.clone());
             }
         }
 
         if capability == Capability::Pointer && self.pointer.is_none() {
             if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
                 self.pointer = Some(pointer);
+                self.pointer_seat = Some(seat);
             }
         }
     }
@@ -1667,24 +1837,61 @@ impl SeatHandler for ShellState {
     fn remove_capability(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _seat: WlSeat,
+        qh: &QueueHandle<Self>,
+        seat: WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Keyboard {
+        if capability == Capability::Keyboard && self.keyboard_seat.as_ref() == Some(&seat) {
             if let Some(kbd) = self.keyboard.take() {
                 kbd.release();
             }
+            self.keyboard_seat = None;
+            self.keyboard_focus_surface = None;
+            self.modifiers = Modifiers::default();
+            self.bind_remaining_seat_capabilities(qh);
         }
-        if capability == Capability::Pointer {
+        if capability == Capability::Pointer && self.pointer_seat.as_ref() == Some(&seat) {
+            if let Some(drag_surface) = self.active_drag.as_ref().map(|d| d.surface) {
+                self.finish_or_cancel_active_drag(drag_surface);
+            }
             if let Some(ptr) = self.pointer.take() {
                 ptr.release();
             }
+            self.pointer_seat = None;
+            self.bind_remaining_seat_capabilities(qh);
         }
     }
 
-    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {
-        self.text_input.release_seat_input();
+    fn remove_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        if self.pointer_seat.as_ref() == Some(&seat)
+            || self
+                .active_drag
+                .as_ref()
+                .and_then(|d| d.seat.as_ref())
+                .is_some_and(|s| s == &seat)
+        {
+            if let Some(drag_surface) = self.active_drag.as_ref().map(|d| d.surface) {
+                self.finish_or_cancel_active_drag(drag_surface);
+            }
+        }
+        if self.pointer_seat.as_ref() == Some(&seat) {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+            self.pointer_seat = None;
+        }
+        if self.keyboard_seat.as_ref() == Some(&seat) {
+            if let Some(kbd) = self.keyboard.take() {
+                kbd.release();
+            }
+            self.keyboard_seat = None;
+            self.keyboard_focus_surface = None;
+            self.modifiers = Modifiers::default();
+        }
+        if self.text_input.owns_seat(&seat) {
+            self.text_input.release_seat_input();
+        }
+        self.bind_remaining_seat_capabilities(qh);
     }
 }
 
@@ -1775,6 +1982,7 @@ impl PointerHandler for ShellState {
                     });
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.finish_or_cancel_active_drag(surface_id);
                     self.events.push_back(WaylandEvent::PointerLeft {
                         surface: surface_id,
                     });
@@ -1800,6 +2008,7 @@ impl PointerHandler for ShellState {
                             surface: surface_id,
                             seat: seat.clone(),
                             press_serial: serial,
+                            pending_ack_min_seq: None,
                             session: LayerDragSession::new(start_pos, event.position),
                         });
                     } else if button == BTN_RIGHT {
@@ -1998,13 +2207,16 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
                     .stage_delete_surrounding_text(before_length, after_length);
             }
             zwp_text_input_v3::Event::Done { serial } => {
-                let changed = state.inline_chat.apply_done();
+                let outcome = state.inline_chat.apply_done();
                 if let Some(active) = state.inline_chat.active_surface() {
-                    if changed {
+                    if outcome.any_changed() {
                         state.refresh_surface_inline_chat_scene(active);
                     }
-                    // Resend updated surrounding text & cursor rectangle when serial matches.
-                    if serial == state.text_input.commit_serial() {
+                    // Resend updated surrounding text & cursor rectangle ONLY when committed
+                    // text/cursor changed and the Done serial matches our latest commit.
+                    if outcome
+                        .should_sync_surrounding_text(serial, state.text_input.commit_serial())
+                    {
                         state.sync_text_input_for_surface(active, ChangeCause::InputMethod);
                     }
                 }
@@ -2024,7 +2236,7 @@ impl Dispatch<WlCallback, DragSyncData> for ShellState {
         _: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
-            state.on_drag_compositor_ack(data.surface);
+            state.on_drag_compositor_ack(data.surface, data.seq);
         }
     }
 }
@@ -2136,9 +2348,11 @@ impl WaylandShell {
             fractional_scale_manager,
             text_input: WaylandTextInput::new(text_input_manager),
             keyboard: None,
+            keyboard_seat: None,
             keyboard_focus_surface: None,
             modifiers: Modifiers::default(),
             pointer: None,
+            pointer_seat: None,
             overlay_mode,
             grab_coordinate_mode,
             output_logical_size: None,
@@ -2154,6 +2368,7 @@ impl WaylandShell {
                 logical_height: config.logical_height.max(1),
                 position: initial_pos,
                 needs_origin_recovery,
+                needs_remap: true,
                 layer: initial_layer,
                 visible: true,
                 last_hit_mask: Vec::new(),
@@ -2182,13 +2397,27 @@ impl WaylandShell {
         // BEFORE mapping Main so bottom-right placement applies on the very first commit!
         event_queue.roundtrip(&mut state)?;
         state.refresh_output_bounds(None);
+        if state.output_logical_size.is_none() {
+            // Allow one extra roundtrip in case zxdg_output_v1 logical dimensions arrived late.
+            event_queue.roundtrip(&mut state)?;
+            state.refresh_output_bounds(None);
+        }
         for seat in state.seat_state.seats() {
             state.text_input.ensure_for_seat(&seat, &qh);
         }
 
-        state.map_surface(SurfaceId::Main);
-        // Second roundtrip receives initial LayerSurface/Window configure + preferred_scale_120.
-        event_queue.roundtrip(&mut state)?;
+        if state.output_logical_size.is_some()
+            || state.overlay_mode == OverlayMode::GracefulFallback
+        {
+            state.map_surface(SurfaceId::Main);
+            // Receive initial LayerSurface/Window configure + preferred_scale_120.
+            event_queue.roundtrip(&mut state)?;
+        } else {
+            state.main.needs_remap = true;
+            tracing::info!(
+                "no active Wayland output with logical size > 0 at startup; standing by for output wake/hotplug"
+            );
+        }
 
         WaylandSource::new(conn, event_queue)
             .insert(loop_handle)
@@ -2424,5 +2653,105 @@ mod tests {
             RenderScene::Guest(g) => assert!(g.inline_chat.is_none()),
             RenderScene::Main(_) => panic!("expected Guest scene"),
         }
+    }
+
+    #[test]
+    fn layer_surface_closure_marks_needs_remap_without_exiting_or_dropping_guest() {
+        let mut main = SurfaceEntry {
+            scene: RenderScene::main(PetState::new("black")),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            position: (1200, 650),
+            needs_origin_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: None,
+        };
+        let mut guest = Some(SurfaceEntry {
+            scene: RenderScene::guest(GuestPetState::new("KC-9P4Q2W8", "糯米", "ragdoll", true)),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            position: (870, 650),
+            needs_origin_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: None,
+        });
+        let mut should_exit = false;
+        let mut events = VecDeque::new();
+
+        // Closing Main Overlay Surface (e.g. DPMS sleep / lid close / monitor unplug)
+        record_layer_surface_closed(
+            SurfaceId::Main,
+            &mut main,
+            &mut guest,
+            &mut should_exit,
+            &mut events,
+        );
+        assert!(main.needs_remap);
+        assert!(!should_exit, "layer-surface closure must not kill daemon");
+        assert!(guest.is_some(), "active VisitGuest must stay attached");
+
+        // Closing VisitGuest Overlay Surface during DPMS sleep also marks needs_remap without dropping guest
+        record_layer_surface_closed(
+            SurfaceId::VisitGuest,
+            &mut main,
+            &mut guest,
+            &mut should_exit,
+            &mut events,
+        );
+        assert!(!should_exit);
+        assert!(guest.as_ref().expect("guest preserved").needs_remap);
+        assert_eq!(
+            events.into_iter().collect::<Vec<_>>(),
+            vec![
+                WaylandEvent::OverlaySurfaceClosed {
+                    surface: SurfaceId::Main,
+                },
+                WaylandEvent::OverlaySurfaceClosed {
+                    surface: SurfaceId::VisitGuest,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sequence_gated_drag_ack_ignores_stale_pre_move_frame_callbacks() {
+        let mut mode = GrabCoordinateMode::Unprobed;
+        let mut session = LayerDragSession::new((1000, 600), (150.0, 160.0));
+        let win = (315.0, 330.0);
+        let mon = (1920.0, 1080.0);
+
+        // Initial drag step (+20px right) commits at sequence 2 and arms probe
+        let step1 = session.on_motion((170.0, 160.0), win, mon, &mut mode);
+        assert!(step1.just_started_drag);
+        assert!(step1.request_compositor_ack);
+        let mut pending_ack_min_seq = Some(2_u64);
+
+        // Stale frame callback registered at sequence 1 (before probe set_margin) must NOT ack!
+        assert!(!try_ack_drag_sequence(&mut pending_ack_min_seq, 1));
+        assert_eq!(pending_ack_min_seq, Some(2));
+
+        // Pre-move pointer motion on wlroots (still at unshifted 171.0) stays gated while unacked
+        let pre_ack_step = session.on_motion((171.0, 160.0), win, mon, &mut mode);
+        assert_eq!(pre_ack_step.detected_mode, None);
+        assert_eq!(mode, GrabCoordinateMode::Unprobed);
+
+        // Post-move sync/frame callback at sequence >= 2 ACKs the probe cleanly
+        assert!(try_ack_drag_sequence(&mut pending_ack_min_seq, 2));
+        assert_eq!(pending_ack_min_seq, None);
+        session.on_compositor_ack();
+
+        // Next wlroots motion (shifted by -20px + 2px user motion = 152.0) accurately classifies LiveSurfaceOrigin!
+        let post_ack_step = session.on_motion((152.0, 160.0), win, mon, &mut mode);
+        assert_eq!(
+            post_ack_step.detected_mode,
+            Some(GrabCoordinateMode::LiveSurfaceOrigin)
+        );
+        assert_eq!(mode, GrabCoordinateMode::LiveSurfaceOrigin);
     }
 }

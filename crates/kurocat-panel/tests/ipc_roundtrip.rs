@@ -5,8 +5,8 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitFriendSummary,
-    VisitSessionPhase, VisitStatusSummary,
+    DaemonSnapshot, OverlayMode, PanelCommand, PendingFriendRequest, VisitConnectionState,
+    VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
 };
 use kurocat_core::state::GuestDockMode;
 use kurocat_panel::{
@@ -282,6 +282,12 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
                 breed: Some("orange-tabby".to_string()),
                 online: true,
             }),
+            pending_friend_requests: vec![PendingFriendRequest {
+                req_id: "req-99".to_string(),
+                from_uid: "KC-2B3C4D5".to_string(),
+                from_nick: "奶牛猫".to_string(),
+                note: "一起敲代码呀".to_string(),
+            }],
             friends: vec![
                 VisitFriendSummary {
                     uid: "KC-9P4Q2W8".to_string(),

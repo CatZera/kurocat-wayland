@@ -629,10 +629,11 @@ impl TextEngine {
 #[inline]
 fn composite_premultiplied_over(dst: &mut [u8], sr_pm: u32, sg_pm: u32, sb_pm: u32, sa: u32) {
     let inv_sa = 255 - sa;
-    dst[0] = (sr_pm + (u32::from(dst[0]) * inv_sa + 127) / 255).min(255) as u8;
-    dst[1] = (sg_pm + (u32::from(dst[1]) * inv_sa + 127) / 255).min(255) as u8;
-    dst[2] = (sb_pm + (u32::from(dst[2]) * inv_sa + 127) / 255).min(255) as u8;
-    dst[3] = (sa + (u32::from(dst[3]) * inv_sa + 127) / 255).min(255) as u8;
+    let out_a = (sa + (u32::from(dst[3]) * inv_sa + 127) / 255).min(255);
+    dst[0] = (sr_pm + (u32::from(dst[0]) * inv_sa + 127) / 255).min(out_a) as u8;
+    dst[1] = (sg_pm + (u32::from(dst[1]) * inv_sa + 127) / 255).min(out_a) as u8;
+    dst[2] = (sb_pm + (u32::from(dst[2]) * inv_sa + 127) / 255).min(out_a) as u8;
+    dst[3] = out_a as u8;
 }
 
 /// Width heuristic used only when running headless without any system fonts installed.
@@ -655,5 +656,27 @@ fn compute_chat_scroll_x(caret_x: f32, box_width: f32) -> f32 {
         caret_x - keep_visible
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_premultiplied_over_preserves_rgb_le_alpha_invariant() {
+        for sa in (0..=255_u32).step_by(17) {
+            for sr_pm in [0, sa / 2, sa, sa.saturating_add(2).min(255)] {
+                for dst_a in (0..=255_u8).step_by(15) {
+                    for dst_c in [0, dst_a / 2, dst_a] {
+                        let mut px = [dst_c, dst_c, dst_c, dst_a];
+                        composite_premultiplied_over(&mut px, sr_pm, sr_pm, sr_pm, sa);
+                        assert!(px[0] <= px[3], "r={} > a={}", px[0], px[3]);
+                        assert!(px[1] <= px[3], "g={} > a={}", px[1], px[3]);
+                        assert!(px[2] <= px[3], "b={} > a={}", px[2], px[3]);
+                    }
+                }
+            }
+        }
     }
 }

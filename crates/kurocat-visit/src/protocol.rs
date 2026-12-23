@@ -7,6 +7,9 @@
 
 use std::collections::BTreeMap;
 
+use kurocat_core::profile::{
+    is_valid_visit_uid as core_is_valid_visit_uid, normalize_visit_uid_input,
+};
 use kurocat_core::{breed_palette, BreedPattern, CompanionProp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,10 +27,6 @@ pub const MAX_BUBBLE_OR_NOTE_CHARS: usize = 24;
 /// Maximum inbound chat bubble character length (`desktopVisit.ts` `.slice(0, 32)`).
 pub const MAX_INBOUND_BUBBLE_CHARS: usize = 32;
 
-/// Unambiguous 31-char alphanumeric Visit UID alphabet (`visitTypes.ts` `UID_ALPHABET`).
-const UID_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-const UID_DIGITS: &[u8] = b"23456789";
-
 /// Errors returned when parsing an inbound WebSocket JSON frame.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -44,85 +43,16 @@ pub fn trim_and_bound_chars(raw: &str, max_chars: usize) -> String {
     raw.trim().chars().take(max_chars).collect()
 }
 
-fn is_unambiguous_7char_body(body: &str) -> bool {
-    body.len() == 7 && body.bytes().all(|b| UID_ALPHABET.contains(&b))
-}
-
-fn is_legacy_6digit_body(body: &str) -> bool {
-    body.len() == 6 && body.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_canonical_vanity_uid(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    if !(3..=20).contains(&bytes.len()) {
-        return false;
-    }
-    if lower.starts_with("kc-") || lower.starts_with("anon-") {
-        return false;
-    }
-    bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-}
-
 /// Returns `true` when `uid` matches official `UID_PATTERN` (`KC-XXXXXXX`, `KC-DDDDDD`, or canonical lowercase vanity UID).
+#[inline]
 pub fn is_valid_visit_uid(uid: &str) -> bool {
-    if let Some(body) = uid.strip_prefix("KC-") {
-        return is_unambiguous_7char_body(body) || is_legacy_6digit_body(body);
-    }
-    is_canonical_vanity_uid(uid)
+    core_is_valid_visit_uid(uid)
 }
 
 /// Normalize user-entered or wire Visit UID strings identically to `normalizeUidInput` in `visitTypes.ts`.
+#[inline]
 pub fn normalize_uid_input(raw: &str) -> String {
-    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() {
-        return String::new();
-    }
-
-    let upper = compact.to_ascii_uppercase();
-    if let Some(body) = upper.strip_prefix("KC-") {
-        if is_unambiguous_7char_body(body) || is_legacy_6digit_body(body) {
-            return upper;
-        }
-    }
-
-    if upper.starts_with("KC") {
-        let stripped = upper
-            .strip_prefix("KC-")
-            .or_else(|| upper.strip_prefix("KC"));
-        if let Some(rest) = stripped {
-            let body: String = rest.chars().filter(|c| *c != '-').collect();
-            if is_unambiguous_7char_body(&body) || is_legacy_6digit_body(&body) {
-                return format!("KC-{body}");
-            }
-            if upper.starts_with("KC-")
-                || rest.starts_with('-')
-                || body.bytes().any(|b| b.is_ascii_digit())
-            {
-                return upper;
-            }
-        }
-    }
-
-    let body_no_dash: String = upper.chars().filter(|c| *c != '-').collect();
-    if is_legacy_6digit_body(&body_no_dash) {
-        return format!("KC-{body_no_dash}");
-    }
-    if is_unambiguous_7char_body(&body_no_dash)
-        && body_no_dash.bytes().any(|b| UID_DIGITS.contains(&b))
-        && !compact.contains('_')
-    {
-        return format!("KC-{body_no_dash}");
-    }
-
-    let lower = compact.to_ascii_lowercase();
-    if is_canonical_vanity_uid(&lower) {
-        return lower;
-    }
-
-    upper
+    normalize_visit_uid_input(raw)
 }
 
 /// Sanitize a list of friend UIDs (normalizing, deduplicating while preserving order, capping at 200).
@@ -311,7 +241,7 @@ pub enum VisitCollarColor {
 }
 
 impl VisitCollarColor {
-    fn from_wire_str(raw: &str) -> Self {
+    pub fn from_wire_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "red" => Self::Red,
             "blue" => Self::Blue,
@@ -339,14 +269,18 @@ pub struct VisitCrownConfig {
     pub variant: VisitCrownVariant,
 }
 
-/// Official fish collar name-tag config on `VisitCatAppearance`.
+/// Official fish collar name-tag config on `VisitCatAppearance` (`catNameTag.ts` / `desktopVisit.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct VisitNameTagConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub material: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visible: Option<bool>,
+    pub with_bell: Option<bool>,
 }
 
 /// Compact serializable wardrobe accessories payload (`VisitAccessoryPayload` in `visitTypes.ts`).
@@ -414,11 +348,19 @@ pub struct VisitCatAppearance {
     pub render_mode: Option<VisitRenderDim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plaza_short_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "hasCustomParts3D",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub has_custom_parts_3d: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hasOpen3D", default, skip_serializing_if = "Option::is_none")]
     pub has_open_3d: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "hasSprite2D",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub has_sprite_2d: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessories: Option<VisitAccessoryPayload>,
@@ -440,6 +382,7 @@ impl VisitCatAppearance {
         let tag_clean = name_tag
             .map(|n| trim_and_bound_chars(n, MAX_NICK_CHARS))
             .filter(|n| !n.is_empty());
+        let enabled = tag_clean.is_some();
 
         Self {
             skin: VisitSkinConfig {
@@ -456,8 +399,10 @@ impl VisitCatAppearance {
             },
             collar: VisitCollarColor::None,
             name_tag: VisitNameTagConfig {
-                visible: Some(tag_clean.is_some()),
-                name: tag_clean,
+                enabled,
+                name: tag_clean.unwrap_or_default(),
+                material: Some("silver".to_string()),
+                with_bell: Some(true),
             },
             santa_hat: None,
             christmas_scarf: None,
@@ -501,13 +446,32 @@ impl VisitCatAppearance {
             .unwrap_or(VisitCollarColor::None);
 
         let name_tag = if let Some(nt) = obj.get("nameTag").and_then(Value::as_object) {
+            let name = nt
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| trim_and_bound_chars(s, MAX_NICK_CHARS))
+                .unwrap_or_default();
+            let enabled = nt
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .or_else(|| nt.get("visible").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let material = nt
+                .get("material")
+                .and_then(Value::as_str)
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| {
+                    matches!(
+                        m.as_str(),
+                        "gold" | "silver" | "rose" | "cobalt" | "obsidian" | "cream" | "crimson"
+                    )
+                });
+            let with_bell = nt.get("withBell").and_then(Value::as_bool);
             VisitNameTagConfig {
-                name: nt
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(|s| trim_and_bound_chars(s, MAX_NICK_CHARS))
-                    .filter(|s| !s.is_empty()),
-                visible: nt.get("visible").and_then(Value::as_bool),
+                enabled,
+                name,
+                material,
+                with_bell,
             }
         } else {
             VisitNameTagConfig::default()
@@ -1863,13 +1827,44 @@ mod tests {
             json!({ "t": "v_key", "z": 3 })
         );
 
-        let v_skin = serialize_and_check(&OutboundFrame::VSkin { appearance });
+        let mut full_appearance = appearance;
+        full_appearance.has_custom_parts_3d = Some(true);
+        full_appearance.has_open_3d = Some(false);
+        full_appearance.has_sprite_2d = Some(true);
+        let v_skin = serialize_and_check(&OutboundFrame::VSkin {
+            appearance: full_appearance,
+        });
         assert_eq!(v_skin["t"], "v_skin");
         assert_eq!(v_skin["appearance"]["skin"]["id"], "ragdoll");
         assert!(v_skin["appearance"]["skin"]["furColor"]
             .as_str()
             .unwrap()
             .starts_with('#'));
+        // Exact official nameTag & 3D/2D casing keys (and zero `"visible"` on nameTag!)
+        assert_eq!(v_skin["appearance"]["nameTag"]["enabled"], json!(true));
+        assert_eq!(v_skin["appearance"]["nameTag"]["name"], json!("糯米"));
+        assert_eq!(v_skin["appearance"]["nameTag"]["material"], json!("silver"));
+        assert_eq!(v_skin["appearance"]["nameTag"]["withBell"], json!(true));
+        assert!(
+            v_skin["appearance"]["nameTag"].get("visible").is_none(),
+            "nameTag must never serialize a non-official `visible` key"
+        );
+        assert_eq!(v_skin["appearance"]["hasCustomParts3D"], json!(true));
+        assert_eq!(v_skin["appearance"]["hasOpen3D"], json!(false));
+        assert_eq!(v_skin["appearance"]["hasSprite2D"], json!(true));
+        assert!(v_skin["appearance"].get("hasCustomParts3d").is_none());
+        assert!(v_skin["appearance"].get("hasOpen3d").is_none());
+        assert!(v_skin["appearance"].get("hasSprite2d").is_none());
+
+        let round_tripped =
+            VisitCatAppearance::from_inbound_value(v_skin.get("appearance")).expect("parse v_skin");
+        assert!(round_tripped.name_tag.enabled);
+        assert_eq!(round_tripped.name_tag.name, "糯米");
+        assert_eq!(round_tripped.name_tag.material.as_deref(), Some("silver"));
+        assert_eq!(round_tripped.name_tag.with_bell, Some(true));
+        assert_eq!(round_tripped.has_custom_parts_3d, Some(true));
+        assert_eq!(round_tripped.has_open_3d, Some(false));
+        assert_eq!(round_tripped.has_sprite_2d, Some(true));
 
         assert_eq!(
             serialize_and_check(&OutboundFrame::prop(VisitWireProp::Cushion, false)),

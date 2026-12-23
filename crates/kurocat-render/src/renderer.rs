@@ -431,6 +431,9 @@ impl MainPetScene {
 }
 
 /// Extract optional visible `catNameTags[breed]` from lossless `ProfileSettings::extra`.
+///
+/// Official `settings.json` `catNameTags` entries use `{ hidden: bool, name: String, material: String }`
+/// where `hidden` defaults to `false` (shown whenever `!hidden` and `name` is non-empty).
 fn extract_profile_name_tag(
     settings: &ProfileSettings,
     canonical_breed: &str,
@@ -441,11 +444,11 @@ fn extract_profile_name_tag(
         .get(raw_breed.trim())
         .or_else(|| tags.get(canonical_breed))?
         .as_object()?;
-    let visible = entry
-        .get("visible")
+    let hidden = entry
+        .get("hidden")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    if !visible {
+    if hidden {
         return None;
     }
     let name = entry.get("name")?.as_str()?.trim();

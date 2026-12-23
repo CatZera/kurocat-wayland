@@ -15,10 +15,12 @@ use iced::{
     Task, Theme,
 };
 use kurocat_core::breeds::{all_breeds, BreedPalette};
-use kurocat_core::ipc::{VisitConnectionState, VisitFriendSummary, VisitSessionPhase};
+use kurocat_core::ipc::{
+    PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
+};
 use kurocat_core::profile::{
     MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN,
-    SCALE_MAX, SCALE_MIN,
+    SCALE_MAX, SCALE_MIN, SOUND_VOLUME_MAX, SOUND_VOLUME_MIN,
 };
 use kurocat_core::state::GuestDockMode;
 use thiserror::Error;
@@ -464,6 +466,7 @@ fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'
     };
     let visit_badge = if model.snapshot.visit.incoming_knock_from.is_some()
         || model.snapshot.visit.phase == VisitSessionPhase::IncomingKnock
+        || !model.snapshot.visit.pending_friend_requests.is_empty()
     {
         " 🔔"
     } else if model.snapshot.visit.connection == VisitConnectionState::Online {
@@ -627,11 +630,32 @@ fn render_settings_tab(
         .into(),
     ));
 
-    // 4. Window & Appearance Toggles Card
+    // 4. Window, Keyboard & Hotkeys Card
+    let active_pause_hk = if s.pause_hotkey.trim().is_empty() {
+        "未启用 Off".to_string()
+    } else {
+        s.pause_hotkey.trim().to_string()
+    };
+    let hk_input = text_input(
+        "暂停热键 (如 Alt+Shift+P，留空关闭)…",
+        &model.pause_hotkey_input,
+    )
+    .on_input(PanelMessage::PauseHotkeyInputChanged)
+    .on_submit(PanelMessage::SubmitPauseHotkey)
+    .size(13)
+    .padding([6, 8])
+    .width(Length::Fill);
+
+    let hk_apply_label = if compact { "应用" } else { "应用 · Apply" };
+    let hk_apply_btn = button(text(hk_apply_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitPauseHotkey)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
     let behavior_card = card_box(
         pal,
         column![
-            section_heading("窗口与外观 · Window & Keyboard", pal),
+            section_heading("窗口、外观与快捷键 · Window & Hotkeys", pal),
             setting_toggle_row(
                 "置顶显示 · Always on Top",
                 s.always_on_top,
@@ -662,6 +686,24 @@ fn render_settings_tab(
                 PanelMessage::TogglePaused,
                 pal,
             ),
+            rule::horizontal(1),
+            setting_toggle_row(
+                "表情快捷键 · Expression Hotkeys",
+                s.expression_hotkeys,
+                PanelMessage::ToggleExpressionHotkeys,
+                pal,
+            ),
+            row![
+                text("暂停快捷键 · Pause Hotkey")
+                    .size(13)
+                    .color(pal.text_primary),
+                space::horizontal(),
+                badge_pill(active_pause_hk, pal),
+            ]
+            .align_y(Alignment::Center),
+            row![hk_input, hk_apply_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
         ]
         .spacing(9)
         .width(Length::Fill)
@@ -670,6 +712,26 @@ fn render_settings_tab(
     sections.push(behavior_card);
 
     // 5. Audio & Guest Typing Feedback Toggles Card
+    let volume_val =
+        (s.sound_volume as f32).clamp(SOUND_VOLUME_MIN as f32, SOUND_VOLUME_MAX as f32);
+    let volume_row = column![
+        row![
+            text("音量大小 · Sound Volume")
+                .size(13)
+                .color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(format!("{:.0}%", s.sound_volume * 100.0), pal),
+        ]
+        .align_y(Alignment::Center),
+        slider(
+            (SOUND_VOLUME_MIN as f32)..=(SOUND_VOLUME_MAX as f32),
+            volume_val,
+            PanelMessage::SoundVolumeChanged
+        )
+        .step(0.01_f32),
+    ]
+    .spacing(4);
+
     let audio_visit_card = card_box(
         pal,
         column![
@@ -692,6 +754,7 @@ fn render_settings_tab(
                 PanelMessage::ToggleSoundMuted,
                 pal,
             ),
+            volume_row,
             rule::horizontal(1),
             setting_toggle_row(
                 "访客打字反馈 · Guest Typing Feedback",
@@ -883,7 +946,31 @@ fn render_visit_tab(
     // 3. Active Visit Banner + Dock Mode Selector (beside / free / stack / stack-host-top) + Leave
     sections.push(render_active_visit_card(model, pal));
 
-    // 4. Friends List + Add Friend by UID Card
+    // 3b. Pending Incoming UID Friend Requests Banner (when present)
+    if !v.pending_friend_requests.is_empty() {
+        let mut req_list = column![section_heading(
+            &format!(
+                "📩 待处理好友申请 · Friend Requests ({})",
+                v.pending_friend_requests.len()
+            ),
+            pal
+        )]
+        .spacing(7)
+        .width(Length::Fill);
+
+        for req in &v.pending_friend_requests {
+            req_list = req_list.push(render_pending_friend_request_row(req, pal, compact));
+        }
+        sections.push(
+            container(req_list)
+                .width(Length::Fill)
+                .padding(10)
+                .style(move |_theme| tinted_banner_style(pal.warning_bg, pal.warning_border))
+                .into(),
+        );
+    }
+
+    // 4. Friends List + Send UID Friend Request Card
     let uid_input = text_input("输入好友 UID (如 KC-7K9M3P2)…", &model.add_friend_uid_input)
         .on_input(PanelMessage::FriendUidInputChanged)
         .on_submit(PanelMessage::SubmitAddFriend)
@@ -891,7 +978,21 @@ fn render_visit_tab(
         .padding([6, 8])
         .width(Length::Fill);
 
-    let add_btn_label = if compact { "添加" } else { "添加 · Send" };
+    let note_input = text_input(
+        "好友申请附言 (可选 · Optional note)…",
+        &model.add_friend_note_input,
+    )
+    .on_input(PanelMessage::FriendNoteInputChanged)
+    .on_submit(PanelMessage::SubmitAddFriend)
+    .size(12)
+    .padding([5, 8])
+    .width(Length::Fill);
+
+    let add_btn_label = if compact {
+        "申请"
+    } else {
+        "加好友 · Request"
+    };
     let add_btn = button(text(add_btn_label).size(12))
         .padding([6, 11])
         .on_press(PanelMessage::SubmitAddFriend)
@@ -910,6 +1011,7 @@ fn render_visit_tab(
         row![uid_input, add_btn]
             .spacing(6)
             .align_y(Alignment::Center),
+        note_input,
     ]
     .spacing(8)
     .width(Length::Fill);
@@ -1049,6 +1151,75 @@ fn render_active_visit_card<'a>(
             .into(),
         )
     }
+}
+
+fn render_pending_friend_request_row<'a>(
+    req: &'a PendingFriendRequest,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let accept_label = if compact {
+        "接受"
+    } else {
+        "接受 · Accept"
+    };
+    let decline_label = if compact {
+        "婉拒"
+    } else {
+        "婉拒 · Decline"
+    };
+
+    let accept_btn = button(text(accept_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::ReplyFriendRequest {
+            req_id: req.req_id.clone(),
+            from_uid: req.from_uid.clone(),
+            accept: true,
+        })
+        .style(move |_theme, status| primary_button_style(pal, status));
+
+    let decline_btn = button(text(decline_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::ReplyFriendRequest {
+            req_id: req.req_id.clone(),
+            from_uid: req.from_uid.clone(),
+            accept: false,
+        })
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    let who = if req.from_nick.trim().is_empty() {
+        req.from_uid.clone()
+    } else {
+        format!("{} ({})", req.from_nick.trim(), req.from_uid)
+    };
+
+    let mut info_col = column![text(who).size(13).color(pal.text_primary)].spacing(2);
+    if !req.note.trim().is_empty() {
+        info_col = info_col.push(
+            text(format!("「{}」", req.note.trim()))
+                .size(11)
+                .color(pal.text_secondary),
+        );
+    }
+
+    container(
+        row![info_col, space::horizontal(), accept_btn, decline_btn]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .wrap(),
+    )
+    .width(Length::Fill)
+    .padding([7, 9])
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(pal.bg_card)),
+        border: Border {
+            color: pal.border_subtle,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 fn render_friend_row<'a>(

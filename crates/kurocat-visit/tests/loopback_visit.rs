@@ -798,3 +798,137 @@ async fn handles_profile_door_policy_uid_friends_knock_cancel_and_validated_redi
     timeout(TEST_TIMEOUT, gateway_task).await.unwrap().unwrap();
     timeout(TEST_TIMEOUT, node_task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn queues_pending_knock_and_friend_request_while_offline_or_connecting_and_flushes_after_registered(
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback TcpListener");
+    let addr = listener.local_addr().expect("local_addr");
+    let ws_url = format!("ws://{addr}/ws/visit");
+
+    let server_task = tokio::spawn(async move {
+        // Delay accept slightly so Connect + Knock + SendUidFriendRequest arrive mid-handshake
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (tcp, _) = timeout(TEST_TIMEOUT, listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept tcp");
+        let mut ws = accept_async(tcp).await.expect("accept_async ws");
+
+        // 1. Must receive `register` first (never knock/uid_friend_req before register!)
+        let reg = recv_json_frame(&mut ws).await;
+        assert_eq!(reg["t"], "register");
+
+        // Delay `registered` slightly to exercise post-socket pre-registered queueing too
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_json_frame(
+            &mut ws,
+            json!({
+                "t": "registered",
+                "uid": "KC-7K9M3P2",
+                "assigned": false,
+                "nick": "小黑",
+                "onlineCount": 18
+            }),
+        )
+        .await;
+
+        // 2. Immediately after `registered`, receive queued `uid_friend_req` and `knock`!
+        let friend_req = recv_json_frame(&mut ws).await;
+        assert_eq!(
+            friend_req,
+            json!({
+                "t": "uid_friend_req",
+                "targetUid": "KC-9P4Q2W8",
+                "note": "加个好友一起敲代码"
+            })
+        );
+
+        let knock = recv_json_frame(&mut ws).await;
+        assert_eq!(knock["t"], "knock");
+        assert_eq!(knock["targetUid"], "KC-9P4Q2W8");
+        assert_eq!(knock["mode"], "desk");
+        assert_eq!(knock["appearance"]["nameTag"]["enabled"], json!(true));
+        assert_eq!(knock["appearance"]["nameTag"]["name"], json!("小黑"));
+        assert!(knock["appearance"]["nameTag"].get("visible").is_none());
+
+        send_json_frame(
+            &mut ws,
+            json!({
+                "t": "knock_sent",
+                "targetUid": "KC-9P4Q2W8",
+                "targetNick": "糯米"
+            }),
+        )
+        .await;
+
+        let _ = timeout(TEST_TIMEOUT, ws.next()).await;
+    });
+
+    let mut config = VisitClientConfig::new("KC-7K9M3P2", "小黑", "black").with_ws_url(ws_url);
+    config.immediate_ping_on_register = false;
+
+    let mut client = VisitClientHandle::spawn_offline(config).expect("spawn offline client");
+
+    // Issue Connect + immediate SendUidFriendRequest + Knock while still Offline / Connecting!
+    client
+        .send(kurocat_visit::VisitCommand::Connect)
+        .expect("send Connect");
+    client
+        .send(kurocat_visit::VisitCommand::SendUidFriendRequest {
+            target_uid: "9p4q2w8".to_string(),
+            note: "加个好友一起敲代码".to_string(),
+        })
+        .expect("send queued uid_friend_req");
+    client
+        .knock(
+            "9p4q2w8",
+            VisitHubMode::Desk,
+            Some(VisitCatAppearance::from_breed("black", Some("小黑"))),
+        )
+        .expect("send queued knock");
+
+    let sent_ev =
+        next_matching_event(&mut client, |e| matches!(e, VisitEvent::KnockSent { .. })).await;
+    assert_eq!(
+        sent_ev,
+        VisitEvent::KnockSent {
+            target_uid: "KC-9P4Q2W8".to_string(),
+            target_nick: "糯米".to_string(),
+        }
+    );
+
+    client.shutdown().await.expect("clean shutdown");
+    timeout(TEST_TIMEOUT, server_task)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+
+    // Also verify connection failure clears queued knock and emits ServerError so UI never hangs
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let mut dead_cfg = VisitClientConfig::new("KC-7K9M3P2", "小黑", "black")
+        .with_ws_url(format!("ws://{dead_addr}/ws/visit"));
+    dead_cfg.reconnect_min_delay = Duration::from_millis(200);
+    let mut dead_client = VisitClientHandle::spawn_offline(dead_cfg).unwrap();
+    dead_client
+        .send(kurocat_visit::VisitCommand::Connect)
+        .unwrap();
+    dead_client
+        .knock("KC-9P4Q2W8", VisitHubMode::Desk, None)
+        .unwrap();
+
+    let err_ev = next_matching_event(&mut dead_client, |e| {
+        matches!(e, VisitEvent::ServerError { .. })
+    })
+    .await;
+    assert!(matches!(
+        err_ev,
+        VisitEvent::ServerError { ref code, .. } if code == "CONNECT_FAILED"
+    ));
+    dead_client.shutdown().await.unwrap();
+}

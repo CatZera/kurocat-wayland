@@ -22,6 +22,6 @@ pub use shell::{
     WaylandShellConfig, DEFAULT_BOTTOM_RIGHT_PADDING,
 };
 pub use text_input::{
-    inline_chat_cursor_rect, surrounding_text_window, InlineChatAction, InlineChatController,
-    MAX_INLINE_CHAT_TEXT_BYTES, MAX_WAYLAND_SURROUNDING_TEXT_BYTES,
+    inline_chat_cursor_rect, surrounding_text_window, ImeDoneOutcome, InlineChatAction,
+    InlineChatController, MAX_INLINE_CHAT_TEXT_BYTES, MAX_WAYLAND_SURROUNDING_TEXT_BYTES,
 };

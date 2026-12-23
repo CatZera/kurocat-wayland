@@ -35,7 +35,7 @@ use crate::protocol::{
     FriendOnlineStatus, InboundFrame, NtpClockState, OutboundFrame, VisitCatAppearance,
     VisitDoorPolicy, VisitHubMode, VisitIncomingFriendRequest, VisitIncomingKnock,
     VisitMatchLobbyStats, VisitPeerProfile, VisitPetKind, VisitRenderDim, VisitRoomInfo,
-    VisitWireProp, MAX_BUBBLE_OR_NOTE_CHARS, MAX_NICK_CHARS,
+    VisitWireProp, MAX_BUBBLE_OR_NOTE_CHARS, MAX_NICK_CHARS, MAX_WIRE_FRIENDS,
 };
 
 /// Default initial reconnect backoff delay (`1s`).
@@ -55,6 +55,8 @@ const REDIRECT_WINDOW: Duration = Duration::from_secs(30);
 const REDIRECT_DELAY: Duration = Duration::from_millis(50);
 const REDIRECT_FAILBACK_THRESHOLD: u32 = 3;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
+const MAX_PENDING_FRIEND_COMMANDS: usize = 32;
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -626,6 +628,20 @@ enum SessionOutcome {
     Shutdown,
 }
 
+#[derive(Debug, Clone)]
+struct PendingKnockCommand {
+    target_uid: String,
+    mode: VisitHubMode,
+    appearance: Option<VisitCatAppearance>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingUidFriendReply {
+    req_id: String,
+    from_uid: String,
+    accept: bool,
+}
+
 struct VisitWorker {
     initial_url: Url,
     active_url: Url,
@@ -646,6 +662,10 @@ struct VisitWorker {
     ntp: NtpClockState,
     online_count: u32,
     active_room: Option<VisitRoomInfo>,
+    pending_knock: Option<PendingKnockCommand>,
+    pending_uid_friend_reqs: VecDeque<(String, String)>,
+    pending_uid_friend_replies: VecDeque<PendingUidFriendReply>,
+    pending_check_friends: Vec<String>,
     consecutive_failures: u32,
     current_backoff: Duration,
     redirect_timestamps: VecDeque<Instant>,
@@ -700,6 +720,10 @@ impl VisitWorker {
             ntp: NtpClockState::new(),
             online_count: 1,
             active_room: None,
+            pending_knock: None,
+            pending_uid_friend_reqs: VecDeque::new(),
+            pending_uid_friend_replies: VecDeque::new(),
+            pending_check_friends: Vec::new(),
             consecutive_failures: 0,
             current_backoff: min_delay,
             redirect_timestamps: VecDeque::new(),
@@ -727,6 +751,96 @@ impl VisitWorker {
         }
     }
 
+    fn queue_pending_knock(
+        &mut self,
+        target_uid: &str,
+        mode: VisitHubMode,
+        appearance: Option<VisitCatAppearance>,
+    ) {
+        let clean_target = normalize_uid_input(target_uid);
+        if !clean_target.is_empty() && is_valid_visit_uid(&clean_target) {
+            self.pending_knock = Some(PendingKnockCommand {
+                target_uid: clean_target,
+                mode,
+                appearance,
+            });
+        }
+    }
+
+    fn cancel_pending_knock(&mut self, target_uid: &str) -> bool {
+        let clean_target = normalize_uid_input(target_uid);
+        if self
+            .pending_knock
+            .as_ref()
+            .is_some_and(|k| k.target_uid.eq_ignore_ascii_case(&clean_target))
+        {
+            self.pending_knock = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn queue_pending_uid_friend_req(&mut self, target_uid: &str, note: &str) {
+        let clean_target = normalize_uid_input(target_uid);
+        if clean_target.is_empty() || !is_valid_visit_uid(&clean_target) {
+            return;
+        }
+        let clean_note = trim_and_bound_chars(note, MAX_BUBBLE_OR_NOTE_CHARS);
+        self.pending_uid_friend_reqs
+            .retain(|(uid, _)| !uid.eq_ignore_ascii_case(&clean_target));
+        if self.pending_uid_friend_reqs.len() >= MAX_PENDING_FRIEND_COMMANDS {
+            self.pending_uid_friend_reqs.pop_front();
+        }
+        self.pending_uid_friend_reqs
+            .push_back((clean_target, clean_note));
+    }
+
+    fn queue_pending_uid_friend_reply(&mut self, req_id: &str, from_uid: &str, accept: bool) {
+        let clean_from = normalize_uid_input(from_uid);
+        if clean_from.is_empty() || !is_valid_visit_uid(&clean_from) {
+            return;
+        }
+        self.pending_uid_friend_replies.retain(|item| {
+            !(item.from_uid.eq_ignore_ascii_case(&clean_from) && item.req_id == req_id)
+        });
+        if self.pending_uid_friend_replies.len() >= MAX_PENDING_FRIEND_COMMANDS {
+            self.pending_uid_friend_replies.pop_front();
+        }
+        self.pending_uid_friend_replies
+            .push_back(PendingUidFriendReply {
+                req_id: req_id.to_string(),
+                from_uid: clean_from,
+                accept,
+            });
+    }
+
+    fn queue_pending_check_friends(&mut self, uids: &[String]) {
+        for uid in sanitize_friend_uids(uids) {
+            if self.pending_check_friends.len() >= MAX_WIRE_FRIENDS {
+                break;
+            }
+            if !self.pending_check_friends.contains(&uid) {
+                self.pending_check_friends.push(uid);
+            }
+        }
+    }
+
+    fn fail_or_clear_pending_commands(&mut self, emit_error: bool) {
+        let had_knock = self.pending_knock.take().is_some();
+        let had_friend_reqs = !self.pending_uid_friend_reqs.is_empty();
+        self.pending_uid_friend_reqs.clear();
+        self.pending_uid_friend_replies.clear();
+        self.pending_check_friends.clear();
+
+        if emit_error && (had_knock || had_friend_reqs) {
+            self.emit(VisitEvent::ServerError {
+                code: "CONNECT_FAILED".to_string(),
+                message: "连接串门服务器失败，待发送请求已取消".to_string(),
+            });
+        }
+    }
+
     fn apply_offline_mutation(&mut self, cmd: &VisitCommand) {
         match cmd {
             VisitCommand::UpdateProfile { nick, breed } => {
@@ -745,6 +859,32 @@ impl VisitWorker {
                 if !clean.is_empty() {
                     self.friend_uids.retain(|u| u != &clean);
                 }
+            }
+            VisitCommand::Knock {
+                target_uid,
+                mode,
+                appearance,
+            } => {
+                self.queue_pending_knock(target_uid, *mode, appearance.clone());
+            }
+            VisitCommand::CancelKnock { target_uid } => {
+                self.cancel_pending_knock(target_uid);
+            }
+            VisitCommand::Leave => {
+                self.pending_knock = None;
+            }
+            VisitCommand::SendUidFriendRequest { target_uid, note } => {
+                self.queue_pending_uid_friend_req(target_uid, note);
+            }
+            VisitCommand::ReplyUidFriendRequest {
+                req_id,
+                from_uid,
+                accept,
+            } => {
+                self.queue_pending_uid_friend_reply(req_id, from_uid, *accept);
+            }
+            VisitCommand::CheckFriends { uids } => {
+                self.queue_pending_check_friends(uids);
             }
             _ => {}
         }
@@ -779,6 +919,7 @@ impl VisitWorker {
             let ws_stream = match self.connect_with_cancellation().await {
                 ConnectAttempt::Connected(stream) => *stream,
                 ConnectAttempt::Failed => {
+                    self.fail_or_clear_pending_commands(true);
                     self.record_connection_failure();
                     self.set_state(VisitConnectionState::Reconnecting);
                     if !self.wait_backoff().await {
@@ -787,11 +928,13 @@ impl VisitWorker {
                     continue;
                 }
                 ConnectAttempt::StayOffline => {
+                    self.fail_or_clear_pending_commands(false);
                     self.intentionally_offline = true;
                     self.set_state(VisitConnectionState::Offline);
                     continue;
                 }
                 ConnectAttempt::Shutdown => {
+                    self.fail_or_clear_pending_commands(false);
                     self.set_state(VisitConnectionState::Offline);
                     break;
                 }
@@ -799,6 +942,7 @@ impl VisitWorker {
 
             match self.run_connected_session(ws_stream).await {
                 SessionOutcome::Disconnected => {
+                    self.fail_or_clear_pending_commands(true);
                     self.record_connection_failure();
                     self.set_state(VisitConnectionState::Reconnecting);
                     if !self.wait_backoff().await {
@@ -812,12 +956,14 @@ impl VisitWorker {
                     }
                 }
                 SessionOutcome::StayOffline => {
+                    self.fail_or_clear_pending_commands(false);
                     self.intentionally_offline = true;
                     self.consecutive_failures = 0;
                     self.current_backoff = self.reconnect_min_delay;
                     self.set_state(VisitConnectionState::Offline);
                 }
                 SessionOutcome::Shutdown => {
+                    self.fail_or_clear_pending_commands(false);
                     self.set_state(VisitConnectionState::Offline);
                     break;
                 }
@@ -901,10 +1047,12 @@ impl VisitWorker {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         None | Some(VisitCommand::Shutdown) => {
+                            self.fail_or_clear_pending_commands(false);
                             self.set_state(VisitConnectionState::Offline);
                             return false;
                         }
                         Some(VisitCommand::Disconnect) => {
+                            self.fail_or_clear_pending_commands(false);
                             self.intentionally_offline = true;
                             self.consecutive_failures = 0;
                             self.current_backoff = self.reconnect_min_delay;
@@ -935,12 +1083,14 @@ impl VisitWorker {
     }
 
     async fn close_ws_gracefully(ws: &mut WsStream, reason: &'static str) {
-        let _ = ws
-            .close(Some(CloseFrame {
+        let _ = tokio::time::timeout(
+            GRACEFUL_CLOSE_TIMEOUT,
+            ws.close(Some(CloseFrame {
                 code: CloseCode::Normal,
                 reason: Utf8Bytes::from_static(reason),
-            }))
-            .await;
+            })),
+        )
+        .await;
     }
 
     fn emit_peer_left_if_in_room(&mut self, reason: &str) {
@@ -1109,6 +1259,10 @@ impl VisitWorker {
                 }
             }
             VisitCommand::CheckFriends { uids } => {
+                if !registered_yet {
+                    self.queue_pending_check_friends(&uids);
+                    return Ok(());
+                }
                 let clean = sanitize_friend_uids(&uids);
                 if clean.is_empty() {
                     return Ok(());
@@ -1121,6 +1275,10 @@ impl VisitWorker {
                 mode,
                 appearance,
             } => {
+                if !registered_yet {
+                    self.queue_pending_knock(&target_uid, mode, appearance);
+                    return Ok(());
+                }
                 let clean_target = normalize_uid_input(&target_uid);
                 if clean_target.is_empty() {
                     return Ok(());
@@ -1155,6 +1313,11 @@ impl VisitWorker {
                 .await
             }
             VisitCommand::CancelKnock { target_uid } => {
+                if !registered_yet {
+                    self.cancel_pending_knock(&target_uid);
+                    return Ok(());
+                }
+                let _ = self.cancel_pending_knock(&target_uid);
                 let clean_target = normalize_uid_input(&target_uid);
                 if clean_target.is_empty() {
                     return Ok(());
@@ -1169,9 +1332,17 @@ impl VisitWorker {
             }
             VisitCommand::Leave => {
                 self.active_room = None;
+                self.pending_knock = None;
+                if !registered_yet {
+                    return Ok(());
+                }
                 self.send_frame(ws, &OutboundFrame::Leave).await
             }
             VisitCommand::SendUidFriendRequest { target_uid, note } => {
+                if !registered_yet {
+                    self.queue_pending_uid_friend_req(&target_uid, &note);
+                    return Ok(());
+                }
                 let clean_target = normalize_uid_input(&target_uid);
                 if clean_target.is_empty() {
                     return Ok(());
@@ -1191,6 +1362,10 @@ impl VisitWorker {
                 from_uid,
                 accept,
             } => {
+                if !registered_yet {
+                    self.queue_pending_uid_friend_reply(&req_id, &from_uid, accept);
+                    return Ok(());
+                }
                 let clean_from = normalize_uid_input(&from_uid);
                 if clean_from.is_empty() {
                     return Ok(());
@@ -1405,6 +1580,37 @@ impl VisitWorker {
                 if self.immediate_ping_on_register {
                     self.send_frame(ws, &OutboundFrame::Ping { c0: now_epoch_ms() })
                         .await?;
+                }
+                if !self.pending_check_friends.is_empty() {
+                    let uids = std::mem::take(&mut self.pending_check_friends);
+                    self.send_frame(ws, &OutboundFrame::CheckFriends { uids })
+                        .await?;
+                }
+                while let Some((target_uid, note)) = self.pending_uid_friend_reqs.pop_front() {
+                    self.send_frame(ws, &OutboundFrame::UidFriendReq { target_uid, note })
+                        .await?;
+                }
+                while let Some(reply) = self.pending_uid_friend_replies.pop_front() {
+                    self.send_frame(
+                        ws,
+                        &OutboundFrame::UidFriendReply {
+                            req_id: reply.req_id,
+                            from_uid: reply.from_uid,
+                            accept: reply.accept,
+                        },
+                    )
+                    .await?;
+                }
+                if let Some(pending_knock) = self.pending_knock.take() {
+                    self.send_frame(
+                        ws,
+                        &OutboundFrame::Knock {
+                            target_uid: pending_knock.target_uid,
+                            mode: pending_knock.mode,
+                            appearance: pending_knock.appearance,
+                        },
+                    )
+                    .await?;
                 }
                 Ok(None)
             }

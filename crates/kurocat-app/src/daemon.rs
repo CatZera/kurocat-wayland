@@ -10,14 +10,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, VisitConnectionState,
-    VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+    DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, PendingFriendRequest,
+    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
 };
 use kurocat_core::profile::{
     atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
-    load_or_create_client_uid_in, load_settings_or_default_in, normalize_menu_height,
-    normalize_menu_width, normalize_opacity, normalize_scale, normalize_sound_volume,
-    save_settings_in, ProfileSettings,
+    is_valid_visit_uid, load_or_create_client_uid_in, load_settings_or_default_in,
+    normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
+    normalize_sound_volume, normalize_visit_uid, normalize_visit_uid_input, save_settings_in,
+    ProfileSettings,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::{breed_palette, PawSide, PetExpression};
@@ -30,10 +31,9 @@ use kurocat_render::{
     DEFAULT_LOGICAL_WIDTH,
 };
 use kurocat_visit::{
-    is_valid_visit_uid, normalize_uid_input, sanitize_friend_uids, EndpointPolicy,
-    VisitCatAppearance, VisitClientConfig, VisitClientHandle, VisitCommand, VisitDoorPolicy,
-    VisitEvent, VisitHubMode, VisitIncomingKnock, VisitPetKind, VisitWireProp,
-    DEFAULT_VISIT_WS_URL,
+    sanitize_friend_uids, EndpointPolicy, VisitCatAppearance, VisitClientConfig, VisitClientHandle,
+    VisitCollarColor, VisitCommand, VisitDoorPolicy, VisitEvent, VisitHubMode, VisitIncomingKnock,
+    VisitPetKind, VisitWireProp, DEFAULT_VISIT_WS_URL,
 };
 use kurocat_wayland::{
     default_bottom_right_logical, scaled_logical_size, should_recover_origin, ShellCommand,
@@ -160,7 +160,7 @@ fn load_friends_from_extra(settings: &ProfileSettings) -> Vec<VisitFriendSummary
             continue;
         };
         let raw_uid = obj.get("uid").and_then(Value::as_str).unwrap_or("");
-        let uid = normalize_uid_input(raw_uid);
+        let uid = normalize_visit_uid_input(raw_uid);
         if uid.is_empty() || !is_valid_visit_uid(&uid) {
             continue;
         }
@@ -271,6 +271,7 @@ impl DaemonCore {
             my_prop,
             guest_prop: CompanionProp::Cushion,
             incoming_knock_from: None,
+            pending_friend_requests: Vec::new(),
             friends,
             notice: None,
         };
@@ -354,7 +355,41 @@ impl DaemonCore {
 
     fn local_visit_appearance(&self) -> VisitCatAppearance {
         let name_tag = MainPetScene::from_profile(self.pet.clone(), &self.settings).name_tag;
-        VisitCatAppearance::from_breed(&self.settings.cat_breed, name_tag.as_deref())
+        let mut appearance =
+            VisitCatAppearance::from_breed(&self.settings.cat_breed, name_tag.as_deref());
+        if let Some(collar_raw) = self
+            .settings
+            .extra
+            .get("collarColor")
+            .and_then(Value::as_str)
+        {
+            appearance.collar = VisitCollarColor::from_wire_str(collar_raw);
+        }
+        if let Some(tags) = self
+            .settings
+            .extra
+            .get("catNameTags")
+            .and_then(Value::as_object)
+        {
+            let canonical_id = self.pet.palette().id;
+            if let Some(mat) = tags
+                .get(self.settings.cat_breed.trim())
+                .or_else(|| tags.get(canonical_id))
+                .and_then(Value::as_object)
+                .and_then(|entry| entry.get("material"))
+                .and_then(Value::as_str)
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| {
+                    matches!(
+                        m.as_str(),
+                        "gold" | "silver" | "rose" | "cobalt" | "obsidian" | "cream" | "crimson"
+                    )
+                })
+            {
+                appearance.name_tag.material = Some(mat);
+            }
+        }
+        appearance
     }
 
     fn update_main_scene_effect(&self) -> DaemonEffect {
@@ -395,11 +430,8 @@ impl DaemonCore {
         remark: Option<String>,
         breed: Option<String>,
     ) -> Option<String> {
-        let clean_uid = normalize_uid_input(raw_uid);
-        if clean_uid.is_empty()
-            || !is_valid_visit_uid(&clean_uid)
-            || clean_uid.eq_ignore_ascii_case(&self.visit.my_uid)
-        {
+        let clean_uid = normalize_visit_uid(raw_uid)?;
+        if clean_uid.eq_ignore_ascii_case(&self.visit.my_uid) {
             return None;
         }
 
@@ -445,6 +477,7 @@ impl DaemonCore {
         self.visit.active_guest_uid = None;
         self.visit.active_guest_nick = None;
         self.visit.active_guest_breed = None;
+        self.visit.guest_prop = CompanionProp::Cushion;
     }
 
     fn reset_position(&mut self) -> Vec<DaemonEffect> {
@@ -673,6 +706,12 @@ impl DaemonCore {
                 effects.extend(self.submit_local_chat(&text));
             }
             WaylandEvent::InlineChatClosed { .. } => {}
+            WaylandEvent::OverlaySurfaceClosed { surface } => {
+                tracing::info!(
+                    "Overlay Surface {:?} unmapped during output hotplug/DPMS; keeping daemon and Visit session alive",
+                    surface
+                );
+            }
             WaylandEvent::SurfaceClosed {
                 surface: SurfaceId::Main,
             } => {
@@ -1129,6 +1168,7 @@ impl DaemonCore {
                 self.pending_incoming_knock = None;
                 self.outgoing_knock_target = None;
                 self.visit.incoming_knock_from = None;
+                self.visit.pending_friend_requests.clear();
                 self.visit.phase = VisitSessionPhase::Idle;
                 effects.push(DaemonEffect::visit(VisitCommand::Disconnect));
                 effects.push(DaemonEffect::BroadcastSnapshot);
@@ -1149,8 +1189,7 @@ impl DaemonCore {
                 }
             }
             PanelCommand::VisitKnock { target_uid } => {
-                let clean_target = normalize_uid_input(&target_uid);
-                if !clean_target.is_empty() && is_valid_visit_uid(&clean_target) {
+                if let Some(clean_target) = normalize_visit_uid(&target_uid) {
                     if self.visit.connection == VisitConnectionState::Offline {
                         effects.push(DaemonEffect::visit(VisitCommand::Connect));
                     }
@@ -1263,12 +1302,77 @@ impl DaemonCore {
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
+            PanelCommand::VisitSendFriendRequest { target_uid, note } => {
+                if let Some(clean_uid) = normalize_visit_uid(&target_uid) {
+                    if !clean_uid.eq_ignore_ascii_case(&self.visit.my_uid) {
+                        if self.visit.connection == VisitConnectionState::Offline {
+                            effects.push(DaemonEffect::visit(VisitCommand::Connect));
+                        }
+                        let clean_note: String = note.trim().chars().take(24).collect();
+                        self.visit.notice = Some(format!("📨 正在向 {clean_uid} 发送好友申请…"));
+                        effects.push(DaemonEffect::visit(VisitCommand::SendUidFriendRequest {
+                            target_uid: clean_uid,
+                            note: clean_note,
+                        }));
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                }
+            }
+            PanelCommand::VisitReplyFriendRequest {
+                req_id,
+                from_uid,
+                accept,
+            } => {
+                if let Some(clean_uid) = normalize_visit_uid(&from_uid) {
+                    let matched_nick = self
+                        .visit
+                        .pending_friend_requests
+                        .iter()
+                        .find(|r| r.req_id == req_id || r.from_uid.eq_ignore_ascii_case(&clean_uid))
+                        .map(|r| r.from_nick.clone());
+                    self.visit.pending_friend_requests.retain(|r| {
+                        !(r.req_id == req_id || r.from_uid.eq_ignore_ascii_case(&clean_uid))
+                    });
+
+                    if self.visit.connection == VisitConnectionState::Offline {
+                        effects.push(DaemonEffect::visit(VisitCommand::Connect));
+                    }
+                    effects.push(DaemonEffect::visit(VisitCommand::ReplyUidFriendRequest {
+                        req_id,
+                        from_uid: clean_uid.clone(),
+                        accept,
+                    }));
+
+                    if accept
+                        && self
+                            .upsert_saved_friend(&clean_uid, matched_nick, None, None)
+                            .is_some()
+                    {
+                        self.sync_friends_to_extra();
+                        let friend_uids = self.friend_uids();
+                        effects.push(DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                            policy: door_policy_to_wire(self.door_policy),
+                            friend_uids: friend_uids.clone(),
+                        }));
+                        if !friend_uids.is_empty() {
+                            effects.push(DaemonEffect::visit(VisitCommand::CheckFriends {
+                                uids: friend_uids,
+                            }));
+                        }
+                        effects.push(DaemonEffect::SaveSettings);
+                    }
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
             PanelCommand::VisitRemoveFriend { uid } => {
-                let clean_uid = normalize_uid_input(&uid);
+                let clean_uid = normalize_visit_uid_input(&uid);
                 let before = self.visit.friends.len();
                 self.visit
                     .friends
                     .retain(|f| !f.uid.eq_ignore_ascii_case(&clean_uid));
+                self.visit
+                    .pending_friend_requests
+                    .retain(|r| !r.from_uid.eq_ignore_ascii_case(&clean_uid));
                 if self.visit.friends.len() != before {
                     self.sync_friends_to_extra();
                     effects.push(DaemonEffect::visit(VisitCommand::RemoveUidFriend {
@@ -1314,6 +1418,7 @@ impl DaemonCore {
                     self.pending_incoming_knock = None;
                     self.outgoing_knock_target = None;
                     self.visit.incoming_knock_from = None;
+                    self.visit.pending_friend_requests.clear();
                     if self.guest.take().is_some() {
                         effects.push(DaemonEffect::shell(ShellCommand::DetachGuest));
                     }
@@ -1605,6 +1710,38 @@ impl DaemonCore {
                 effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
                 effects.push(self.update_main_scene_effect());
             }
+            VisitEvent::UidFriendPending { requests } => {
+                self.visit.pending_friend_requests.clear();
+                for req in requests {
+                    if req.from_uid.is_empty() {
+                        continue;
+                    }
+                    let already_saved = self
+                        .visit
+                        .friends
+                        .iter()
+                        .any(|f| f.uid.eq_ignore_ascii_case(&req.from_uid));
+                    if already_saved {
+                        effects.push(DaemonEffect::visit(VisitCommand::ReplyUidFriendRequest {
+                            req_id: req.req_id,
+                            from_uid: req.from_uid,
+                            accept: true,
+                        }));
+                    } else if !self.visit.pending_friend_requests.iter().any(|r| {
+                        r.req_id == req.req_id || r.from_uid.eq_ignore_ascii_case(&req.from_uid)
+                    }) {
+                        self.visit
+                            .pending_friend_requests
+                            .push(PendingFriendRequest {
+                                req_id: req.req_id,
+                                from_uid: req.from_uid,
+                                from_nick: req.from_nick,
+                                note: req.note,
+                            });
+                    }
+                }
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
             VisitEvent::UidFriendIncoming(req) => {
                 let already_saved = self
                     .visit
@@ -1618,12 +1755,46 @@ impl DaemonCore {
                         accept: true,
                     }));
                 } else if !req.from_uid.is_empty() {
+                    self.visit.pending_friend_requests.retain(|r| {
+                        !(r.req_id == req.req_id || r.from_uid.eq_ignore_ascii_case(&req.from_uid))
+                    });
+                    self.visit.pending_friend_requests.insert(
+                        0,
+                        PendingFriendRequest {
+                            req_id: req.req_id,
+                            from_uid: req.from_uid.clone(),
+                            from_nick: req.from_nick.clone(),
+                            note: req.note.clone(),
+                        },
+                    );
+                    let note_part = if req.note.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("「{}」", req.note.trim())
+                    };
                     self.visit.notice = Some(format!(
-                        "收到来自 {} ({}) 的好友请求",
-                        req.from_nick, req.from_uid
+                        "📩 收到来自 {} ({}) 的好友请求{}",
+                        req.from_nick, req.from_uid, note_part
                     ));
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
+            }
+            VisitEvent::UidFriendSent {
+                target_uid,
+                target_online,
+                target_nick,
+            } => {
+                let label = if target_nick.trim().is_empty() {
+                    target_uid.clone()
+                } else {
+                    format!("{} ({target_uid})", target_nick.trim())
+                };
+                self.visit.notice = Some(if target_online {
+                    format!("📨 已向 {label} 发送好友申请，等待对方同意…")
+                } else {
+                    format!("📨 已向 {target_uid} 发送好友申请，对方上线后将自动收到提醒")
+                });
+                effects.push(DaemonEffect::BroadcastSnapshot);
             }
             VisitEvent::UidFriendAccepted {
                 peer_uid,
@@ -1636,12 +1807,73 @@ impl DaemonCore {
                 peer_breed,
                 ..
             } => {
+                self.visit
+                    .pending_friend_requests
+                    .retain(|r| !r.from_uid.eq_ignore_ascii_case(&peer_uid));
                 if self
-                    .upsert_saved_friend(&peer_uid, Some(peer_nick), None, Some(peer_breed))
+                    .upsert_saved_friend(&peer_uid, Some(peer_nick.clone()), None, Some(peer_breed))
                     .is_some()
                 {
                     self.sync_friends_to_extra();
+                    let friend_uids = self.friend_uids();
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                        policy: door_policy_to_wire(self.door_policy),
+                        friend_uids: friend_uids.clone(),
+                    }));
+                    if !friend_uids.is_empty() {
+                        effects.push(DaemonEffect::visit(VisitCommand::CheckFriends {
+                            uids: friend_uids,
+                        }));
+                    }
                     effects.push(DaemonEffect::SaveSettings);
+                }
+                self.visit.notice = Some(format!("🎉 已和 {peer_nick} ({peer_uid}) 成为好友！"));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::UidFriendDeclined {
+                target_uid,
+                target_nick,
+            } => {
+                let who = if target_nick.trim().is_empty() {
+                    target_uid
+                } else {
+                    target_nick
+                };
+                self.visit.notice = Some(format!("{who} 暂未通过你的好友申请"));
+                effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            VisitEvent::UidFriendReqRemoved { req_id, from_uid } => {
+                let before = self.visit.pending_friend_requests.len();
+                self.visit.pending_friend_requests.retain(|r| {
+                    let req_matches = !req_id.is_empty() && r.req_id == req_id;
+                    let uid_matches =
+                        !from_uid.is_empty() && r.from_uid.eq_ignore_ascii_case(&from_uid);
+                    !(req_matches || uid_matches)
+                });
+                if self.visit.pending_friend_requests.len() != before {
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            VisitEvent::UidFriendRemoved { peer_uid } => {
+                let before_friends = self.visit.friends.len();
+                let before_pending = self.visit.pending_friend_requests.len();
+                self.visit
+                    .friends
+                    .retain(|f| !f.uid.eq_ignore_ascii_case(&peer_uid));
+                self.visit
+                    .pending_friend_requests
+                    .retain(|r| !r.from_uid.eq_ignore_ascii_case(&peer_uid));
+                if self.visit.friends.len() != before_friends {
+                    self.sync_friends_to_extra();
+                    effects.push(DaemonEffect::visit(VisitCommand::UpdateDoorPolicy {
+                        policy: door_policy_to_wire(self.door_policy),
+                        friend_uids: self.friend_uids(),
+                    }));
+                    effects.push(DaemonEffect::SaveSettings);
+                }
+                if self.visit.friends.len() != before_friends
+                    || self.visit.pending_friend_requests.len() != before_pending
+                {
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -1672,11 +1904,6 @@ impl DaemonCore {
             | VisitEvent::RoomFriendReqReceived { .. }
             | VisitEvent::RoomFriendReqDeclined
             | VisitEvent::RoomFriendReqClosed
-            | VisitEvent::UidFriendPending { .. }
-            | VisitEvent::UidFriendSent { .. }
-            | VisitEvent::UidFriendDeclined { .. }
-            | VisitEvent::UidFriendReqRemoved { .. }
-            | VisitEvent::UidFriendRemoved { .. }
             | VisitEvent::OtherRelay { .. } => {}
         }
 
@@ -1720,13 +1947,21 @@ impl PanelProcessManager {
         }
     }
 
-    /// Spawn `current_exe() --panel --socket <socket_path>` if no `--panel` child is active.
-    pub fn open_panel(&mut self) -> io::Result<bool> {
+    /// Spawn `current_exe() --panel --socket <socket_path>` if no `--panel` child or connected
+    /// IPC client is already active.
+    pub fn open_panel(&mut self, ipc_server: &PanelIpcServer) -> io::Result<bool> {
         self.reap_if_exited();
         if let Some(existing) = &self.active_child {
             tracing::debug!(
                 "--panel child (pid={}) already active; skipping duplicate spawn",
                 existing.id()
+            );
+            return Ok(false);
+        }
+        if ipc_server.connected_clients() > 0 {
+            tracing::debug!(
+                "--panel client already connected over IPC ({}); skipping duplicate spawn",
+                ipc_server.connected_clients()
             );
             return Ok(false);
         }
@@ -1755,20 +1990,31 @@ impl PanelProcessManager {
         if wait_child_bounded(&mut child, Duration::from_millis(160)) {
             return;
         }
-
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            unsafe {
-                let _ = libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        if wait_child_bounded(&mut child, Duration::from_millis(160)) {
-            return;
-        }
-
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_and_reap_child(&mut child);
     }
+}
+
+impl Drop for PanelProcessManager {
+    fn drop(&mut self) {
+        self.reap_if_exited();
+        if let Some(mut child) = self.active_child.take() {
+            terminate_and_reap_child(&mut child);
+        }
+    }
+}
+
+fn terminate_and_reap_child(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    if wait_child_bounded(child, Duration::from_millis(160)) {
+        return;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
@@ -1964,7 +2210,6 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
     let mut last_tick = Instant::now();
     let mut last_input_status_check = Instant::now();
-    let mut settings_dirty = false;
 
     // Helper closure applying batches of declarative `DaemonEffect`s to live adapters.
     let dispatch_effects = |effects: Vec<DaemonEffect>,
@@ -1976,7 +2221,6 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                             ipc_server: &PanelIpcServer,
                             tray: &mut TrayController,
                             panel_mgr: &mut PanelProcessManager,
-                            settings_dirty: &mut bool,
                             shutdown_requested: &AtomicBool| {
         let mut need_save = false;
         let mut need_broadcast = false;
@@ -2015,7 +2259,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                     need_broadcast = true;
                 }
                 DaemonEffect::OpenPanel => {
-                    if let Err(err) = panel_mgr.open_panel() {
+                    if let Err(err) = panel_mgr.open_panel(ipc_server) {
                         tracing::warn!("failed spawning --panel child process: {err}");
                     }
                 }
@@ -2028,7 +2272,6 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
         if need_save {
             persist_settings_safely(&profile_dir, &core.settings);
-            *settings_dirty = false;
         }
         if need_broadcast {
             let snap = core.snapshot();
@@ -2053,7 +2296,6 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         &ipc_server,
         &mut tray,
         &mut panel_mgr,
-        &mut settings_dirty,
         &shutdown_requested,
     );
 
@@ -2103,25 +2345,20 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
             &ipc_server,
             &mut tray,
             &mut panel_mgr,
-            &mut settings_dirty,
             &shutdown_requested,
         );
     }
 
     // Deterministic clean teardown:
-    // 1. Flush any dirty settings
-    if settings_dirty {
-        persist_settings_safely(&profile_dir, &core.settings);
-    }
-    // 2. Close & reap `--panel` child process (zero zombies)
+    // 1. Close & reap `--panel` child process (zero zombies)
     panel_mgr.shutdown(&ipc_server);
-    // 3. Close & unlink Unix domain socket IPC server
+    // 2. Close & unlink Unix domain socket IPC server
     ipc_server.shutdown();
-    // 4. Stop & join `evdev` global input thread
+    // 3. Stop & join `evdev` global input thread
     evdev_handle.shutdown();
-    // 5. Unregister D-Bus StatusNotifierItem tray
+    // 4. Unregister D-Bus StatusNotifierItem tray
     tray.shutdown();
-    // 6. Gracefully close Visit WebSocket (`1000 "bye"`)
+    // 5. Gracefully close Visit WebSocket (`1000 "bye"`)
     if let Some(mut vh) = visit_handle.take() {
         let _ = rt.block_on(vh.shutdown());
     }
@@ -2323,7 +2560,21 @@ mod tests {
             |e| matches!(e, DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. }))
         ));
 
-        // 6. PeerLeft detaches VisitGuest Overlay Surface cleanly
+        // 5b. Non-fatal OverlaySurfaceClosed (DPMS sleep / output unplug) keeps daemon & Visit alive!
+        assert!(core
+            .on_wayland_event(WaylandEvent::OverlaySurfaceClosed {
+                surface: SurfaceId::Main,
+            })
+            .is_empty());
+        assert!(core
+            .on_wayland_event(WaylandEvent::OverlaySurfaceClosed {
+                surface: SurfaceId::VisitGuest,
+            })
+            .is_empty());
+        assert!(core.guest.is_some());
+        assert_eq!(core.visit.phase, VisitSessionPhase::Visiting);
+
+        // 6. PeerLeft detaches VisitGuest Overlay Surface cleanly and resets guest_prop to Cushion
         let leave_fx = core.on_visit_event(VisitEvent::PeerLeft {
             uid: "KC-9P4Q2W8".to_string(),
             nick: "糯米".to_string(),
@@ -2331,6 +2582,7 @@ mod tests {
         });
         assert!(core.guest.is_none());
         assert_eq!(core.visit.phase, VisitSessionPhase::Idle);
+        assert_eq!(core.visit.guest_prop, CompanionProp::Cushion);
         assert!(leave_fx.contains(&DaemonEffect::shell(ShellCommand::DetachGuest)));
     }
 
@@ -2410,5 +2662,86 @@ mod tests {
             core.settings.extra.get("futurePhase2Field"),
             Some(&json!({ "intact": true }))
         );
+    }
+
+    #[test]
+    fn uid_friend_requests_wire_send_incoming_pending_and_reply_end_to_end() {
+        use kurocat_visit::VisitIncomingFriendRequest;
+
+        let mut core = sample_core_with_extra();
+
+        // 1. Outbound VisitSendFriendRequest while Offline triggers Connect + SendUidFriendRequest
+        let send_fx = core.on_panel_command(PanelCommand::VisitSendFriendRequest {
+            target_uid: " 9p4q2w8 ".to_string(),
+            note: "  一起云自习摸鱼呀  ".to_string(),
+        });
+        assert!(send_fx.contains(&DaemonEffect::visit(VisitCommand::Connect)));
+        assert!(
+            send_fx.contains(&DaemonEffect::visit(VisitCommand::SendUidFriendRequest {
+                target_uid: "KC-9P4Q2W8".to_string(),
+                note: "一起云自习摸鱼呀".to_string(),
+            }))
+        );
+
+        // 2. Inbound UidFriendPending + UidFriendIncoming populate snapshot pending_friend_requests
+        let _ = core.on_visit_event(VisitEvent::UidFriendPending {
+            requests: vec![VisitIncomingFriendRequest {
+                req_id: "req-1".to_string(),
+                from_uid: "KC-2B3C4D5".to_string(),
+                from_nick: "奶牛猫".to_string(),
+                from_breed: "tuxedo".to_string(),
+                note: "你好喵".to_string(),
+                created_at: 1_735_000_000_000,
+            }],
+        });
+        let _ = core.on_visit_event(VisitEvent::UidFriendIncoming(VisitIncomingFriendRequest {
+            req_id: "req-2".to_string(),
+            from_uid: "KC-9P4Q2W8".to_string(),
+            from_nick: "糯米".to_string(),
+            from_breed: "ragdoll".to_string(),
+            note: "加个好友".to_string(),
+            created_at: 1_735_000_005_000,
+        }));
+        assert_eq!(core.snapshot().visit.pending_friend_requests.len(), 2);
+        assert_eq!(
+            core.snapshot().visit.pending_friend_requests[0].from_uid,
+            "KC-9P4Q2W8"
+        );
+
+        // 3. Accepting req-2 emits ReplyUidFriendRequest(accept: true), saves friend, updates door policy
+        core.visit.connection = VisitConnectionState::Online;
+        let accept_fx = core.on_panel_command(PanelCommand::VisitReplyFriendRequest {
+            req_id: "req-2".to_string(),
+            from_uid: "KC-9P4Q2W8".to_string(),
+            accept: true,
+        });
+        assert!(
+            accept_fx.contains(&DaemonEffect::visit(VisitCommand::ReplyUidFriendRequest {
+                req_id: "req-2".to_string(),
+                from_uid: "KC-9P4Q2W8".to_string(),
+                accept: true,
+            }))
+        );
+        assert!(accept_fx.contains(&DaemonEffect::SaveSettings));
+        assert_eq!(core.visit.friends.len(), 1);
+        assert_eq!(core.visit.friends[0].uid, "KC-9P4Q2W8");
+        assert_eq!(core.visit.friends[0].nick, "糯米");
+        assert_eq!(core.visit.pending_friend_requests.len(), 1);
+
+        // 4. Declining req-1 emits ReplyUidFriendRequest(accept: false) without saving friend
+        let decline_fx = core.on_panel_command(PanelCommand::VisitReplyFriendRequest {
+            req_id: "req-1".to_string(),
+            from_uid: "KC-2B3C4D5".to_string(),
+            accept: false,
+        });
+        assert!(
+            decline_fx.contains(&DaemonEffect::visit(VisitCommand::ReplyUidFriendRequest {
+                req_id: "req-1".to_string(),
+                from_uid: "KC-2B3C4D5".to_string(),
+                accept: false,
+            }))
+        );
+        assert_eq!(core.visit.friends.len(), 1);
+        assert!(core.visit.pending_friend_requests.is_empty());
     }
 }

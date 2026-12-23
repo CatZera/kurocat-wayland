@@ -31,7 +31,7 @@ pub const UNTOUCHED_PHASE2_FILES: &[&str] = &[
     "companion_memory.json",
 ];
 
-pub const SCALE_MIN: f64 = 0.4;
+pub const SCALE_MIN: f64 = 0.2;
 pub const SCALE_MAX: f64 = 2.5;
 pub const SCALE_DEFAULT: f64 = 1.0;
 
@@ -110,7 +110,7 @@ fn default_companion_bubble_style() -> String {
     "text".to_string()
 }
 
-/// Clamp `scale` to `0.4..=2.5` (non-finite values fall back to `1.0`).
+/// Clamp `scale` to `0.2..=2.5` (non-finite values fall back to `1.0`).
 pub fn normalize_scale(raw: f64) -> f64 {
     if !raw.is_finite() {
         SCALE_DEFAULT
@@ -119,22 +119,32 @@ pub fn normalize_scale(raw: f64) -> f64 {
     }
 }
 
-/// Clamp `opacity` to `0.2..=1.0` (non-finite values fall back to `1.0`).
+/// Normalize legacy `10.0..=100.0` percentage values (`raw / 100.0`) and clamp `opacity`
+/// to `0.2..=1.0` (non-finite values fall back to `1.0`).
 pub fn normalize_opacity(raw: f64) -> f64 {
     if !raw.is_finite() {
-        OPACITY_DEFAULT
-    } else {
-        raw.clamp(OPACITY_MIN, OPACITY_MAX)
+        return OPACITY_DEFAULT;
     }
+    let normalized = if (10.0..=100.0).contains(&raw) {
+        raw / 100.0
+    } else {
+        raw
+    };
+    normalized.clamp(OPACITY_MIN, OPACITY_MAX)
 }
 
-/// Clamp `sound_volume` to `0.0..=1.0` (non-finite values fall back to `1.0`).
+/// Normalize legacy `10.0..=100.0` percentage values (`raw / 100.0`) and clamp `sound_volume`
+/// to `0.0..=1.0` (non-finite values fall back to `1.0`).
 pub fn normalize_sound_volume(raw: f64) -> f64 {
     if !raw.is_finite() {
-        SOUND_VOLUME_DEFAULT
-    } else {
-        raw.clamp(SOUND_VOLUME_MIN, SOUND_VOLUME_MAX)
+        return SOUND_VOLUME_DEFAULT;
     }
+    let normalized = if (10.0..=100.0).contains(&raw) {
+        raw / 100.0
+    } else {
+        raw
+    };
+    normalized.clamp(SOUND_VOLUME_MIN, SOUND_VOLUME_MAX)
 }
 
 /// Clamp optional `menu_width` to `260.0..=720.0` (non-finite values map to `None`).
@@ -307,29 +317,41 @@ pub fn sanitize_dev_profile_suffix(raw: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
-/// Resolve the default `~/.config/kuro-cat-pet` directory (honoring `KUROCAT_DEV_PROFILE` if set).
-pub fn default_profile_dir() -> PathBuf {
-    let folder = std::env::var("KUROCAT_DEV_PROFILE")
-        .ok()
-        .and_then(|v| sanitize_dev_profile_suffix(&v))
+pub(crate) fn resolve_profile_dir_from_env(
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+    dev_profile: Option<&str>,
+) -> PathBuf {
+    let folder = dev_profile
+        .and_then(sanitize_dev_profile_suffix)
         .map_or_else(
             || "kuro-cat-pet".to_string(),
             |suffix| format!("kuro-cat-pet-profile-{suffix}"),
         );
 
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".config").join(folder);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+    if let Some(xdg) = xdg_config_home {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join(folder);
         }
     }
+    if let Some(home) = home {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".config").join(folder);
+        }
+    }
     PathBuf::from(".").join(".config").join(folder)
+}
+
+/// Resolve the default `~/.config/kuro-cat-pet` directory (honoring `XDG_CONFIG_HOME`
+/// before `HOME` and `KUROCAT_DEV_PROFILE` if set).
+pub fn default_profile_dir() -> PathBuf {
+    resolve_profile_dir_from_env(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("KUROCAT_DEV_PROFILE").ok().as_deref(),
+    )
 }
 
 /// Return `<profile_dir>/settings.json`.
@@ -456,46 +478,109 @@ pub fn save_settings(settings: &ProfileSettings) -> Result<(), ProfileError> {
     save_settings_in(&default_profile_dir(), settings)
 }
 
-/// Validate and normalize an existing `.client-uid` string.
-///
-/// Accepts:
-/// - Official 7-char Visit UIDs (`KC-7K9M3P2`, unambiguous alphabet) -> uppercase `KC-XXXXXXX`
-/// - Official legacy 6-digit Visit UIDs (`KC-123456`) -> uppercase `KC-DDDDDD`
-/// - Custom/vanity/alphanumeric UIDs (`3..=20` ASCII `[A-Za-z0-9_-]`, not starting with `anon-`
-///   or a malformed `KC-` prefix) -> preserved trimmed.
-pub fn normalize_client_uid(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+fn is_unambiguous_7char_uid_body(body: &str) -> bool {
+    body.len() == 7 && body.bytes().all(|b| VISIT_UID_ALPHABET.contains(&b))
+}
 
-    let upper = trimmed.to_ascii_uppercase();
-    if let Some(body) = upper.strip_prefix("KC-") {
-        if body.len() == 7 && body.bytes().all(|b| VISIT_UID_ALPHABET.contains(&b)) {
-            return Some(upper);
-        }
-        if body.len() == 6 && body.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(upper);
-        }
-        return None;
-    }
+fn is_legacy_6digit_uid_body(body: &str) -> bool {
+    body.len() == 6 && body.bytes().all(|b| b.is_ascii_digit())
+}
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("anon-") || lower.starts_with("kc-") {
-        return None;
+fn is_canonical_vanity_visit_uid(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    if !(3..=20).contains(&bytes.len()) {
+        return false;
     }
-
-    let bytes = trimmed.as_bytes();
-    if (3..=20).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
+    if lower.starts_with("kc-") || lower.starts_with("anon-") {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
         && bytes
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-    {
-        return Some(trimmed.to_string());
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Returns `true` when `uid` matches official KuroCat `UID_PATTERN`
+/// (`KC-XXXXXXX`, legacy `KC-DDDDDD`, or canonical lowercase vanity UID starting with `[a-z]`).
+pub fn is_valid_visit_uid(uid: &str) -> bool {
+    if let Some(body) = uid.strip_prefix("KC-") {
+        return is_unambiguous_7char_uid_body(body) || is_legacy_6digit_uid_body(body);
+    }
+    is_canonical_vanity_visit_uid(uid)
+}
+
+/// Normalize user-entered or wire Visit UID strings identically to official `normalizeUidInput`
+/// (`visitTypes.ts`), returning the normalized candidate string (which callers can check with
+/// [`is_valid_visit_uid`], or use [`normalize_visit_uid`] directly).
+pub fn normalize_visit_uid_input(raw: &str) -> String {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return String::new();
     }
 
-    None
+    let upper = compact.to_ascii_uppercase();
+    if let Some(body) = upper.strip_prefix("KC-") {
+        if is_unambiguous_7char_uid_body(body) || is_legacy_6digit_uid_body(body) {
+            return upper;
+        }
+    }
+
+    if upper.starts_with("KC") {
+        let stripped = upper
+            .strip_prefix("KC-")
+            .or_else(|| upper.strip_prefix("KC"));
+        if let Some(rest) = stripped {
+            let body: String = rest.chars().filter(|c| *c != '-').collect();
+            if is_unambiguous_7char_uid_body(&body) || is_legacy_6digit_uid_body(&body) {
+                return format!("KC-{body}");
+            }
+            if upper.starts_with("KC-")
+                || rest.starts_with('-')
+                || body.bytes().any(|b| b.is_ascii_digit())
+            {
+                return upper;
+            }
+        }
+    }
+
+    let body_no_dash: String = upper.chars().filter(|c| *c != '-').collect();
+    if is_legacy_6digit_uid_body(&body_no_dash) {
+        return format!("KC-{body_no_dash}");
+    }
+    if is_unambiguous_7char_uid_body(&body_no_dash)
+        && body_no_dash.bytes().any(|b| VISIT_UID_DIGITS.contains(&b))
+        && !compact.contains('_')
+    {
+        return format!("KC-{body_no_dash}");
+    }
+
+    let lower = compact.to_ascii_lowercase();
+    if is_canonical_vanity_visit_uid(&lower) {
+        return lower;
+    }
+
+    upper
+}
+
+/// Normalize and validate a Visit UID in a single step, returning `Some(canonical_uid)` only
+/// when the normalized string satisfies [`is_valid_visit_uid`].
+pub fn normalize_visit_uid(raw: &str) -> Option<String> {
+    let clean = normalize_visit_uid_input(raw);
+    if !clean.is_empty() && is_valid_visit_uid(&clean) {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+/// Validate and normalize an existing `.client-uid` string using the unified official
+/// Visit UID rules (matching `updater.rs` and `visitTypes.ts` so every crate agrees).
+pub fn normalize_client_uid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    normalize_visit_uid(trimmed)
 }
 
 /// Generate a fresh official KuroCat Visit UID (`KC-XXXXXXX`, 7 chars from the 31-char
@@ -642,8 +727,9 @@ mod tests {
             "collarColor": "pink",
             "catNameTags": {
                 "ragdoll": {
+                    "hidden": false,
                     "name": "糯米",
-                    "visible": true
+                    "material": "rose"
                 }
             },
             "headphoneMode": "on",
@@ -732,11 +818,19 @@ mod tests {
         assert!(loaded.visit_guest_show_typing);
         assert_eq!(loaded.cat_breed, "black");
 
-        // Verify lower/upper opposite bounds and non-finite handling
-        assert_eq!(normalize_scale(0.1), 0.4);
+        // Verify lower/upper opposite bounds, official 0.2/0.25 scale, percentage normalization, and non-finite handling
+        assert_eq!(normalize_scale(0.1), 0.2);
+        assert_eq!(normalize_scale(0.2), 0.2);
+        assert_eq!(normalize_scale(0.25), 0.25);
         assert_eq!(normalize_scale(f64::NAN), 1.0);
+        assert!((normalize_opacity(65.0) - 0.65).abs() < 1e-6);
+        assert!((normalize_opacity(10.0) - 0.2).abs() < 1e-6);
+        assert!((normalize_opacity(100.0) - 1.0).abs() < 1e-6);
         assert_eq!(normalize_opacity(3.0), 1.0);
         assert_eq!(normalize_opacity(f64::INFINITY), 1.0);
+        assert!((normalize_sound_volume(65.0) - 0.65).abs() < 1e-6);
+        assert!((normalize_sound_volume(10.0) - 0.1).abs() < 1e-6);
+        assert!((normalize_sound_volume(100.0) - 1.0).abs() < 1e-6);
         assert_eq!(normalize_sound_volume(2.5), 1.0);
         assert_eq!(normalize_sound_volume(f64::NAN), 1.0);
         assert_eq!(normalize_menu_width(Some(999.0)), Some(720.0));
@@ -814,18 +908,39 @@ mod tests {
             "KC-7K9M3P2"
         );
 
-        // 3. Existing vanity or 8-char alphanumeric UID is preserved trimmed
+        // 3. Existing vanity UID is normalized to canonical lowercase so kurocat-visit accepts it
         fs::write(&uid_path, "  A8B9C2D3\n").unwrap();
         assert_eq!(
             load_or_create_client_uid_in(dir.path()).unwrap(),
-            "A8B9C2D3"
+            "a8b9c2d3"
         );
+        assert!(is_valid_visit_uid("a8b9c2d3"));
+        assert!(!is_valid_visit_uid("A8B9C2D3"));
+        assert_eq!(normalize_visit_uid("9bad"), None);
+        assert_eq!(normalize_client_uid("9bad"), None);
 
         // 4. Corrupt/empty `.client-uid` is replaced with a fresh valid UID
         fs::write(&uid_path, "   \n").unwrap();
         let repaired = load_or_create_client_uid_in(dir.path()).unwrap();
         assert!(repaired.starts_with("KC-"));
+        assert!(is_valid_visit_uid(&repaired));
         assert_eq!(fs::read_to_string(&uid_path).unwrap(), repaired);
+    }
+
+    #[test]
+    fn xdg_config_home_takes_precedence_over_home_in_profile_dir() {
+        assert_eq!(
+            resolve_profile_dir_from_env(Some("/custom/xdg"), Some("/home/pigsy"), None),
+            PathBuf::from("/custom/xdg/kuro-cat-pet")
+        );
+        assert_eq!(
+            resolve_profile_dir_from_env(Some("  "), Some("/home/pigsy"), Some("cat2")),
+            PathBuf::from("/home/pigsy/.config/kuro-cat-pet-profile-cat2")
+        );
+        assert_eq!(
+            resolve_profile_dir_from_env(None, None, None),
+            PathBuf::from("./.config/kuro-cat-pet")
+        );
     }
 
     #[test]

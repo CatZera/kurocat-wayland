@@ -1690,7 +1690,7 @@ fn resolve_65_key_slot(raw: &str) -> (usize, usize) {
         "backslash" | "\\" => (1, 13),
         "pageup" => (1, 14),
 
-        "capslock" => (2, 0),
+        "caps" | "capslock" | "caps_lock" => (2, 0),
         "a" => (2, 1),
         "s" => (2, 2),
         "d" => (2, 3),
@@ -2696,5 +2696,17 @@ fn fill_and_stroke_rounded_rect(
     if let Some(p) = build_rounded_rect_path(rect, radius) {
         fill_path(pixmap, &p, fill_rgba, xf);
         stroke_path(pixmap, &p, stroke_rgba, stroke_w, LineCap::Round, xf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_65_key_slot_maps_caps_and_capslock_to_row_2_col_0() {
+        assert_eq!(resolve_65_key_slot("caps"), (2, 0));
+        assert_eq!(resolve_65_key_slot("capslock"), (2, 0));
+        assert_eq!(resolve_65_key_slot("Caps_Lock"), (2, 0));
     }
 }

@@ -373,7 +373,7 @@ mod tests {
             assert_compact_valid_hit_mask(&frame);
         }
 
-        // Verify ProfileSettings catNameTags extraction & zero-size safety
+        // Verify ProfileSettings official catNameTags (`hidden` default false) extraction & zero-size safety
         let mut profile = ProfileSettings {
             cat_breed: "ragdoll".to_string(),
             white_keyboard: true,
@@ -382,12 +382,21 @@ mod tests {
         };
         profile.extra.insert(
             "catNameTags".to_string(),
-            json!({ "ragdoll": { "name": "糯米", "visible": true } }),
+            json!({ "ragdoll": { "name": "糯米", "material": "rose" } }),
         );
         let from_prof = MainPetScene::from_profile(PetState::from_profile(&profile), &profile);
         assert!(from_prof.white_keyboard);
         assert!(from_prof.trackpad_enabled);
         assert_eq!(from_prof.name_tag.as_deref(), Some("糯米"));
+
+        let mut hidden_profile = profile.clone();
+        hidden_profile.extra.insert(
+            "catNameTags".to_string(),
+            json!({ "ragdoll": { "hidden": true, "name": "糯米", "material": "rose" } }),
+        );
+        let from_hidden =
+            MainPetScene::from_profile(PetState::from_profile(&hidden_profile), &hidden_profile);
+        assert_eq!(from_hidden.name_tag, None);
 
         let zero_frame = normal_renderer.render_frame(&RenderScene::Main(from_prof), 0, 0, 0.0);
         assert!(zero_frame.surface.as_bytes().is_empty());

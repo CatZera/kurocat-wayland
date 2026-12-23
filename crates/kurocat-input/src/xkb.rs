@@ -116,10 +116,11 @@ pub struct TranslatedKey {
 pub struct XkbTranslator {
     keymap: xkb::Keymap,
     state: xkb::State,
-    /// Tracks depressed XKB keycodes -> emitted `ClassifiedKey` so `xkb::State::update_key`
-    /// stays strictly balanced (`1` Down matched by `1` Up) and `KeyUp` always emits the
-    /// exact `key_id` produced on `KeyDown` even if `Shift` or layout changed mid-press.
-    depressed: HashMap<u32, ClassifiedKey>,
+    /// Tracks every depressed XKB keycode -> optional emitted `ClassifiedKey` so
+    /// `xkb::State::update_key` stays strictly balanced (`1` Down matched by `1` Up even when
+    /// `classify_keysym` returns `None`) and `KeyUp` always emits the exact `key_id` produced
+    /// on `KeyDown` even if `Shift` or layout changed mid-press.
+    depressed: HashMap<u32, Option<ClassifiedKey>>,
 }
 
 impl XkbTranslator {
@@ -238,10 +239,10 @@ impl XkbTranslator {
         let classified = self.classify_keycode_sym(keycode, keysym, pre_press_mods.shift);
 
         self.state.update_key(keycode, xkb::KeyDirection::Down);
+        self.depressed.insert(raw_code, classified.clone());
         let post_mods = self.modifiers();
 
         let classified = classified?;
-        self.depressed.insert(raw_code, classified.clone());
         Some(TranslatedKey {
             keysym,
             key_id: classified.key_id,
@@ -261,6 +262,7 @@ impl XkbTranslator {
         self.state.update_key(keycode, xkb::KeyDirection::Up);
         let post_mods = self.modifiers();
 
+        let previous = previous?;
         Some(TranslatedKey {
             keysym,
             key_id: previous.key_id,
@@ -988,5 +990,26 @@ mod tests {
         assert_eq!(cfg.layout.as_deref(), Some("us"));
         assert_eq!(cfg.options.as_deref(), Some("ctrl:nocaps"));
         assert_eq!(cfg.variant, None);
+    }
+
+    #[test]
+    fn unclassified_nosymbol_keycode_remains_balanced_across_key_down_and_key_up() {
+        let mut xkb = XkbTranslator::with_options("").expect("compile default keymap");
+        // Unassigned evdev KEY_RESERVED (0 -> XKB keycode 8) produces KEY_NoSymbol (classify_keysym == None)
+        let unmapped_evdev: u16 = 0;
+        let raw_xkb_code = XkbTranslator::evdev_to_xkb_keycode(unmapped_evdev).raw();
+        assert_eq!(
+            xkb.keysym_for_evdev(unmapped_evdev).raw(),
+            keysyms::KEY_NoSymbol
+        );
+
+        assert!(xkb.key_down(unmapped_evdev).is_none());
+        assert_eq!(xkb.depressed.get(&raw_xkb_code), Some(&None));
+        // Duplicate press while depressed is ignored
+        assert!(xkb.key_down(unmapped_evdev).is_none());
+
+        // Release balances xkb::State::update_key(Up) and clears depressed map
+        assert!(xkb.key_up(unmapped_evdev).is_none());
+        assert!(!xkb.depressed.contains_key(&raw_xkb_code));
     }
 }

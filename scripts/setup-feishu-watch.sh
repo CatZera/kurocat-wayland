@@ -221,7 +221,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK_SCRIPT="${SCRIPT_DIR}/check-upstream.sh"
 
 # Safety guard: never allow setting secrets on the official upstream repo.
-if [[ "$TARGET_REPO" == "qianyiai/KuroCat" ]]; then
+if [[ "${TARGET_REPO,,}" == "qianyiai/kurocat" ]]; then
   warn "拒绝操作官方上游仓库 qianyiai/KuroCat，请仅针对 kurocat-wayland 仓库运行本向导。"
   exit 1
 fi

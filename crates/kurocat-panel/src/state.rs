@@ -10,7 +10,8 @@ use kurocat_core::ipc::{
 };
 use kurocat_core::profile::{
     normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
-    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN,
+    normalize_sound_volume, normalize_visit_uid, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
+    MENU_WIDTH_MIN,
 };
 use kurocat_core::state::GuestDockMode;
 
@@ -31,6 +32,9 @@ pub const COMPACT_LAYOUT_WIDTH_PX: f64 = 360.0;
 /// Maximum Unicode scalar count accepted from the quick chat box in one submission.
 pub const MAX_CHAT_INPUT_CHARS: usize = 64;
 
+/// Maximum Unicode scalar count accepted for an outbound UID friend request note.
+pub const MAX_FRIEND_NOTE_CHARS: usize = 24;
+
 /// Selectable dock modes shown in the Active Visit banner (`beside`, `free`, `stack`, `stack-host-top`).
 pub const PANEL_DOCK_MODES: [GuestDockMode; 4] = [
     GuestDockMode::Beside,
@@ -38,10 +42,6 @@ pub const PANEL_DOCK_MODES: [GuestDockMode; 4] = [
     GuestDockMode::Stack,
     GuestDockMode::StackHostTop,
 ];
-
-///Official unambiguous 31-character Visit UID alphabet (`visitTypes.ts`).
-const VISIT_UID_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-const VISIT_UID_DIGITS: &[u8] = b"23456789";
 
 /// Clamp raw logical `(width, height)` into `260..=720` x `360..=1100`.
 pub fn clamp_panel_size(width: f64, height: f64) -> (f64, f64) {
@@ -65,62 +65,10 @@ pub fn initial_panel_size(snapshot: &DaemonSnapshot) -> (f64, f64) {
     clamp_panel_size(w, h)
 }
 
-/// Normalize and validate a user-entered friend UID string.
-///
-/// Supports:
-/// - Official `KC-XXXXXXX` (7-char unambiguous alphabet) or bare `7K9M3P2` / `kc7k9m3p2`
-/// - Legacy `KC-DDDDDD` (6 digits) or bare `123456`
-/// - Canonical vanity UIDs (`3..=20` lowercase `[a-z0-9_-]`, starting with `[a-z0-9]`,
-///   not starting with `kc-` or `anon-`)
+/// Normalize and validate a user-entered friend UID string via unified `kurocat-core` rules.
+#[inline]
 pub fn normalize_friend_uid_input(raw: &str) -> Option<String> {
-    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() {
-        return None;
-    }
-
-    let upper = compact.to_ascii_uppercase();
-    let is_7char = |b: &str| b.len() == 7 && b.bytes().all(|ch| VISIT_UID_ALPHABET.contains(&ch));
-    let is_6digit = |b: &str| b.len() == 6 && b.bytes().all(|ch| ch.is_ascii_digit());
-
-    if let Some(body) = upper.strip_prefix("KC-") {
-        if is_7char(body) || is_6digit(body) {
-            return Some(upper);
-        }
-        return None;
-    }
-
-    if let Some(rest) = upper.strip_prefix("KC") {
-        let body: String = rest.chars().filter(|c| *c != '-').collect();
-        if is_7char(&body) || is_6digit(&body) {
-            return Some(format!("KC-{body}"));
-        }
-    }
-
-    let no_dash: String = upper.chars().filter(|c| *c != '-').collect();
-    if is_6digit(&no_dash) {
-        return Some(format!("KC-{no_dash}"));
-    }
-    if is_7char(&no_dash)
-        && no_dash.bytes().any(|b| VISIT_UID_DIGITS.contains(&b))
-        && !compact.contains('_')
-    {
-        return Some(format!("KC-{no_dash}"));
-    }
-
-    let lower = compact.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    if (3..=20).contains(&bytes.len())
-        && !lower.starts_with("kc-")
-        && !lower.starts_with("anon-")
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-    {
-        return Some(lower);
-    }
-
-    None
+    normalize_visit_uid(raw)
 }
 
 /// Top-level utility panel tab.
@@ -237,6 +185,10 @@ pub enum PanelMessage {
     ToggleSoundEnabled(bool),
     ToggleTypingSound(bool),
     ToggleSoundMuted(bool),
+    SoundVolumeChanged(f32),
+    ToggleExpressionHotkeys(bool),
+    PauseHotkeyInputChanged(String),
+    SubmitPauseHotkey,
     ToggleGuestTypingFeedback(bool),
     TogglePaused(bool),
     ResetPosition,
@@ -246,7 +198,13 @@ pub enum PanelMessage {
     CopyOwnUid,
     SelectDoorPolicy(DoorPolicy),
     FriendUidInputChanged(String),
+    FriendNoteInputChanged(String),
     SubmitAddFriend,
+    ReplyFriendRequest {
+        req_id: String,
+        from_uid: String,
+        accept: bool,
+    },
     KnockFriend(String),
     CancelOutgoingKnock,
     ReplyIncomingKnock(bool),
@@ -258,8 +216,14 @@ pub enum PanelMessage {
     SubmitChat,
 
     // Window lifecycle events
-    WindowOpened { width: f32, height: f32 },
-    WindowResized { width: f32, height: f32 },
+    WindowOpened {
+        width: f32,
+        height: f32,
+    },
+    WindowResized {
+        width: f32,
+        height: f32,
+    },
     WindowFocused,
     WindowUnfocused,
     WindowCloseRequested,
@@ -282,7 +246,9 @@ pub struct PanelModel {
     pub last_persisted_size: (f64, f64),
     pub has_focused: bool,
     pub uid_copied_feedback: bool,
+    pub pause_hotkey_input: String,
     pub add_friend_uid_input: String,
+    pub add_friend_note_input: String,
     pub add_friend_error: Option<String>,
     pub chat_input: String,
 }
@@ -299,6 +265,7 @@ impl PanelModel {
         snapshot.settings.normalize();
         let size = initial_panel_size(&snapshot);
         let door_policy = DoorPolicy::from_settings(&snapshot.settings);
+        let pause_hotkey_input = snapshot.settings.pause_hotkey.clone();
         Self {
             active_tab: PanelTab::Settings,
             theme_mode: PanelThemeMode::Dark,
@@ -309,7 +276,9 @@ impl PanelModel {
             last_persisted_size: size,
             has_focused: true,
             uid_copied_feedback: false,
+            pause_hotkey_input,
             add_friend_uid_input: String::new(),
+            add_friend_note_input: String::new(),
             add_friend_error: None,
             chat_input: String::new(),
         }
@@ -559,6 +528,43 @@ impl PanelModel {
                 }
             }
 
+            PanelMessage::SoundVolumeChanged(raw_volume) => {
+                let clamped =
+                    normalize_sound_volume((f64::from(raw_volume) * 100.0).round() / 100.0);
+                if (self.snapshot.settings.sound_volume - clamped).abs() >= 0.005 {
+                    self.snapshot.settings.sound_volume = clamped;
+                    self.emit_sound_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleExpressionHotkeys(enabled) => {
+                if self.snapshot.settings.expression_hotkeys != enabled {
+                    self.snapshot.settings.expression_hotkeys = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::PauseHotkeyInputChanged(value) => {
+                self.pause_hotkey_input = value;
+            }
+
+            PanelMessage::SubmitPauseHotkey => {
+                let raw = self.pause_hotkey_input.trim();
+                let clean = if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                    String::new()
+                } else {
+                    raw.to_string()
+                };
+                self.pause_hotkey_input = clean.clone();
+                if self.snapshot.settings.pause_hotkey != clean {
+                    self.snapshot.settings.pause_hotkey = clean.clone();
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetPauseHotkey { hotkey: clean }),
+                    );
+                }
+            }
+
             PanelMessage::ToggleGuestTypingFeedback(enabled) => {
                 if self.snapshot.settings.visit_guest_show_typing != enabled {
                     self.snapshot.settings.visit_guest_show_typing = enabled;
@@ -616,6 +622,10 @@ impl PanelModel {
                 self.add_friend_error = None;
             }
 
+            PanelMessage::FriendNoteInputChanged(value) => {
+                self.add_friend_note_input = value;
+            }
+
             PanelMessage::SubmitAddFriend => {
                 let raw = self.add_friend_uid_input.trim();
                 if raw.is_empty() {
@@ -630,14 +640,20 @@ impl PanelModel {
                                 Some("不能添加自己的 UID · Cannot add your own UID".to_string());
                             return effects;
                         }
+                        let note: String = self
+                            .add_friend_note_input
+                            .trim()
+                            .chars()
+                            .take(MAX_FRIEND_NOTE_CHARS)
+                            .collect();
                         self.add_friend_uid_input.clear();
+                        self.add_friend_note_input.clear();
                         self.add_friend_error = None;
                         self.emit_ipc(
                             &mut effects,
-                            PanelToDaemon::Command(PanelCommand::VisitSaveFriend {
-                                uid,
-                                nick: None,
-                                remark: None,
+                            PanelToDaemon::Command(PanelCommand::VisitSendFriendRequest {
+                                target_uid: uid,
+                                note,
                             }),
                         );
                     }
@@ -646,6 +662,24 @@ impl PanelModel {
                             Some("UID 格式无效（如 KC-7K9M3P2）· Invalid UID format".to_string());
                     }
                 }
+            }
+
+            PanelMessage::ReplyFriendRequest {
+                req_id,
+                from_uid,
+                accept,
+            } => {
+                self.snapshot.visit.pending_friend_requests.retain(|r| {
+                    !(r.req_id == req_id || r.from_uid.eq_ignore_ascii_case(&from_uid))
+                });
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::VisitReplyFriendRequest {
+                        req_id,
+                        from_uid,
+                        accept,
+                    }),
+                );
             }
 
             PanelMessage::KnockFriend(target_uid) => {
@@ -772,6 +806,9 @@ impl PanelModel {
                 incoming.settings.normalize();
                 self.daemon_connected = true;
                 self.door_policy = DoorPolicy::from_settings(&incoming.settings);
+                if incoming.settings.pause_hotkey != self.snapshot.settings.pause_hotkey {
+                    self.pause_hotkey_input = incoming.settings.pause_hotkey.clone();
+                }
                 if let (Some(w), Some(h)) =
                     (incoming.settings.menu_width, incoming.settings.menu_height)
                 {
@@ -792,7 +829,7 @@ impl PanelModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kurocat_core::ipc::{VisitFriendSummary, VisitStatusSummary};
+    use kurocat_core::ipc::{PendingFriendRequest, VisitFriendSummary, VisitStatusSummary};
 
     #[test]
     fn tab_switching_and_pin_toggle_suppresses_blur_autohide() {
@@ -928,7 +965,7 @@ mod tests {
             ))]
         );
 
-        // Sound toggles
+        // Sound toggles & soundVolume slider
         let sound_fx = model.update(PanelMessage::ToggleTypingSound(true));
         assert_eq!(
             sound_fx,
@@ -939,6 +976,38 @@ mod tests {
                     idle_purr_enabled: false,
                     sound_muted: false,
                     sound_volume: 1.0,
+                }
+            ))]
+        );
+        let vol_fx = model.update(PanelMessage::SoundVolumeChanged(0.45));
+        assert_eq!(
+            vol_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetSoundConfig {
+                    sound_enabled: true,
+                    typing_sound_enabled: true,
+                    idle_purr_enabled: false,
+                    sound_muted: false,
+                    sound_volume: 0.45,
+                }
+            ))]
+        );
+
+        // Expression hotkeys toggle & pauseHotkey input submission
+        let expr_fx = model.update(PanelMessage::ToggleExpressionHotkeys(false));
+        assert!(!model.snapshot.settings.expression_hotkeys);
+        assert_eq!(expr_fx.len(), 1);
+
+        let _ = model.update(PanelMessage::PauseHotkeyInputChanged(
+            "  Ctrl+Alt+P  ".to_string(),
+        ));
+        let hk_fx = model.update(PanelMessage::SubmitPauseHotkey);
+        assert_eq!(model.snapshot.settings.pause_hotkey, "Ctrl+Alt+P");
+        assert_eq!(
+            hk_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetPauseHotkey {
+                    hotkey: "Ctrl+Alt+P".to_string(),
                 }
             ))]
         );
@@ -965,6 +1034,12 @@ mod tests {
                 online_count: 142,
                 active_guest_uid: Some("KC-9P4Q2W8".to_string()),
                 active_guest_nick: Some("布偶".to_string()),
+                pending_friend_requests: vec![PendingFriendRequest {
+                    req_id: "req-101".to_string(),
+                    from_uid: "KC-2B3C4D5".to_string(),
+                    from_nick: "橘猫".to_string(),
+                    note: "加个好友喵".to_string(),
+                }],
                 friends: vec![VisitFriendSummary {
                     uid: "KC-9P4Q2W8".to_string(),
                     nick: "布偶".to_string(),
@@ -997,22 +1072,47 @@ mod tests {
             DoorPolicy::Open
         );
 
-        // Add Friend rejects own UID and invalid strings, normalizes compact KC UIDs
+        // Add Friend rejects own UID and digit-starting non-KC strings, sends VisitSendFriendRequest
         let _ = model.update(PanelMessage::FriendUidInputChanged("kc7k9m3p2".to_string()));
         assert!(model.update(PanelMessage::SubmitAddFriend).is_empty());
         assert!(model.add_friend_error.is_some());
 
+        let _ = model.update(PanelMessage::FriendUidInputChanged("9bad".to_string()));
+        assert!(model.update(PanelMessage::SubmitAddFriend).is_empty());
+        assert!(model.add_friend_error.is_some());
+
         let _ = model.update(PanelMessage::FriendUidInputChanged(" 9p4q2w8 ".to_string()));
+        let _ = model.update(PanelMessage::FriendNoteInputChanged(
+            "  一起云自习呀  ".to_string(),
+        ));
         let add_fx = model.update(PanelMessage::SubmitAddFriend);
         assert!(model.add_friend_uid_input.is_empty());
+        assert!(model.add_friend_note_input.is_empty());
         assert!(model.add_friend_error.is_none());
         assert_eq!(
             add_fx,
             vec![PanelEffect::SendIpc(PanelToDaemon::Command(
-                PanelCommand::VisitSaveFriend {
-                    uid: "KC-9P4Q2W8".to_string(),
-                    nick: None,
-                    remark: None,
+                PanelCommand::VisitSendFriendRequest {
+                    target_uid: "KC-9P4Q2W8".to_string(),
+                    note: "一起云自习呀".to_string(),
+                }
+            ))]
+        );
+
+        // Accept pending UID friend request emits VisitReplyFriendRequest and removes pending entry
+        let reply_fx = model.update(PanelMessage::ReplyFriendRequest {
+            req_id: "req-101".to_string(),
+            from_uid: "KC-2B3C4D5".to_string(),
+            accept: true,
+        });
+        assert!(model.snapshot.visit.pending_friend_requests.is_empty());
+        assert_eq!(
+            reply_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitReplyFriendRequest {
+                    req_id: "req-101".to_string(),
+                    from_uid: "KC-2B3C4D5".to_string(),
+                    accept: true,
                 }
             ))]
         );

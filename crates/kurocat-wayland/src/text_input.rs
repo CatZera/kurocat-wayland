@@ -85,6 +85,36 @@ fn clamp_utf8_forward(s: &str, offset: usize) -> usize {
     idx
 }
 
+/// Outcome of applying a double-buffered `zwp_text_input_v3::Event::Done` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImeDoneOutcome {
+    /// True if committed `text` or `cursor_offset` changed (`CommitString` / `DeleteSurroundingText`).
+    pub committed_changed: bool,
+    /// True if `preedit` text or `preedit_cursor` changed.
+    pub preedit_changed: bool,
+}
+
+impl ImeDoneOutcome {
+    /// True if any visual field of `InlineChatCompose` changed and requires a scene redraw.
+    #[inline]
+    pub const fn any_changed(self) -> bool {
+        self.committed_changed || self.preedit_changed
+    }
+
+    /// True when updated surrounding text should be synchronized back to `zwp_text_input_v3`.
+    ///
+    /// Pure `PreeditString` updates and empty `Done` acks must NEVER trigger `set_surrounding_text`
+    /// + `commit`, which would otherwise reset active IME preedit or create a feedback loop.
+    #[inline]
+    pub const fn should_sync_surrounding_text(
+        self,
+        done_serial: u32,
+        current_commit_serial: u32,
+    ) -> bool {
+        self.committed_changed && done_serial == current_commit_serial
+    }
+}
+
 /// Outcome of processing a keyboard event in `InlineChatController`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineChatAction {
@@ -218,19 +248,23 @@ impl InlineChatController {
     /// Apply all staged `zwp_text_input_v3` changes on `zwp_text_input_v3::Event::Done`
     /// in the exact 7-step order mandated by the protocol specification.
     ///
-    /// Returns `true` if `self.compose` changed visually.
-    pub fn apply_done(&mut self) -> bool {
+    /// Distinguishes committed text/cursor mutations (`committed_changed`) from
+    /// preedit-only composition updates (`preedit_changed`).
+    pub fn apply_done(&mut self) -> ImeDoneOutcome {
         if self.active_surface.is_none() {
             self.pending.clear();
-            return false;
+            return ImeDoneOutcome::default();
         }
 
-        let before_snapshot = self.compose.clone();
+        let prev_text = self.compose.text.clone();
+        let prev_cursor = self.compose.clamped_cursor_offset();
+        let prev_preedit = self.compose.preedit.clone();
+        let prev_preedit_cursor = self.compose.preedit_cursor;
 
         // Step 1: Replace existing preedit string with the cursor.
         self.compose.preedit.clear();
         self.compose.preedit_cursor = None;
-        self.compose.cursor_offset = self.compose.clamped_cursor_offset();
+        self.compose.cursor_offset = prev_cursor;
 
         // Step 2: Delete requested surrounding text around cursor.
         if let Some((before_len, after_len)) = self.pending.delete_surrounding.take() {
@@ -273,7 +307,15 @@ impl InlineChatController {
             }
         }
 
-        self.compose != before_snapshot
+        let committed_changed =
+            self.compose.text != prev_text || self.compose.cursor_offset != prev_cursor;
+        let preedit_changed = self.compose.preedit != prev_preedit
+            || self.compose.preedit_cursor != prev_preedit_cursor;
+
+        ImeDoneOutcome {
+            committed_changed,
+            preedit_changed,
+        }
     }
 
     /// Handle a raw `wl_keyboard` key press while inline chat is active.
@@ -439,6 +481,7 @@ impl InlineChatController {
 #[derive(Debug)]
 pub(crate) struct WaylandTextInput {
     manager: Option<ZwpTextInputManagerV3>,
+    seat: Option<WlSeat>,
     text_input: Option<ZwpTextInputV3>,
     entered_surface: Option<WlSurface>,
     commit_serial: u32,
@@ -449,6 +492,7 @@ impl WaylandTextInput {
     pub(crate) fn new(manager: Option<ZwpTextInputManagerV3>) -> Self {
         Self {
             manager,
+            seat: None,
             text_input: None,
             entered_surface: None,
             commit_serial: 0,
@@ -466,6 +510,11 @@ impl WaylandTextInput {
         self.commit_serial
     }
 
+    #[inline]
+    pub(crate) fn owns_seat(&self, seat: &WlSeat) -> bool {
+        self.seat.as_ref() == Some(seat)
+    }
+
     pub(crate) fn ensure_for_seat<D>(&mut self, seat: &WlSeat, qh: &QueueHandle<D>)
     where
         D: Dispatch<ZwpTextInputV3, ()> + 'static,
@@ -474,6 +523,7 @@ impl WaylandTextInput {
             return;
         }
         if let Some(manager) = &self.manager {
+            self.seat = Some(seat.clone());
             self.text_input = Some(manager.get_text_input(seat, qh, ()));
             self.commit_serial = 0;
             self.enabled = false;
@@ -484,6 +534,7 @@ impl WaylandTextInput {
         if let Some(ti) = self.text_input.take() {
             ti.destroy();
         }
+        self.seat = None;
         self.entered_surface = None;
         self.commit_serial = 0;
         self.enabled = false;
@@ -585,7 +636,11 @@ mod tests {
 
         // 1. User types Pinyin "ni'hao" in fcitx5 -> preedit_string + done
         ctrl.stage_preedit_string(Some("ni'hao".to_string()), 6, 6);
-        assert!(ctrl.apply_done());
+        let preedit_done = ctrl.apply_done();
+        assert!(preedit_done.any_changed());
+        assert!(!preedit_done.committed_changed);
+        assert!(preedit_done.preedit_changed);
+        assert!(!preedit_done.should_sync_surrounding_text(1, 1));
         assert_eq!(ctrl.compose().text, "");
         assert_eq!(ctrl.compose().preedit, "ni'hao");
         assert_eq!(ctrl.compose().preedit_cursor, Some(6));
@@ -593,7 +648,12 @@ mod tests {
         // 2. User selects candidate "你好" -> commit_string("你好") + empty preedit + done
         ctrl.stage_commit_string(Some("你好".to_string()));
         ctrl.stage_preedit_string(None, 0, 0);
-        assert!(ctrl.apply_done());
+        let commit_done = ctrl.apply_done();
+        assert!(commit_done.any_changed());
+        assert!(commit_done.committed_changed);
+        assert!(commit_done.preedit_changed);
+        assert!(commit_done.should_sync_surrounding_text(1, 1));
+        assert!(!commit_done.should_sync_surrounding_text(0, 1));
         assert_eq!(ctrl.compose().text, "你好");
         assert_eq!(ctrl.compose().cursor_offset, "你好".len());
         assert!(ctrl.compose().preedit.is_empty());
@@ -696,5 +756,54 @@ mod tests {
 
         let rect = inline_chat_cursor_rect(315, 330);
         assert_eq!(rect, LogicalRect::new(20, 282, 275, 28));
+    }
+
+    #[test]
+    fn done_outcome_prevents_feedback_loop_on_empty_ack_and_pure_preedit_updates() {
+        let mut ctrl = InlineChatController::new();
+        ctrl.open(SurfaceId::Main);
+
+        // 1. Empty Done ack right after initial enable/commit -> neither changed, never re-commits!
+        let empty_done = ctrl.apply_done();
+        assert_eq!(
+            empty_done,
+            ImeDoneOutcome {
+                committed_changed: false,
+                preedit_changed: false,
+            }
+        );
+        assert!(!empty_done.any_changed());
+        assert!(!empty_done.should_sync_surrounding_text(1, 1));
+
+        // 2. Pure PreeditString Done -> preedit_changed only, never calls set_surrounding_text/commit!
+        ctrl.stage_preedit_string(Some("miao".to_string()), 4, 4);
+        let preedit_only = ctrl.apply_done();
+        assert_eq!(
+            preedit_only,
+            ImeDoneOutcome {
+                committed_changed: false,
+                preedit_changed: true,
+            }
+        );
+        assert!(preedit_only.any_changed());
+        assert!(!preedit_only.should_sync_surrounding_text(1, 1));
+
+        // 3. Clearing preedit without committing text -> preedit_changed only, no surrounding sync!
+        let clear_preedit = ctrl.apply_done();
+        assert_eq!(
+            clear_preedit,
+            ImeDoneOutcome {
+                committed_changed: false,
+                preedit_changed: true,
+            }
+        );
+        assert!(!clear_preedit.should_sync_surrounding_text(1, 1));
+
+        // 4. CommitString Done -> committed_changed is true, requests surrounding-text sync on matching serial!
+        ctrl.stage_commit_string(Some("喵~".to_string()));
+        let committed = ctrl.apply_done();
+        assert!(committed.committed_changed);
+        assert!(committed.should_sync_surrounding_text(2, 2));
+        assert!(!committed.should_sync_surrounding_text(1, 2));
     }
 }
