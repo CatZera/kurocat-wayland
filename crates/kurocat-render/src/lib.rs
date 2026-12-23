@@ -1,1 +1,447 @@
 //! `PetRenderer` trait, procedural 2D `tiny-skia` rendering, and pixel-alpha hit-mask generation.
+
+pub mod cat_draw;
+pub mod hit_mask;
+pub mod renderer;
+pub mod skia2d;
+pub mod text;
+
+pub use cat_draw::{
+    DesignRect, CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH, TYPING_BADGE_DESIGN_RECT,
+};
+pub use hit_mask::{
+    compute_default_hit_mask, decompose_alpha_hit_mask, DEFAULT_HIT_ALPHA_THRESHOLD,
+    DEFAULT_HIT_TILE_LOGICAL_PX,
+};
+pub use renderer::{
+    copy_rgba_to_argb8888_le, logical_size_from_physical, rgba_to_argb8888_le,
+    rgba_to_argb8888_le_in_place, sanitize_scale, GuestPetScene, GuestTypingExt, HitZone,
+    InlineChatCompose, LogicalRect, MainPetScene, PetRenderer, RenderScene, RenderSurface,
+    RenderedFrame, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, GUEST_TYPING_BADGE_FADE_OUT_SECS,
+};
+pub use skia2d::TinySkia2dRenderer;
+pub use text::TextEngine;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurocat_core::{
+        all_breeds, CompanionProp, GuestPetState, PawSide, PetExpression, PetState, ProfileSettings,
+    };
+    use serde_json::json;
+
+    fn assert_transparent_corners_and_premultiplied(surface: &RenderSurface) {
+        assert!(surface.width > 0 && surface.height > 0);
+        let w = surface.width;
+        let h = surface.height;
+
+        for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            assert_eq!(
+                surface.alpha_at(cx, cy),
+                0,
+                "expected transparent corner ({cx}, {cy}), got {:?}",
+                surface.pixel_at(cx, cy)
+            );
+            assert_eq!(surface.pixel_at(cx, cy), Some([0, 0, 0, 0]));
+        }
+
+        let mut opaque_count = 0_usize;
+        for px in surface.as_bytes().chunks_exact(4) {
+            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+            assert!(
+                r <= a && g <= a && b <= a,
+                "premultiplied invariant violated: [{r}, {g}, {b}, {a}]"
+            );
+            if a >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                opaque_count += 1;
+            }
+        }
+        assert!(
+            opaque_count > ((w as usize * h as usize) / 10),
+            "expected substantial cat/desk pixels, got only {opaque_count} opaque pixels"
+        );
+    }
+
+    fn assert_compact_valid_hit_mask(frame: &RenderedFrame) {
+        let lw = frame.logical_width;
+        let lh = frame.logical_height;
+        assert!(!frame.hit_mask.is_empty(), "hit_mask must not be empty");
+        assert!(
+            frame.hit_mask.len() < 45,
+            "expected compact hit_mask (< 45 rects), got {} rects",
+            frame.hit_mask.len()
+        );
+
+        for (i, rect) in frame.hit_mask.iter().enumerate() {
+            assert!(!rect.is_empty(), "empty rect in hit_mask: {rect:?}");
+            assert!(
+                rect.x >= 0 && rect.y >= 0 && rect.right() <= lw && rect.bottom() <= lh,
+                "rect {rect:?} exceeds logical bounds ({lw}x{lh})"
+            );
+            // Transparent logical corners must never be covered by hit_mask
+            for (cx, cy) in [(0, 0), (lw - 1, 0), (0, lh - 1), (lw - 1, lh - 1)] {
+                assert!(
+                    !rect.contains(cx, cy),
+                    "transparent logical corner ({cx}, {cy}) must not be in hit_mask rect {rect:?}"
+                );
+            }
+            // Pairwise non-overlapping
+            for other in &frame.hit_mask[i + 1..] {
+                assert!(
+                    !rect.intersects(other),
+                    "hit_mask rects overlap: {rect:?} vs {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renders_main_pet_cleanly_across_fractional_scales() {
+        let mut renderer = TinySkia2dRenderer::new();
+        let mut pet = PetState::new("ragdoll");
+        pet.on_key_down("KeyF", Some(PawSide::Left));
+        pet.on_key_down("KeyJ", Some(PawSide::Right));
+        pet.set_cursor_target(0.25, 0.75);
+        pet.tick(0.04);
+
+        let scene = RenderScene::main(pet);
+
+        // (physical_w, physical_h, scale) for 315x330 logical across 1.0x, 2.0x, and Niri 2.6667x
+        for (pw, ph, scale) in [(315, 330, 1.0_f32), (630, 660, 2.0), (840, 880, 2.6667)] {
+            let frame = renderer.render_frame(&scene, pw, ph, scale);
+            assert_eq!(frame.surface.width, pw);
+            assert_eq!(frame.surface.height, ph);
+            assert_eq!(frame.logical_width, 315);
+            assert_eq!(frame.logical_height, 330);
+            assert_eq!(frame.surface.as_bytes().len(), (pw * ph * 4) as usize);
+
+            assert_transparent_corners_and_premultiplied(&frame.surface);
+            assert_compact_valid_hit_mask(&frame);
+        }
+    }
+
+    #[test]
+    fn guest_typing_feedback_badge_differs_when_enabled_and_fades_to_identical_pixels() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let mut guest_enabled = GuestPetState::new("KC-7K9M3P2", "糯米团子", "calico", true);
+        let mut guest_disabled = GuestPetState::new("KC-7K9M3P2", "糯米团子", "calico", false);
+
+        guest_enabled.on_remote_key_pulse();
+        guest_disabled.on_remote_key_pulse();
+
+        assert!(guest_enabled.typing_badge_alpha() > 0.99);
+        assert_eq!(guest_disabled.typing_badge_alpha(), 0.0);
+
+        let scale = 2.0_f32;
+        let (pw, ph) = (630_u32, 660_u32);
+        let frame_on =
+            renderer.render_frame(&RenderScene::guest(guest_enabled.clone()), pw, ph, scale);
+        let frame_off =
+            renderer.render_frame(&RenderScene::guest(guest_disabled.clone()), pw, ph, scale);
+
+        assert_transparent_corners_and_premultiplied(&frame_on.surface);
+        assert_transparent_corners_and_premultiplied(&frame_off.surface);
+
+        // Verify measurable pixel difference inside the Guest Typing Feedback badge logical region
+        let badge_rect = GuestPetScene::typing_badge_logical_rect(315, 330);
+        let px0 = ((badge_rect.x as f32) * scale).floor().max(0.0) as u32;
+        let py0 = ((badge_rect.y as f32) * scale).floor().max(0.0) as u32;
+        let px1 = ((badge_rect.right() as f32) * scale).ceil().min(pw as f32) as u32;
+        let py1 = ((badge_rect.bottom() as f32) * scale).ceil().min(ph as f32) as u32;
+
+        let mut diff_pixels_in_badge = 0_usize;
+        for y in py0..py1 {
+            for x in px0..px1 {
+                if frame_on.surface.pixel_at(x, y) != frame_off.surface.pixel_at(x, y) {
+                    diff_pixels_in_badge += 1;
+                }
+            }
+        }
+        assert!(
+            diff_pixels_in_badge > 200,
+            "expected typing badge pixels in {badge_rect:?} to differ when enabled, got {diff_pixels_in_badge}"
+        );
+
+        // Advance past ~1.1s expiry: badge must fade completely to identical pixels
+        guest_enabled.tick(1.2);
+        guest_disabled.tick(1.2);
+        assert_eq!(guest_enabled.typing_badge_alpha(), 0.0);
+
+        let expired_on = renderer.render_frame(&RenderScene::guest(guest_enabled), pw, ph, scale);
+        let expired_off = renderer.render_frame(&RenderScene::guest(guest_disabled), pw, ph, scale);
+        assert_eq!(expired_on.surface.pixels, expired_off.surface.pixels);
+        assert_eq!(expired_on.hit_mask, expired_off.hit_mask);
+    }
+
+    #[test]
+    fn guest_pure_mode_paw_tap_animates_on_key_pulse_and_settles_cleanly() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let mut guest_tap = GuestPetState::new("KC-2345678", "Kuro", "tuxedo", true);
+        guest_tap.set_prop(CompanionProp::Pure);
+
+        let mut guest_idle = guest_tap.clone();
+        guest_idle.set_show_guest_typing(false);
+
+        guest_tap.on_remote_key_pulse();
+        assert!(guest_tap.pure_tap_alpha() > 0.9);
+        assert_eq!(guest_idle.pure_tap_alpha(), 0.0);
+
+        let frame_tap =
+            renderer.render_frame(&RenderScene::guest(guest_tap.clone()), 315, 330, 1.0);
+        let frame_idle =
+            renderer.render_frame(&RenderScene::guest(guest_idle.clone()), 315, 330, 1.0);
+
+        // Forepaw region around (x: 120..195, y: 195..238) must show subtle paw-tap movement
+        let mut paw_region_diffs = 0_usize;
+        for y in 195..238 {
+            for x in 120..195 {
+                if frame_tap.surface.pixel_at(x, y) != frame_idle.surface.pixel_at(x, y) {
+                    paw_region_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            paw_region_diffs > 25,
+            "expected Pure mode paw-tap motion in forepaw region, got {paw_region_diffs} diff pixels"
+        );
+
+        // Settle after badge & paw-tap timers expire
+        guest_tap.tick(1.2);
+        guest_idle.tick(1.2);
+        let settled_tap = renderer.render_frame(&RenderScene::guest(guest_tap), 315, 330, 1.0);
+        let settled_idle = renderer.render_frame(&RenderScene::guest(guest_idle), 315, 330, 1.0);
+        assert_eq!(settled_tap.surface.pixels, settled_idle.surface.pixels);
+    }
+
+    #[test]
+    fn rgba_to_argb8888_le_swizzles_bytes_accurately_and_reversibly() {
+        // Premultiplied RGBA8: R=0x12, G=0x34, B=0x56, A=0x78 ; R=0xAA, G=0xBB, B=0xCC, A=0xFF
+        let rgba: Vec<u8> = vec![0x12, 0x34, 0x56, 0x78, 0xAA, 0xBB, 0xCC, 0xFF];
+
+        let argb_le = rgba_to_argb8888_le(&rgba);
+        // Wayland WL_SHM_FORMAT_ARGB8888 is 0xAARRGGBB native u32 -> [B, G, R, A] in little-endian memory
+        assert_eq!(
+            argb_le,
+            vec![0x56, 0x34, 0x12, 0x78, 0xCC, 0xBB, 0xAA, 0xFF]
+        );
+
+        let word0 = u32::from_le_bytes([argb_le[0], argb_le[1], argb_le[2], argb_le[3]]);
+        let word1 = u32::from_le_bytes([argb_le[4], argb_le[5], argb_le[6], argb_le[7]]);
+        assert_eq!(word0, 0x7812_3456);
+        assert_eq!(word1, 0xFFAA_BBCC);
+
+        // Stream copy helper matches exact output
+        let mut mmap_dst = vec![0_u8; 8];
+        copy_rgba_to_argb8888_le(&rgba, &mut mmap_dst);
+        assert_eq!(mmap_dst, argb_le);
+
+        // In-place swizzle on RenderSurface is an involution
+        let mut surface = RenderSurface::from_premultiplied_rgba8(2, 1, rgba.clone());
+        surface.swizzle_rgba_to_argb8888_le_in_place();
+        assert_eq!(surface.as_bytes(), argb_le.as_slice());
+        surface.swizzle_rgba_to_argb8888_le_in_place();
+        assert_eq!(surface.as_bytes(), rgba.as_slice());
+    }
+
+    #[test]
+    fn hit_test_classifies_nose_tail_body_keyboard_nametag_and_empty_corners() {
+        let renderer = TinySkia2dRenderer::new();
+        let pet = PetState::new("black");
+        let scene = RenderScene::from(MainPetScene::new(pet).with_name_tag("小黑"));
+
+        let (lw, lh) = (315.0_f32, 330.0_f32);
+
+        // Empty corners and out-of-bounds must be HitZone::None
+        assert_eq!(renderer.hit_test(&scene, 0.0, 0.0, lw, lh), HitZone::None);
+        assert_eq!(renderer.hit_test(&scene, 314.0, 0.0, lw, lh), HitZone::None);
+        assert_eq!(renderer.hit_test(&scene, 0.0, 329.0, lw, lh), HitZone::None);
+        assert_eq!(
+            renderer.hit_test(&scene, 314.0, 329.0, lw, lh),
+            HitZone::None
+        );
+        assert_eq!(
+            renderer.hit_test(&scene, -5.0, 120.0, lw, lh),
+            HitZone::None
+        );
+        assert_eq!(
+            renderer.hit_test(&scene, f32::NAN, 120.0, lw, lh),
+            HitZone::None
+        );
+
+        // Nose center (~164, 125) -> HitZone::Nose
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 125.0, lw, lh),
+            HitZone::Nose
+        );
+
+        // Forehead (~164, 96) and plump chest (~164, 180) -> HitZone::Body
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 96.0, lw, lh),
+            HitZone::Body
+        );
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 180.0, lw, lh),
+            HitZone::Body
+        );
+
+        // Swaying tail tip/shaft on screen-right (~255, 150) -> HitZone::Tail
+        assert_eq!(
+            renderer.hit_test(&scene, 255.0, 150.0, lw, lh),
+            HitZone::Tail
+        );
+
+        // Desk keyboard (~164, 248) and mouse pad (~50, 250) -> HitZone::Keyboard
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 248.0, lw, lh),
+            HitZone::Keyboard
+        );
+        assert_eq!(
+            renderer.hit_test(&scene, 50.0, 250.0, lw, lh),
+            HitZone::Keyboard
+        );
+
+        // Name tag pill (~164, 293) -> HitZone::NameTag
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 293.0, lw, lh),
+            HitZone::NameTag
+        );
+    }
+
+    #[test]
+    fn renders_all_breeds_expressions_props_bubbles_and_ime_inline_chat_including_headless() {
+        let mut normal_renderer = TinySkia2dRenderer::new();
+        let mut headless_renderer = TinySkia2dRenderer::new_headless_empty();
+        assert!(!headless_renderer.has_system_fonts());
+
+        let expressions = [
+            PetExpression::Neutral,
+            PetExpression::Happy,
+            PetExpression::Squint,
+            PetExpression::Surprised,
+            PetExpression::Sleepy,
+            PetExpression::Love,
+            PetExpression::Angry,
+            PetExpression::Wink,
+        ];
+
+        for (idx, palette) in all_breeds().iter().enumerate() {
+            let mut pet = PetState::new(palette.id);
+            pet.set_expression(expressions[idx % expressions.len()]);
+            pet.show_default_bubble("你好 KuroCat! 🐾 敲键盘中~");
+            pet.on_key_down("Space", None);
+            if idx % 2 == 0 {
+                pet.trigger_nose_click();
+            } else {
+                pet.trigger_tail_click();
+            }
+
+            let compose = InlineChatCompose::new("今晚一起串门吗", "今晚一起".len())
+                .with_preedit("chuan'men", Some(5));
+
+            let main_scene = RenderScene::Main(
+                MainPetScene::new(pet)
+                    .with_white_keyboard(idx % 2 == 1)
+                    .with_trackpad_enabled(idx % 3 == 0)
+                    .with_inline_chat(compose),
+            );
+
+            let frame = normal_renderer.render_frame(&main_scene, 315, 330, 1.0);
+            assert_transparent_corners_and_premultiplied(&frame.surface);
+            assert_compact_valid_hit_mask(&frame);
+
+            let headless_frame = headless_renderer.render_frame(&main_scene, 315, 330, 1.0);
+            assert_transparent_corners_and_premultiplied(&headless_frame.surface);
+            assert_compact_valid_hit_mask(&headless_frame);
+        }
+
+        // Verify all 6 Guest CompanionProp variants render with transparent corners
+        for prop in [
+            CompanionProp::Pure,
+            CompanionProp::Cushion,
+            CompanionProp::Keyboard,
+            CompanionProp::Book,
+            CompanionProp::Cafe,
+            CompanionProp::Scratcher,
+        ] {
+            let mut guest = GuestPetState::new("KC-8M4P2Q9", "三花好友", "siamese", true);
+            guest.set_prop(prop);
+            guest.show_default_chat_bubble("喵～来陪你写代码啦！");
+            let frame = normal_renderer.render_frame(&RenderScene::guest(guest), 315, 330, 1.0);
+            assert_transparent_corners_and_premultiplied(&frame.surface);
+            assert_compact_valid_hit_mask(&frame);
+        }
+
+        // Verify ProfileSettings catNameTags extraction & zero-size safety
+        let mut profile = ProfileSettings {
+            cat_breed: "ragdoll".to_string(),
+            white_keyboard: true,
+            trackpad_enabled: true,
+            ..Default::default()
+        };
+        profile.extra.insert(
+            "catNameTags".to_string(),
+            json!({ "ragdoll": { "name": "糯米", "visible": true } }),
+        );
+        let from_prof = MainPetScene::from_profile(PetState::from_profile(&profile), &profile);
+        assert!(from_prof.white_keyboard);
+        assert!(from_prof.trackpad_enabled);
+        assert_eq!(from_prof.name_tag.as_deref(), Some("糯米"));
+
+        let zero_frame = normal_renderer.render_frame(&RenderScene::Main(from_prof), 0, 0, 0.0);
+        assert!(zero_frame.surface.as_bytes().is_empty());
+        assert!(zero_frame.hit_mask.is_empty());
+    }
+
+    #[test]
+    fn dynamic_typing_cursor_blink_and_ime_preedit_visibly_update_rendered_pixels() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let idle_pet = PetState::new("orange-tabby");
+        let idle_frame = renderer.render_frame(&RenderScene::main(idle_pet.clone()), 315, 330, 1.0);
+
+        // 1. Typing strike highlights keycap & moves strike paw
+        let mut typing_pet = idle_pet.clone();
+        typing_pet.on_key_down("KeyA", Some(PawSide::Left));
+        typing_pet.on_key_down("Enter", Some(PawSide::Right));
+        let typing_frame = renderer.render_frame(&RenderScene::main(typing_pet), 315, 330, 1.0);
+        assert_ne!(idle_frame.surface.pixels, typing_frame.surface.pixels);
+
+        // 2. Smooth cursor move shifts mouse-tracking paw & gaze
+        let mut cursor_pet = idle_pet.clone();
+        cursor_pet.set_cursor_target(0.95, 0.15);
+        cursor_pet.tick(0.5);
+        let cursor_frame = renderer.render_frame(&RenderScene::main(cursor_pet), 315, 330, 1.0);
+        assert_ne!(idle_frame.surface.pixels, cursor_frame.surface.pixels);
+
+        // 3. Eyelid blink closure changes eye pixels at blink midpoint
+        let mut blink_pet = idle_pet.clone();
+        blink_pet.trigger_blink();
+        blink_pet.tick(0.09);
+        assert!(blink_pet.eye_closed_amount() > 0.9);
+        let blink_frame = renderer.render_frame(&RenderScene::main(blink_pet), 315, 330, 1.0);
+        assert_ne!(idle_frame.surface.pixels, blink_frame.surface.pixels);
+
+        // 4. Inline-chat IME preedit underline & mid-char byte offset safety
+        let plain_chat = InlineChatCompose::new("你好世界", 1); // mid-UTF8 byte offset clamps safely
+        assert_eq!(plain_chat.clamped_cursor_offset(), 0);
+        let preedit_chat =
+            InlineChatCompose::new("你好世界", "你好".len()).with_preedit("kuro", Some(2));
+
+        let plain_frame = renderer.render_frame(
+            &RenderScene::Main(MainPetScene::new(idle_pet.clone()).with_inline_chat(plain_chat)),
+            315,
+            330,
+            1.0,
+        );
+        let preedit_frame = renderer.render_frame(
+            &RenderScene::Main(MainPetScene::new(idle_pet).with_inline_chat(preedit_chat)),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(plain_frame.surface.pixels, preedit_frame.surface.pixels);
+        assert_transparent_corners_and_premultiplied(&preedit_frame.surface);
+    }
+}
