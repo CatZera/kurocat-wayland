@@ -1,0 +1,684 @@
+//! Pure deterministic domain state machines for the host pet (`PetState`) and
+//! visiting friend (`GuestPetState`).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::animation::{
+    advance_phase, blink_closure_from_phase, decay_timer, sanitize_dt, smooth_follow_2d,
+    tail_sway_from_phase, ClickTarget, PawSide, PetExpression, SpeechBubble, BLINK_PERIOD_SECS,
+    BLINK_WINDOW_SECS, CLICK_REACTION_DURATION_SECS, CURSOR_FOLLOW_RATE,
+    DEFAULT_BUBBLE_DURATION_SECS, GUEST_TYPING_BADGE_DURATION_SECS, PAW_STRIKE_DURATION_SECS,
+    PURE_PAW_TAP_DURATION_SECS, TAIL_SWAY_HZ,
+};
+use crate::breeds::{breed_palette, BreedPalette, DEFAULT_BREED_ID};
+use crate::profile::{normalize_opacity, normalize_scale, ProfileSettings};
+
+/// Domain state machine for the user's primary desktop pet `Overlay Surface`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PetState {
+    pub breed: String,
+    pub paused: bool,
+    pub scale: f32,
+    pub opacity: f32,
+    /// Target normalized mouse cursor position (`[0.0..=1.0, 0.0..=1.0]`).
+    pub cursor_target: [f32; 2],
+    /// Smoothed normalized mouse cursor position used for paw/eye tracking.
+    pub cursor_position: [f32; 2],
+    /// Active logical key identifiers currently held down.
+    pub pressed_keys: BTreeSet<String>,
+    /// Remaining duration (seconds) of left-paw key-strike animation.
+    pub left_paw_timer_secs: f32,
+    /// Remaining duration (seconds) of right-paw key-strike animation.
+    pub right_paw_timer_secs: f32,
+    /// Last paw used when alternating untargeted key strikes.
+    pub last_strike_paw: PawSide,
+    /// Normalized blink timeline phase in `[0.0, 1.0)`.
+    pub blink_phase: f32,
+    /// Normalized tail sway timeline phase in `[0.0, 1.0)`.
+    pub tail_sway_phase: f32,
+    /// Remaining duration (seconds) of nose-boop click reaction.
+    pub nose_click_timer_secs: f32,
+    /// Remaining duration (seconds) of tail-tap click reaction.
+    pub tail_click_timer_secs: f32,
+    /// Most recent interactive click target while a reaction timer is active.
+    pub last_click_target: Option<ClickTarget>,
+    /// Active speech/chat bubble with deterministic countdown expiry.
+    pub active_bubble: Option<SpeechBubble>,
+    /// Current facial expression.
+    pub expression: PetExpression,
+    /// Optional countdown after which `expression` auto-reverts to `PetExpression::Neutral`.
+    pub expression_timer_secs: Option<f32>,
+}
+
+impl Default for PetState {
+    fn default() -> Self {
+        Self::new(DEFAULT_BREED_ID)
+    }
+}
+
+impl PetState {
+    /// Create a fresh `PetState` with default scale (`1.0`), opacity (`1.0`), and centered cursor.
+    pub fn new(breed: impl Into<String>) -> Self {
+        let breed_str = breed.into();
+        let clean_breed = if breed_str.trim().is_empty() {
+            DEFAULT_BREED_ID.to_string()
+        } else {
+            breed_str.trim().to_string()
+        };
+        Self {
+            breed: clean_breed,
+            paused: false,
+            scale: 1.0,
+            opacity: 1.0,
+            cursor_target: [0.5, 0.5],
+            cursor_position: [0.5, 0.5],
+            pressed_keys: BTreeSet::new(),
+            left_paw_timer_secs: 0.0,
+            right_paw_timer_secs: 0.0,
+            last_strike_paw: PawSide::Right,
+            blink_phase: 0.0,
+            tail_sway_phase: 0.0,
+            nose_click_timer_secs: 0.0,
+            tail_click_timer_secs: 0.0,
+            last_click_target: None,
+            active_bubble: None,
+            expression: PetExpression::Neutral,
+            expression_timer_secs: None,
+        }
+    }
+
+    /// Initialize `PetState` directly from a loaded `ProfileSettings`.
+    pub fn from_profile(settings: &ProfileSettings) -> Self {
+        let mut state = Self::new(&settings.cat_breed);
+        state.apply_profile(settings);
+        state
+    }
+
+    /// Synchronize breed, clamped scale, and clamped opacity from `ProfileSettings`.
+    pub fn apply_profile(&mut self, settings: &ProfileSettings) {
+        let trimmed = settings.cat_breed.trim();
+        self.breed = if trimmed.is_empty() {
+            DEFAULT_BREED_ID.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self.scale = normalize_scale(settings.scale) as f32;
+        self.opacity = normalize_opacity(settings.opacity) as f32;
+    }
+
+    /// Resolve the `[u8; 4]` RGBA `BreedPalette` for `self.breed` (falling back to `black`).
+    pub fn palette(&self) -> BreedPalette {
+        breed_palette(&self.breed)
+    }
+
+    /// Pause or resume live global key/mouse animation capture.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if paused {
+            self.pressed_keys.clear();
+            self.left_paw_timer_secs = 0.0;
+            self.right_paw_timer_secs = 0.0;
+        }
+    }
+
+    /// Toggle `paused` state and return the new `paused` boolean.
+    pub fn toggle_paused(&mut self) -> bool {
+        let next = !self.paused;
+        self.set_paused(next);
+        next
+    }
+
+    /// Update normalized mouse cursor tracking target (`0.0..=1.0` on each axis).
+    pub fn set_cursor_target(&mut self, x: f32, y: f32) {
+        if self.paused {
+            return;
+        }
+        let cx = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let cy = if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.cursor_target = [cx, cy];
+    }
+
+    /// Record a key-down event and trigger a left or right paw strike (ignored while `paused` or on repeat).
+    pub fn on_key_down(&mut self, key_id: impl Into<String>, preferred_paw: Option<PawSide>) {
+        if self.paused {
+            return;
+        }
+        let key = key_id.into().trim().to_string();
+        if key.is_empty() || !self.pressed_keys.insert(key) {
+            return;
+        }
+
+        let paw = preferred_paw.unwrap_or_else(|| self.last_strike_paw.opposite());
+        self.last_strike_paw = paw;
+        match paw {
+            PawSide::Left => self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
+            PawSide::Right => self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
+        }
+    }
+
+    /// Record a key-up event, removing `key_id` from `pressed_keys`.
+    pub fn on_key_up(&mut self, key_id: &str) {
+        self.pressed_keys.remove(key_id.trim());
+    }
+
+    /// Trigger an immediate blink closure.
+    pub fn trigger_blink(&mut self) {
+        let window_ratio = (BLINK_WINDOW_SECS / BLINK_PERIOD_SECS).clamp(0.01, 0.5);
+        self.blink_phase = 1.0 - window_ratio;
+    }
+
+    /// Trigger a click reaction on `ClickTarget::Nose` or `ClickTarget::Tail`.
+    pub fn trigger_click_reaction(&mut self, target: ClickTarget) {
+        self.last_click_target = Some(target);
+        match target {
+            ClickTarget::Nose => self.nose_click_timer_secs = CLICK_REACTION_DURATION_SECS,
+            ClickTarget::Tail => self.tail_click_timer_secs = CLICK_REACTION_DURATION_SECS,
+        }
+    }
+
+    /// Convenience helper for nose-boop reaction.
+    pub fn trigger_nose_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Nose);
+    }
+
+    /// Convenience helper for tail-tap reaction.
+    pub fn trigger_tail_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Tail);
+    }
+
+    /// Combined remaining click reaction timer in seconds (`max(nose, tail)`).
+    pub fn click_reaction_timer_secs(&self) -> f32 {
+        self.nose_click_timer_secs.max(self.tail_click_timer_secs)
+    }
+
+    /// Show or replace the active speech/chat bubble (`duration_secs <= 0` uses default lifetime).
+    pub fn show_bubble(&mut self, text: impl Into<String>, duration_secs: f32) {
+        self.active_bubble = SpeechBubble::new(text, duration_secs);
+    }
+
+    /// Show a speech/chat bubble using `DEFAULT_BUBBLE_DURATION_SECS`.
+    pub fn show_default_bubble(&mut self, text: impl Into<String>) {
+        self.show_bubble(text, DEFAULT_BUBBLE_DURATION_SECS);
+    }
+
+    /// Clear any active speech/chat bubble immediately.
+    pub fn clear_bubble(&mut self) {
+        self.active_bubble = None;
+    }
+
+    /// Set a persistent facial expression (`expression_timer_secs = None`).
+    pub fn set_expression(&mut self, expression: PetExpression) {
+        self.expression = expression;
+        self.expression_timer_secs = None;
+    }
+
+    /// Set a temporary facial expression that reverts to `Neutral` after `duration_secs`.
+    pub fn set_timed_expression(&mut self, expression: PetExpression, duration_secs: f32) {
+        let dur = sanitize_dt(duration_secs);
+        self.expression = expression;
+        self.expression_timer_secs = if dur > 0.0 && expression != PetExpression::Neutral {
+            Some(dur)
+        } else {
+            None
+        };
+    }
+
+    /// Normalized eyelid closure (`0.0` wide open .. `1.0` closed).
+    pub fn eye_closed_amount(&self) -> f32 {
+        blink_closure_from_phase(self.blink_phase)
+    }
+
+    /// Normalized sinusoidal tail sway offset (`-1.0..=1.0`).
+    pub fn tail_sway_offset(&self) -> f32 {
+        tail_sway_from_phase(self.tail_sway_phase)
+    }
+
+    /// Advance all animation timelines deterministically by `dt_secs` with zero wall-clock reads.
+    pub fn tick(&mut self, dt_secs: f32) {
+        let dt = sanitize_dt(dt_secs);
+        if dt == 0.0 {
+            return;
+        }
+
+        decay_timer(&mut self.left_paw_timer_secs, dt);
+        decay_timer(&mut self.right_paw_timer_secs, dt);
+        decay_timer(&mut self.nose_click_timer_secs, dt);
+        decay_timer(&mut self.tail_click_timer_secs, dt);
+        if self.nose_click_timer_secs == 0.0 && self.tail_click_timer_secs == 0.0 {
+            self.last_click_target = None;
+        }
+
+        if let Some(mut rem) = self.expression_timer_secs {
+            decay_timer(&mut rem, dt);
+            if rem == 0.0 {
+                self.expression = PetExpression::Neutral;
+                self.expression_timer_secs = None;
+            } else {
+                self.expression_timer_secs = Some(rem);
+            }
+        }
+
+        if let Some(bubble) = &mut self.active_bubble {
+            if !bubble.tick(dt) {
+                self.active_bubble = None;
+            }
+        }
+
+        if !self.paused {
+            self.cursor_position = smooth_follow_2d(
+                self.cursor_position,
+                self.cursor_target,
+                CURSOR_FOLLOW_RATE,
+                dt,
+            );
+        }
+
+        self.blink_phase = advance_phase(self.blink_phase, 1.0 / BLINK_PERIOD_SECS, dt);
+        let tail_hz = if self.paused {
+            TAIL_SWAY_HZ * 0.5
+        } else {
+            TAIL_SWAY_HZ
+        };
+        self.tail_sway_phase = advance_phase(self.tail_sway_phase, tail_hz, dt);
+    }
+}
+
+/// Docking layout mode for a visiting friend's `Overlay Surface` relative to the host pet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum GuestDockMode {
+    #[default]
+    #[serde(rename = "beside")]
+    Beside,
+    #[serde(rename = "free")]
+    Free,
+    #[serde(rename = "stack")]
+    Stack,
+    #[serde(
+        rename = "stack-host-top",
+        alias = "stack_host_top",
+        alias = "stackHostTop"
+    )]
+    StackHostTop,
+    #[serde(rename = "co-type", alias = "co_type", alias = "coType")]
+    CoType,
+    #[serde(rename = "edge-left", alias = "edge_left", alias = "edgeLeft")]
+    EdgeLeft,
+    #[serde(rename = "edge-right", alias = "edge_right", alias = "edgeRight")]
+    EdgeRight,
+}
+
+impl GuestDockMode {
+    /// Parse an official KuroCat `VisitGuestDockMode` wire/config string.
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "free" => Self::Free,
+            "stack" => Self::Stack,
+            "stack-host-top" | "stack_host_top" | "stackhosttop" => Self::StackHostTop,
+            "co-type" | "co_type" | "cotype" => Self::CoType,
+            "edge-left" | "edge_left" | "edgeleft" => Self::EdgeLeft,
+            "edge-right" | "edge_right" | "edgeright" => Self::EdgeRight,
+            _ => Self::Beside,
+        }
+    }
+
+    /// Official wire string identifier.
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Beside => "beside",
+            Self::Free => "free",
+            Self::Stack => "stack",
+            Self::StackHostTop => "stack-host-top",
+            Self::CoType => "co-type",
+            Self::EdgeLeft => "edge-left",
+            Self::EdgeRight => "edge-right",
+        }
+    }
+}
+
+/// Companion stage prop displayed with a visiting friend's cat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CompanionProp {
+    Pure,
+    #[default]
+    Cushion,
+    Keyboard,
+    Book,
+    Cafe,
+    Scratcher,
+}
+
+impl CompanionProp {
+    /// Parse an official KuroCat `VisitGuestProp` wire string.
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pure" => Self::Pure,
+            "keyboard" => Self::Keyboard,
+            "book" => Self::Book,
+            "cafe" => Self::Cafe,
+            "scratcher" => Self::Scratcher,
+            _ => Self::Cushion,
+        }
+    }
+
+    /// Official wire string identifier.
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Pure => "pure",
+            Self::Cushion => "cushion",
+            Self::Keyboard => "keyboard",
+            Self::Book => "book",
+            Self::Cafe => "cafe",
+            Self::Scratcher => "scratcher",
+        }
+    }
+}
+
+/// Domain state machine for a visiting friend's cat `Overlay Surface`, including
+/// local-only `Guest Typing Feedback` driven by official `v_key` events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuestPetState {
+    pub friend_uid: String,
+    pub nick: String,
+    pub breed: String,
+    pub dock_mode: GuestDockMode,
+    pub prop: CompanionProp,
+    /// Auto-fading countdown (~1.1s) for the `Guest Typing Feedback` badge.
+    pub typing_badge_timer_secs: f32,
+    /// Subtle paw-tap countdown active only when `prop == CompanionProp::Pure`.
+    pub pure_paw_tap_timer_secs: f32,
+    /// Alternating paw side toggled on consecutive `pure` paw-tap pulses.
+    pub pure_paw_side: PawSide,
+    /// Active chat bubble sent by the visiting friend.
+    pub chat_bubble: Option<SpeechBubble>,
+    /// Local user setting (`visitGuestShowTyping`) controlling `Guest Typing Feedback`.
+    pub show_guest_typing: bool,
+    /// Normalized blink timeline phase in `[0.0, 1.0)`.
+    pub blink_phase: f32,
+    /// Normalized tail sway timeline phase in `[0.0, 1.0)`.
+    pub tail_sway_phase: f32,
+}
+
+impl GuestPetState {
+    /// Construct a new `GuestPetState` for an incoming or outgoing Visit peer.
+    pub fn new(
+        friend_uid: impl Into<String>,
+        nick: impl Into<String>,
+        breed: impl Into<String>,
+        show_guest_typing: bool,
+    ) -> Self {
+        let breed_str = breed.into();
+        let clean_breed = if breed_str.trim().is_empty() {
+            DEFAULT_BREED_ID.to_string()
+        } else {
+            breed_str.trim().to_string()
+        };
+        Self {
+            friend_uid: friend_uid.into().trim().to_string(),
+            nick: nick.into().trim().to_string(),
+            breed: clean_breed,
+            dock_mode: GuestDockMode::Beside,
+            prop: CompanionProp::Cushion,
+            typing_badge_timer_secs: 0.0,
+            pure_paw_tap_timer_secs: 0.0,
+            pure_paw_side: PawSide::Right,
+            chat_bubble: None,
+            show_guest_typing,
+            blink_phase: 0.0,
+            tail_sway_phase: 0.0,
+        }
+    }
+
+    /// Resolve the `[u8; 4]` RGBA `BreedPalette` for `self.breed` (falling back to `black`).
+    pub fn palette(&self) -> BreedPalette {
+        breed_palette(&self.breed)
+    }
+
+    /// Update the local `show_guest_typing` flag; disabling immediately hides active typing feedback.
+    pub fn set_show_guest_typing(&mut self, enabled: bool) {
+        self.show_guest_typing = enabled;
+        if !enabled {
+            self.typing_badge_timer_secs = 0.0;
+            self.pure_paw_tap_timer_secs = 0.0;
+        }
+    }
+
+    /// Switch companion prop; clears any active `pure` paw-tap pulse when leaving `CompanionProp::Pure`.
+    pub fn set_prop(&mut self, prop: CompanionProp) {
+        self.prop = prop;
+        if prop != CompanionProp::Pure {
+            self.pure_paw_tap_timer_secs = 0.0;
+        }
+    }
+
+    /// Handle an incoming official `v_key` event from the visiting peer.
+    ///
+    /// Refreshes the ~1.1s `Guest Typing Feedback` badge timer when `show_guest_typing` is enabled,
+    /// and triggers an alternating left/right paw-tap pulse in prop-free `CompanionProp::Pure` mode.
+    pub fn on_remote_key_pulse(&mut self) {
+        if !self.show_guest_typing {
+            return;
+        }
+        self.typing_badge_timer_secs = GUEST_TYPING_BADGE_DURATION_SECS;
+        if self.prop == CompanionProp::Pure {
+            self.pure_paw_side = self.pure_paw_side.opposite();
+            self.pure_paw_tap_timer_secs = PURE_PAW_TAP_DURATION_SECS;
+        }
+    }
+
+    /// Returns `true` when the `Guest Typing Feedback` badge should be drawn.
+    pub fn is_typing_badge_visible(&self) -> bool {
+        self.show_guest_typing && self.typing_badge_timer_secs > 0.0
+    }
+
+    /// Returns `Some((paw_side, impulse_0_to_1))` when a `pure` paw-tap pulse is active.
+    pub fn active_pure_paw_tap(&self) -> Option<(PawSide, f32)> {
+        if self.show_guest_typing
+            && self.prop == CompanionProp::Pure
+            && self.pure_paw_tap_timer_secs > 0.0
+        {
+            let impulse =
+                (self.pure_paw_tap_timer_secs / PURE_PAW_TAP_DURATION_SECS).clamp(0.0, 1.0);
+            Some((self.pure_paw_side, impulse))
+        } else {
+            None
+        }
+    }
+
+    /// Show or replace the visiting friend's chat bubble.
+    pub fn show_chat_bubble(&mut self, text: impl Into<String>, duration_secs: f32) {
+        self.chat_bubble = SpeechBubble::new(text, duration_secs);
+    }
+
+    /// Show a chat bubble with `DEFAULT_BUBBLE_DURATION_SECS`.
+    pub fn show_default_chat_bubble(&mut self, text: impl Into<String>) {
+        self.show_chat_bubble(text, DEFAULT_BUBBLE_DURATION_SECS);
+    }
+
+    /// Advance guest animation timelines deterministically by `dt_secs` with zero wall-clock reads.
+    pub fn tick(&mut self, dt_secs: f32) {
+        let dt = sanitize_dt(dt_secs);
+        if dt == 0.0 {
+            return;
+        }
+
+        decay_timer(&mut self.typing_badge_timer_secs, dt);
+        decay_timer(&mut self.pure_paw_tap_timer_secs, dt);
+
+        if let Some(bubble) = &mut self.chat_bubble {
+            if !bubble.tick(dt) {
+                self.chat_bubble = None;
+            }
+        }
+
+        self.blink_phase = advance_phase(self.blink_phase, 1.0 / BLINK_PERIOD_SECS, dt);
+        self.tail_sway_phase = advance_phase(self.tail_sway_phase, TAIL_SWAY_HZ, dt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pet_state_alternates_paws_ignores_repeats_and_decays_deterministically() {
+        let mut pet = PetState::new("ragdoll");
+        assert_eq!(pet.palette().id, "ragdoll");
+
+        pet.on_key_down("KeyA", None);
+        assert!(pet.pressed_keys.contains("KeyA"));
+        assert_eq!(pet.last_strike_paw, PawSide::Left);
+        assert_eq!(pet.left_paw_timer_secs, PAW_STRIKE_DURATION_SECS);
+        assert_eq!(pet.right_paw_timer_secs, 0.0);
+
+        // Key repeat while held must not re-trigger strike
+        pet.tick(0.06);
+        let left_after_tick = pet.left_paw_timer_secs;
+        pet.on_key_down("KeyA", None);
+        assert_eq!(pet.left_paw_timer_secs, left_after_tick);
+
+        // Second distinct key alternates to right paw
+        pet.on_key_down("KeyL", None);
+        assert_eq!(pet.last_strike_paw, PawSide::Right);
+        assert_eq!(pet.right_paw_timer_secs, PAW_STRIKE_DURATION_SECS);
+
+        pet.on_key_up("KeyA");
+        assert!(!pet.pressed_keys.contains("KeyA"));
+        assert!(pet.pressed_keys.contains("KeyL"));
+
+        // Advance past PAW_STRIKE_DURATION_SECS
+        pet.tick(0.25);
+        assert_eq!(pet.left_paw_timer_secs, 0.0);
+        assert_eq!(pet.right_paw_timer_secs, 0.0);
+    }
+
+    #[test]
+    fn pet_state_pause_blocks_input_and_clears_held_keys() {
+        let mut pet = PetState::default();
+        pet.on_key_down("Space", Some(PawSide::Left));
+        assert!(!pet.pressed_keys.is_empty());
+
+        assert!(pet.toggle_paused());
+        assert!(pet.pressed_keys.is_empty());
+        assert_eq!(pet.left_paw_timer_secs, 0.0);
+
+        // Key & cursor updates ignored while paused
+        pet.on_key_down("Enter", None);
+        pet.set_cursor_target(1.0, 0.0);
+        assert!(pet.pressed_keys.is_empty());
+        assert_eq!(pet.cursor_target, [0.5, 0.5]);
+
+        // Unpause restores live input
+        assert!(!pet.toggle_paused());
+        pet.set_cursor_target(1.2, -0.4);
+        assert_eq!(pet.cursor_target, [1.0, 0.0]);
+        pet.tick(0.5);
+        assert!(pet.cursor_position[0] > 0.95);
+        assert!(pet.cursor_position[1] < 0.05);
+    }
+
+    #[test]
+    fn pet_state_click_reactions_bubbles_expressions_and_phases_advance() {
+        let mut pet = PetState::new("calico");
+        pet.trigger_nose_click();
+        assert_eq!(pet.last_click_target, Some(ClickTarget::Nose));
+        assert_eq!(pet.nose_click_timer_secs, CLICK_REACTION_DURATION_SECS);
+
+        pet.show_bubble("你好呀！", 1.2);
+        pet.set_timed_expression(PetExpression::Happy, 0.5);
+        assert_eq!(pet.expression, PetExpression::Happy);
+
+        pet.tick(0.6);
+        assert_eq!(pet.expression, PetExpression::Neutral);
+        assert!(pet.nose_click_timer_secs > 0.0);
+        assert!(pet.active_bubble.is_some());
+        assert!(pet.blink_phase > 0.0);
+        assert!(pet.tail_sway_phase > 0.0);
+
+        pet.tick(0.7);
+        assert_eq!(pet.nose_click_timer_secs, 0.0);
+        assert_eq!(pet.last_click_target, None);
+        assert!(pet.active_bubble.is_none());
+    }
+
+    #[test]
+    fn guest_pet_typing_feedback_and_pure_paw_tap_obey_toggle_and_prop() {
+        let mut guest = GuestPetState::new("KC-7K9M3P2", "糯米团子", "orange", true);
+        assert_eq!(guest.palette().id, "orange-tabby");
+        assert_eq!(guest.dock_mode, GuestDockMode::Beside);
+        assert_eq!(guest.prop, CompanionProp::Cushion);
+
+        // In Cushion prop mode, v_key triggers ~1.1s badge timer without pure paw-tap
+        guest.on_remote_key_pulse();
+        assert!(guest.is_typing_badge_visible());
+        assert!((guest.typing_badge_timer_secs - 1.1).abs() < 1e-6);
+        assert!(guest.active_pure_paw_tap().is_none());
+
+        guest.tick(0.6);
+        assert!(guest.is_typing_badge_visible());
+        guest.tick(0.55);
+        assert!(!guest.is_typing_badge_visible());
+
+        // Switch to Pure prop mode -> v_key triggers badge AND alternating left/right paw-tap
+        guest.set_prop(CompanionProp::Pure);
+        guest.on_remote_key_pulse();
+        let (first_side, first_impulse) = guest.active_pure_paw_tap().expect("first pure tap");
+        assert_eq!(first_side, PawSide::Left);
+        assert!((first_impulse - 1.0).abs() < 1e-5);
+
+        guest.on_remote_key_pulse();
+        let (second_side, _) = guest.active_pure_paw_tap().expect("second pure tap");
+        assert_eq!(second_side, PawSide::Right);
+
+        // Disabling show_guest_typing immediately clears active badge & paw-tap and suppresses new pulses
+        guest.set_show_guest_typing(false);
+        assert!(!guest.is_typing_badge_visible());
+        assert!(guest.active_pure_paw_tap().is_none());
+
+        guest.on_remote_key_pulse();
+        assert!(!guest.is_typing_badge_visible());
+        assert_eq!(guest.typing_badge_timer_secs, 0.0);
+    }
+
+    #[test]
+    fn dock_mode_and_companion_prop_wire_round_trip() {
+        for mode in [
+            GuestDockMode::Beside,
+            GuestDockMode::Free,
+            GuestDockMode::Stack,
+            GuestDockMode::StackHostTop,
+            GuestDockMode::CoType,
+            GuestDockMode::EdgeLeft,
+            GuestDockMode::EdgeRight,
+        ] {
+            assert_eq!(GuestDockMode::from_wire_str(mode.as_wire_str()), mode);
+            let json = serde_json::to_string(&mode).unwrap();
+            let parsed: GuestDockMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, mode);
+        }
+
+        for prop in [
+            CompanionProp::Pure,
+            CompanionProp::Cushion,
+            CompanionProp::Keyboard,
+            CompanionProp::Book,
+            CompanionProp::Cafe,
+            CompanionProp::Scratcher,
+        ] {
+            assert_eq!(CompanionProp::from_wire_str(prop.as_wire_str()), prop);
+            let json = serde_json::to_string(&prop).unwrap();
+            let parsed: CompanionProp = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, prop);
+        }
+    }
+}

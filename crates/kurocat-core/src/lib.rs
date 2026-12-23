@@ -1,0 +1,27 @@
+//! Core pure-domain crate for `kurocat-wayland`.
+//!
+//! Provides lossless `Drop-In Profile` loading/saving (`~/.config/kuro-cat-pet/`),
+//! built-in `[u8; 4]` RGBA breed palettes, deterministic `PetState` / `GuestPetState`
+//! animation timelines, and shared IPC command/snapshot types.
+
+pub mod animation;
+pub mod breeds;
+pub mod ipc;
+pub mod profile;
+pub mod state;
+
+pub use animation::{ClickTarget, PawSide, PetExpression, SpeechBubble};
+pub use breeds::{all_breeds, breed_palette, canonical_breed_id, BreedPalette, BreedPattern, Rgba};
+pub use ipc::{
+    default_ipc_socket_path, DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand,
+    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+};
+pub use profile::{
+    atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
+    load_or_create_client_uid, load_or_create_client_uid_in, load_settings,
+    load_settings_from_path, load_settings_or_default, load_settings_or_default_in,
+    normalize_client_uid, normalize_menu_height, normalize_menu_width, normalize_opacity,
+    normalize_scale, normalize_sound_volume, save_settings, save_settings_in,
+    save_settings_to_path, settings_path_in, ProfileError, ProfileSettings,
+};
+pub use state::{CompanionProp, GuestDockMode, GuestPetState, PetState};

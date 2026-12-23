@@ -1,0 +1,13 @@
+[package]
+name = "kurocat-wayland"
+description = "Native Wayland Overlay Surface, Graceful Fallback, text-input-v3 IME, and Grab Coordinate Mode shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kurocat-core.workspace = true
+kurocat-render.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
