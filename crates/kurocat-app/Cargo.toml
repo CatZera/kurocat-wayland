@@ -1,0 +1,20 @@
+[package]
+name = "kurocat-app"
+description = "Single-binary entry point, native StatusNotifierItem tray, lightweight audio, and runtime orchestration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kurocat-wayland"
+path = "src/main.rs"
+
+[dependencies]
+kurocat-core.workspace = true
+kurocat-input.workspace = true
+kurocat-panel.workspace = true
+kurocat-render.workspace = true
+kurocat-visit.workspace = true
+kurocat-wayland.workspace = true
+tracing.workspace = true

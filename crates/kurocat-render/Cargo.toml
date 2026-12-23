@@ -1,0 +1,12 @@
+[package]
+name = "kurocat-render"
+description = "PetRenderer trait, tiny-skia procedural 2D cat rendering, and pixel-alpha hit-mask generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kurocat-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

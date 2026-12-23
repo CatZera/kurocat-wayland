@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kurocat-core",
+    "crates/kurocat-visit",
+    "crates/kurocat-render",
+    "crates/kurocat-wayland",
+    "crates/kurocat-input",
+    "crates/kurocat-panel",
+    "crates/kurocat-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/CatZera/kurocat-wayland"
+
+[workspace.dependencies]
+kurocat-core = { path = "crates/kurocat-core" }
+kurocat-visit = { path = "crates/kurocat-visit" }
+kurocat-render = { path = "crates/kurocat-render" }
+kurocat-wayland = { path = "crates/kurocat-wayland" }
+kurocat-input = { path = "crates/kurocat-input" }
+kurocat-panel = { path = "crates/kurocat-panel" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tracing = "0.1"
+tempfile = "3.14"
