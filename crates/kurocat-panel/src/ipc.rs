@@ -12,7 +12,8 @@ use std::thread::{self, JoinHandle as ThreadJoinHandle};
 
 use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand};
 use kurocat_core::profile::{
-    normalize_display_id, normalize_menu_height, normalize_menu_width, ProfileSettings,
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
+    normalize_scale, normalize_sound_volume, ProfileSettings,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -243,6 +244,40 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         }
         PanelToDaemon::Command(PanelCommand::SetOutputAffinity { display_id }) => {
             snapshot.settings.display_id = normalize_display_id(display_id.as_deref());
+        }
+        PanelToDaemon::Command(PanelCommand::SetBreed { breed }) => {
+            let clean = breed.trim();
+            if !clean.is_empty() {
+                snapshot.settings.cat_breed = clean.to_string();
+            }
+        }
+        PanelToDaemon::Command(PanelCommand::SetScale { scale }) => {
+            snapshot.settings.scale = normalize_scale(*scale);
+        }
+        PanelToDaemon::Command(PanelCommand::SetOpacity { opacity }) => {
+            snapshot.settings.opacity = normalize_opacity(*opacity);
+        }
+        PanelToDaemon::Command(PanelCommand::SetClickThroughLocked { locked }) => {
+            snapshot.settings.click_through_locked = *locked;
+        }
+        PanelToDaemon::Command(PanelCommand::SetSoundConfig {
+            sound_enabled,
+            typing_sound_enabled,
+            idle_purr_enabled,
+            sound_muted,
+            sound_volume,
+        }) => {
+            snapshot.settings.sound_enabled = *sound_enabled;
+            snapshot.settings.typing_sound_enabled = *typing_sound_enabled;
+            snapshot.settings.idle_purr_enabled = *idle_purr_enabled;
+            snapshot.settings.sound_muted = *sound_muted;
+            snapshot.settings.sound_volume = normalize_sound_volume(*sound_volume);
+        }
+        PanelToDaemon::Command(PanelCommand::SetPauseHotkey { hotkey }) => {
+            snapshot.settings.pause_hotkey = hotkey.trim().to_string();
+        }
+        PanelToDaemon::Command(PanelCommand::SetVisitGuestShowTyping { enabled }) => {
+            snapshot.settings.visit_guest_show_typing = *enabled;
         }
         PanelToDaemon::Command(PanelCommand::UpdateSettings { settings }) => {
             snapshot.settings = (**settings).clone().normalized();

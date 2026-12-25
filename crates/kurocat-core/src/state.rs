@@ -7,14 +7,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::animation::{
     advance_phase, blink_closure_from_phase, decay_timer, sanitize_dt, smooth_follow_2d,
-    tail_sway_from_phase, ClickTarget, PawSide, PetExpression, SpeechBubble, BLINK_PERIOD_SECS,
-    BLINK_WINDOW_SECS, CLICK_REACTION_DURATION_SECS, CURSOR_FOLLOW_RATE,
-    DEFAULT_BUBBLE_DURATION_SECS, GUEST_TYPING_BADGE_DURATION_SECS, PAW_STRIKE_DURATION_SECS,
-    PURE_PAW_TAP_DURATION_SECS, TAIL_SWAY_HZ,
+    tail_sway_from_phase, ClickTarget, FloatingKeyBubble, PawSide, PetExpression, SpeechBubble,
+    BLINK_PERIOD_SECS, BLINK_WINDOW_SECS, CLICK_REACTION_DURATION_SECS, CURSOR_FOLLOW_RATE,
+    DEFAULT_BUBBLE_DURATION_SECS, GUEST_TYPING_BADGE_DURATION_SECS, MAX_ACTIVE_KEY_BUBBLES,
+    PAW_STRIKE_DURATION_SECS, PURE_PAW_TAP_DURATION_SECS, TAIL_SWAY_HZ,
 };
 use crate::breeds::{breed_palette, BreedPalette, CollarColor, DEFAULT_BREED_ID};
 use crate::profile::{normalize_opacity, normalize_scale, ProfileSettings};
 use crate::rig::{CatPose, CatRig, FpsPacingTier};
+
+fn default_show_key_bubbles() -> bool {
+    true
+}
 
 /// Domain state machine for the user's primary desktop pet `Overlay Surface`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,12 +27,18 @@ pub struct PetState {
     pub paused: bool,
     pub scale: f32,
     pub opacity: f32,
+    /// Emit rising/fading floating keycap pop-up bubbles on keystrokes (`ProfileSettings::show_key_bubbles`).
+    #[serde(default = "default_show_key_bubbles")]
+    pub show_key_bubbles: bool,
     /// Target normalized mouse cursor position (`[0.0..=1.0, 0.0..=1.0]`).
     pub cursor_target: [f32; 2],
     /// Smoothed normalized mouse cursor position used for paw/eye tracking.
     pub cursor_position: [f32; 2],
     /// Active logical key identifiers currently held down.
     pub pressed_keys: BTreeSet<String>,
+    /// Active rising/fading floating keycap pop-up bubbles (`showKeyBubbles`).
+    #[serde(default)]
+    pub key_bubbles: Vec<FloatingKeyBubble>,
     /// Remaining duration (seconds) of left-paw key-strike animation.
     pub left_paw_timer_secs: f32,
     /// Remaining duration (seconds) of right-paw key-strike animation.
@@ -76,9 +86,11 @@ impl PetState {
             paused: false,
             scale: 1.0,
             opacity: 1.0,
+            show_key_bubbles: true,
             cursor_target: [0.5, 0.5],
             cursor_position: [0.5, 0.5],
             pressed_keys: BTreeSet::new(),
+            key_bubbles: Vec::new(),
             left_paw_timer_secs: 0.0,
             right_paw_timer_secs: 0.0,
             last_strike_paw: PawSide::Right,
@@ -101,7 +113,7 @@ impl PetState {
         state
     }
 
-    /// Synchronize breed, clamped scale, and clamped opacity from `ProfileSettings`.
+    /// Synchronize breed, clamped scale, clamped opacity, and `showKeyBubbles` from `ProfileSettings`.
     pub fn apply_profile(&mut self, settings: &ProfileSettings) {
         let trimmed = settings.cat_breed.trim();
         self.breed = if trimmed.is_empty() {
@@ -111,6 +123,15 @@ impl PetState {
         };
         self.scale = normalize_scale(settings.scale) as f32;
         self.opacity = normalize_opacity(settings.opacity) as f32;
+        self.set_show_key_bubbles(settings.show_key_bubbles);
+    }
+
+    /// Enable or disable floating keycap pop-up bubbles; disabling clears any active keycap bubbles.
+    pub fn set_show_key_bubbles(&mut self, enabled: bool) {
+        self.show_key_bubbles = enabled;
+        if !enabled {
+            self.key_bubbles.clear();
+        }
     }
 
     /// Resolve the `[u8; 4]` RGBA `BreedPalette` for `self.breed` (falling back to `black`).
@@ -123,8 +144,12 @@ impl PetState {
         self.paused = paused;
         if paused {
             self.pressed_keys.clear();
+            self.key_bubbles.clear();
             self.left_paw_timer_secs = 0.0;
             self.right_paw_timer_secs = 0.0;
+            self.rig.left_paw_timer_secs = 0.0;
+            self.rig.right_paw_timer_secs = 0.0;
+            self.rig.mouse_click_timer_secs = 0.0;
         }
     }
 
@@ -160,7 +185,7 @@ impl PetState {
             return;
         }
         let key = key_id.into().trim().to_string();
-        if key.is_empty() || !self.pressed_keys.insert(key) {
+        if key.is_empty() || !self.pressed_keys.insert(key.clone()) {
             return;
         }
 
@@ -169,6 +194,14 @@ impl PetState {
         match paw {
             PawSide::Left => self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
             PawSide::Right => self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
+        }
+        if self.show_key_bubbles {
+            if let Some(bubble) = FloatingKeyBubble::from_key_id(&key) {
+                if self.key_bubbles.len() >= MAX_ACTIVE_KEY_BUBBLES {
+                    self.key_bubbles.remove(0);
+                }
+                self.key_bubbles.push(bubble);
+            }
         }
         self.rig.on_key_down(paw);
     }
@@ -253,6 +286,9 @@ impl PetState {
 
     /// Recommended multi-tier FPS pacing hint (`Active` 30 Hz -> `Idle` 15 Hz -> `Sleep` 4 Hz / static).
     pub fn pacing_tier(&self) -> FpsPacingTier {
+        if !self.key_bubbles.is_empty() {
+            return FpsPacingTier::Active;
+        }
         let base = self.rig.pacing_tier();
         if self.active_bubble.is_some() || self.expression_timer_secs.is_some() {
             match base {
@@ -342,6 +378,8 @@ impl PetState {
                 self.active_bubble = None;
             }
         }
+
+        self.key_bubbles.retain_mut(|b| b.tick(dt));
 
         if !self.paused {
             self.cursor_position = smooth_follow_2d(
@@ -808,5 +846,60 @@ mod tests {
             let parsed: CompanionProp = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, prop);
         }
+    }
+
+    #[test]
+    fn floating_key_bubbles_spawn_rise_fade_cap_and_obey_toggle_and_pause() {
+        let mut pet = PetState::new("ragdoll");
+        assert!(pet.show_key_bubbles);
+        assert!(pet.key_bubbles.is_empty());
+
+        // Typing spawns readable labels and ignores held-key repeats
+        pet.on_key_down("KeyA", None);
+        assert_eq!(pet.key_bubbles.len(), 1);
+        assert_eq!(pet.key_bubbles[0].label, "A");
+        pet.on_key_down("KeyA", None);
+        assert_eq!(pet.key_bubbles.len(), 1, "repeat must not duplicate bubble");
+
+        // Rapid burst caps concurrent bubbles cleanly via FIFO eviction
+        for k in ["s", "d", "f", "space", "enter", "backspace"] {
+            pet.on_key_down(k, None);
+        }
+        assert_eq!(
+            pet.key_bubbles.len(),
+            crate::animation::MAX_ACTIVE_KEY_BUBBLES
+        );
+        assert_eq!(pet.key_bubbles.last().unwrap().label, "Bksp");
+
+        // Rising and fading progress advances deterministically on tick
+        pet.tick(0.35);
+        assert!(pet.key_bubbles[0].rise_offset() > 0.4);
+        pet.tick(0.35);
+        assert!(pet.key_bubbles[0].alpha_factor() < 0.8);
+
+        // Expires completely past KEY_BUBBLE_DURATION_SECS
+        pet.tick(0.25);
+        assert!(pet.key_bubbles.is_empty());
+
+        // Disabling show_key_bubbles clears existing bubbles and suppresses new ones
+        pet.on_key_down("q", None);
+        assert_eq!(pet.key_bubbles.len(), 1);
+        pet.set_show_key_bubbles(false);
+        assert!(pet.key_bubbles.is_empty());
+        pet.on_key_down("w", None);
+        assert!(pet.key_bubbles.is_empty());
+
+        // Re-enabling via ProfileSettings restores spawning; pausing clears & blocks
+        let settings = ProfileSettings {
+            show_key_bubbles: true,
+            ..Default::default()
+        };
+        pet.apply_profile(&settings);
+        pet.on_key_down("e", None);
+        assert_eq!(pet.key_bubbles.len(), 1);
+        pet.set_paused(true);
+        assert!(pet.key_bubbles.is_empty());
+        pet.on_key_down("r", None);
+        assert!(pet.key_bubbles.is_empty());
     }
 }

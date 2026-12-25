@@ -6,8 +6,9 @@ use std::f32::consts::{PI, TAU};
 
 use kurocat_core::animation::GUEST_TYPING_BADGE_DURATION_SECS;
 use kurocat_core::{
-    BreedPalette, BreedPattern, CatPose, CollarColor, CompanionProp, GuestPetState, PawSide,
-    PetExpression, PetState, Rgba, SpeechBubble, CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y,
+    BreedPalette, BreedPattern, CatPose, CollarColor, CompanionProp, FloatingKeyBubble,
+    GuestPetState, PawSide, PetExpression, PetState, Rgba, SpeechBubble, CANONICAL_CAT_HEIGHT,
+    CANONICAL_CAT_TOP_Y,
 };
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
@@ -213,8 +214,14 @@ impl SceneLayout {
         let palette = pet.palette();
         let pose = pet.pose();
         let cat_cx = 164.0;
-        let keyboard_rect = Some(DesignRect::new(84.0, 222.0, 164.0, 54.0));
-        let mouse_pad_rect = Some(DesignRect::new(22.0, 226.0, 56.0, 50.0));
+        let (keyboard_rect, mouse_pad_rect) = if main.desk_peripherals_hidden {
+            (None, None)
+        } else {
+            (
+                Some(DesignRect::new(84.0, 222.0, 164.0, 54.0)),
+                Some(DesignRect::new(22.0, 226.0, 56.0, 50.0)),
+            )
+        };
         let name_tag_rect = if main.inline_chat.is_none() {
             main.name_tag
                 .as_deref()
@@ -635,19 +642,21 @@ fn point_in_cat_torso(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
 fn point_in_scene_forelimbs(scene: &RenderScene, layout: &SceneLayout, dx: f32, dy: f32) -> bool {
     let (left_paw, right_paw) = match scene {
         RenderScene::Main(main) => {
-            let kb_rect = layout
-                .keyboard_rect
-                .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
-            let mp_rect = layout
-                .mouse_pad_rect
-                .unwrap_or(DesignRect::new(22.0, 226.0, 56.0, 50.0));
-            let ptr =
-                compute_pointer_anchor(mp_rect, main.trackpad_enabled, main.pet.cursor_position);
-            let (rl, _, rr, _) = compute_main_forepaw_targets(kb_rect, ptr, &main.pet);
-            (
-                layout.adjust_paw_for_pose(rl, -1.0),
-                layout.adjust_paw_for_pose(rr, 1.0),
-            )
+            if let (Some(kb_rect), Some(mp_rect)) = (layout.keyboard_rect, layout.mouse_pad_rect) {
+                let ptr = compute_pointer_anchor(
+                    mp_rect,
+                    main.trackpad_enabled,
+                    main.pet.cursor_position,
+                );
+                let (rl, _, rr, _) = compute_main_forepaw_targets(kb_rect, ptr, &main.pet);
+                (
+                    layout.adjust_paw_for_pose(rl, -1.0),
+                    layout.adjust_paw_for_pose(rr, 1.0),
+                )
+            } else {
+                let (l_pt, _, r_pt, _) = compute_pure_main_forepaws(layout);
+                (l_pt, r_pt)
+            }
         }
         RenderScene::Guest(guest_scene) => {
             let cx = layout.cat_cx;
@@ -876,53 +885,61 @@ pub(crate) fn for_each_scene_analytic_primitive(
     match scene {
         RenderScene::Main(main) => {
             let pet = &main.pet;
-            let kb_rect = layout
-                .keyboard_rect
-                .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
-            emit(AnalyticPrimitive::RoundedRect {
-                rect: DesignRect::new(
-                    kb_rect.x - 0.9,
-                    kb_rect.y - 0.9,
-                    kb_rect.w + 1.8,
-                    kb_rect.h + 3.4,
-                ),
-                radius: 7.5,
-            });
+            let (left_target, left_impulse, right_target, right_impulse) =
+                if let (Some(kb_rect), Some(mp_rect)) =
+                    (layout.keyboard_rect, layout.mouse_pad_rect)
+                {
+                    emit(AnalyticPrimitive::RoundedRect {
+                        rect: DesignRect::new(
+                            kb_rect.x - 0.9,
+                            kb_rect.y - 0.9,
+                            kb_rect.w + 1.8,
+                            kb_rect.h + 3.4,
+                        ),
+                        radius: 7.5,
+                    });
+                    emit(AnalyticPrimitive::RoundedRect {
+                        rect: DesignRect::new(
+                            mp_rect.x - 0.9,
+                            mp_rect.y - 0.9,
+                            mp_rect.w + 1.8,
+                            mp_rect.h + 1.8,
+                        ),
+                        radius: 7.5,
+                    });
 
-            let mp_rect = layout
-                .mouse_pad_rect
-                .unwrap_or(DesignRect::new(22.0, 226.0, 56.0, 50.0));
-            emit(AnalyticPrimitive::RoundedRect {
-                rect: DesignRect::new(
-                    mp_rect.x - 0.9,
-                    mp_rect.y - 0.9,
-                    mp_rect.w + 1.8,
-                    mp_rect.h + 1.8,
-                ),
-                radius: 7.5,
-            });
-
-            let pointer_anchor =
-                compute_pointer_anchor(mp_rect, main.trackpad_enabled, pet.cursor_position);
-            let (raw_left, left_strike_u, raw_right, right_strike_u) =
-                compute_main_forepaw_targets(kb_rect, pointer_anchor, pet);
-            let left_target = layout.adjust_paw_for_pose(raw_left, -1.0);
-            let right_target = layout.adjust_paw_for_pose(raw_right, 1.0);
+                    let pointer_anchor =
+                        compute_pointer_anchor(mp_rect, main.trackpad_enabled, pet.cursor_position);
+                    let (raw_left, left_strike_u, raw_right, right_strike_u) =
+                        compute_main_forepaw_targets(kb_rect, pointer_anchor, pet);
+                    (
+                        layout.adjust_paw_for_pose(raw_left, -1.0),
+                        left_strike_u.max(pose.mouse_click_impulse),
+                        layout.adjust_paw_for_pose(raw_right, 1.0),
+                        right_strike_u,
+                    )
+                } else {
+                    compute_pure_main_forepaws(&layout)
+                };
 
             emit_arm_and_paw_analytic(
                 &mut emit,
                 layout.left_shoulder,
                 left_target,
-                left_strike_u.max(pose.mouse_click_impulse),
+                left_impulse,
                 -1.0,
             );
             emit_arm_and_paw_analytic(
                 &mut emit,
                 layout.right_shoulder,
                 right_target,
-                right_strike_u,
+                right_impulse,
                 1.0,
             );
+
+            if main.show_key_bubbles && !pet.key_bubbles.is_empty() {
+                emit_floating_key_bubbles_analytic(&mut emit, &pet.key_bubbles);
+            }
 
             if let Some(bubble) = &pet.active_bubble {
                 emit_speech_bubble_analytic(
@@ -1071,6 +1088,15 @@ pub(crate) fn for_each_scene_analytic_primitive(
     }
 }
 
+fn compute_pure_main_forepaws(layout: &SceneLayout) -> ((f32, f32), f32, (f32, f32), f32) {
+    let pose = &layout.pose;
+    let left_impulse = pose.left_paw_strike.max(pose.mouse_click_impulse);
+    let right_impulse = pose.right_paw_strike;
+    let l_pt = layout.adjust_paw_for_pose((layout.cat_cx - 19.5, 219.0 + left_impulse * 4.5), -1.0);
+    let r_pt = layout.adjust_paw_for_pose((layout.cat_cx + 19.5, 219.0 + right_impulse * 4.5), 1.0);
+    (l_pt, left_impulse, r_pt, right_impulse)
+}
+
 fn compute_pointer_anchor(
     pad_rect: DesignRect,
     trackpad_enabled: bool,
@@ -1111,7 +1137,7 @@ fn compute_main_forepaw_targets(
     } else {
         (
             pointer_anchor.0,
-            pointer_anchor.1 + pose.mouse_click_impulse * 1.6,
+            pointer_anchor.1 + pose.mouse_click_impulse * 4.2,
         )
     };
 
@@ -1311,6 +1337,69 @@ fn emit_inflated_pill(
     });
 }
 
+fn estimate_key_bubble_width(label: &str) -> f32 {
+    if label.eq_ignore_ascii_case("space") {
+        return 40.0;
+    }
+    let char_w: f32 = label
+        .chars()
+        .map(|c| if c.is_ascii() { 6.2 } else { 10.0 })
+        .sum();
+    (char_w + 13.0).clamp(22.0, 44.0)
+}
+
+/// Deterministically lay out active rising/fading floating keycap bubbles strictly inside
+/// `[36.0, 279.0] x [204.0, 256.0]` of canonical `315 x 330` design space.
+fn layout_floating_key_bubbles(
+    bubbles: &[FloatingKeyBubble],
+) -> Vec<(DesignRect, &FloatingKeyBubble)> {
+    let visible: Vec<(&FloatingKeyBubble, f32)> = bubbles
+        .iter()
+        .filter(|b| b.alpha_factor() > 0.01)
+        .map(|b| (b, estimate_key_bubble_width(&b.label)))
+        .collect();
+    if visible.is_empty() {
+        return Vec::new();
+    }
+
+    let gap = 3.5_f32;
+    let total_w: f32 = visible.iter().map(|(_, w)| *w).sum::<f32>()
+        + gap * (visible.len().saturating_sub(1) as f32);
+    let avg_col = visible
+        .iter()
+        .map(|(b, _)| b.column_u.clamp(0.0, 1.0))
+        .sum::<f32>()
+        / (visible.len() as f32);
+    let anchor_cx = 104.0 + avg_col * 124.0;
+    let min_x = 38.0_f32;
+    let max_right = CANONICAL_LOGICAL_WIDTH - 38.0;
+    let mut cursor_x = (anchor_cx - total_w * 0.5).clamp(min_x, (max_right - total_w).max(min_x));
+
+    let box_h = 20.0_f32;
+    let mut out = Vec::with_capacity(visible.len());
+    for (bubble, box_w) in visible {
+        let center_y = 242.0 - bubble.rise_offset() * 26.0;
+        let rect = DesignRect::new(cursor_x, center_y - box_h * 0.5, box_w, box_h);
+        out.push((rect, bubble));
+        cursor_x += box_w + gap;
+    }
+    out
+}
+
+fn emit_floating_key_bubbles_analytic(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    bubbles: &[FloatingKeyBubble],
+) {
+    for (rect, bubble) in layout_floating_key_bubbles(bubbles) {
+        if bubble.alpha_factor() >= 0.08 {
+            emit(AnalyticPrimitive::RoundedRect {
+                rect: DesignRect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, rect.h + 3.2),
+                radius: 5.5,
+            });
+        }
+    }
+}
+
 /// Top-level scene renderer painting `RenderScene` into a cleared `tiny_skia::Pixmap`.
 pub(crate) fn draw_scene(
     pixmap: &mut Pixmap,
@@ -1354,36 +1443,57 @@ fn draw_main_scene(
     // 3. Expressive goofy-cute face (2.5D parallax, gaze, dizzy spirals, 5-zone micro-expressions)
     draw_cat_face(pixmap, layout, xf);
 
-    // 4. Desk 65% compact keyboard + mouse/trackpad
-    let kb_rect = layout
-        .keyboard_rect
-        .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
-    let pressed_slots = draw_compact_65_keyboard(
-        pixmap,
-        palette,
-        kb_rect,
-        main.white_keyboard,
-        &pet.pressed_keys,
-        false,
-        xf,
-    );
+    // 4. Desk 65% compact keyboard + mouse/trackpad (or natural resting paws in pure mode)
+    if let (Some(kb_rect), Some(mp_rect)) = (layout.keyboard_rect, layout.mouse_pad_rect) {
+        let pressed_slots = draw_compact_65_keyboard(
+            pixmap,
+            palette,
+            kb_rect,
+            main.white_keyboard,
+            &pet.pressed_keys,
+            false,
+            xf,
+        );
+        let pointer_anchor = draw_mouse_or_trackpad(
+            pixmap,
+            palette,
+            mp_rect,
+            main.white_keyboard,
+            main.trackpad_enabled,
+            pet.cursor_position,
+            layout.pose.mouse_click_impulse,
+            xf,
+        );
 
-    let mp_rect = layout
-        .mouse_pad_rect
-        .unwrap_or(DesignRect::new(22.0, 226.0, 56.0, 50.0));
-    let pointer_anchor = draw_mouse_or_trackpad(
-        pixmap,
-        palette,
-        mp_rect,
-        main.white_keyboard,
-        main.trackpad_enabled,
-        pet.cursor_position,
-        layout.pose.mouse_click_impulse,
-        xf,
-    );
+        // 5. Tapered plush forelimbs melting seamlessly from chest torso onto peripherals
+        draw_main_forepaws(pixmap, layout, kb_rect, pointer_anchor, &pressed_slots, xf);
+    } else {
+        let (left_target, left_impulse, right_target, right_impulse) =
+            compute_pure_main_forepaws(layout);
+        draw_tapered_plush_arm(
+            pixmap,
+            palette,
+            layout.left_shoulder,
+            left_target,
+            left_impulse,
+            -1.0,
+            xf,
+        );
+        draw_tapered_plush_arm(
+            pixmap,
+            palette,
+            layout.right_shoulder,
+            right_target,
+            right_impulse,
+            1.0,
+            xf,
+        );
+    }
 
-    // 5. Tapered plush forelimbs melting seamlessly from chest torso
-    draw_main_forepaws(pixmap, layout, kb_rect, pointer_anchor, &pressed_slots, xf);
+    // 5b. Optional rising/fading floating keycap pop-up bubbles (`showKeyBubbles`)
+    if main.show_key_bubbles && !pet.key_bubbles.is_empty() {
+        draw_floating_key_bubbles(pixmap, text_engine, &pet.key_bubbles, palette, vp);
+    }
 
     // 6. Optional speech bubble above crown
     if let Some(bubble) = &pet.active_bubble {
@@ -2876,7 +2986,7 @@ fn draw_main_forepaws(
     } else {
         (
             pointer_anchor.0,
-            pointer_anchor.1 + pose.mouse_click_impulse * 1.6,
+            pointer_anchor.1 + pose.mouse_click_impulse * 4.2,
         )
     };
 
@@ -3307,6 +3417,97 @@ fn draw_guest_typing_badge(
 // ---------------------------------------------------------------------------
 // Speech / Chat Bubble, Name Tag & Inline-Chat Compose Overlay
 // ---------------------------------------------------------------------------
+
+fn draw_floating_key_bubbles(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    bubbles: &[FloatingKeyBubble],
+    palette: &BreedPalette,
+    vp: &ViewportTransform,
+) {
+    let xf = vp.skia_transform();
+    let font_size = 9.5_f32;
+    let line_height = 12.5_f32;
+
+    for (cap, bubble) in layout_floating_key_bubbles(bubbles) {
+        let alpha = bubble.alpha_factor();
+        let bevel_a = (210.0 * alpha).round() as u8;
+        let fill_a = (246.0 * alpha).round() as u8;
+        let border_a = (196.0 * alpha).round() as u8;
+        let text_a = (248.0 * alpha).round() as u8;
+        if fill_a == 0 {
+            continue;
+        }
+
+        // 3D PBT keycap lower bevel
+        fill_rounded_rect(
+            pixmap,
+            DesignRect::new(cap.x, cap.y + 1.8, cap.w, cap.h),
+            5.0,
+            [0xB8, 0xC2, 0xD1, bevel_a],
+            xf,
+        );
+        // Keycap top surface + crisp outline
+        fill_and_stroke_rounded_rect(
+            pixmap,
+            cap,
+            5.0,
+            [0xFC, 0xFD, 0xFF, fill_a],
+            [0x24, 0x2B, 0x38, border_a],
+            1.2,
+            xf,
+        );
+        // Subtle breed accent bottom glint
+        draw_line(
+            pixmap,
+            (cap.x + 4.5, cap.y + cap.h - 2.2),
+            (cap.x + cap.w - 4.5, cap.y + cap.h - 2.2),
+            with_alpha(palette.collar_accent, (150.0 * alpha).round() as u8),
+            1.3,
+            xf,
+        );
+
+        if text_engine.has_fonts() {
+            let measured_w = text_engine.measure_single_line_width(&bubble.label, font_size);
+            let inner_pad = 3.0_f32;
+            let avail_w = (cap.w - inner_pad * 2.0).max(4.0);
+            let text_x = cap.x + inner_pad + ((avail_w - measured_w).max(0.0)) * 0.5;
+            let text_y = cap.y + (cap.h - line_height) * 0.5 - 0.6;
+            let clip = vp.design_rect_to_physical_clip(DesignRect::new(
+                cap.x + 2.0,
+                cap.y + 1.0,
+                cap.w - 4.0,
+                cap.h - 2.5,
+            ));
+            let origin_px = vp.design_to_physical(text_x, text_y);
+            let mut pixmap_mut = pixmap.as_mut();
+            text_engine.draw_single_line(
+                &mut pixmap_mut,
+                &bubble.label,
+                (font_size, line_height),
+                TextDrawParams {
+                    origin_px,
+                    px_scale: vp.design_to_px_scale(),
+                    rgba: [0x18, 0x1E, 0x29, text_a],
+                    clip,
+                },
+            );
+        } else {
+            // Zero-font headless fallback vector keycap legend
+            let mid_x = cap.x + cap.w * 0.5;
+            let mid_y = cap.y + cap.h * 0.48;
+            let half = (cap.w * 0.24).clamp(3.0, 9.0);
+            draw_line(
+                pixmap,
+                (mid_x - half, mid_y),
+                (mid_x + half, mid_y),
+                [0x18, 0x1E, 0x29, text_a],
+                1.6,
+                xf,
+            );
+        }
+    }
+}
 
 fn draw_speech_bubble(
     pixmap: &mut Pixmap,

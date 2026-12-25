@@ -17,10 +17,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::breeds::DEFAULT_BREED_ID;
+use crate::breeds::{canonical_breed_id, CollarColor, DEFAULT_BREED_ID};
 
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const CLIENT_UID_FILE_NAME: &str = ".client-uid";
+pub const EXTRA_KEY_DESK_PERIPHERALS_HIDDEN: &str = "deskPeripheralsHidden";
+pub const EXTRA_KEY_COLLAR_COLOR: &str = "collarColor";
+pub const EXTRA_KEY_CAT_NAME_TAGS: &str = "catNameTags";
+pub const MAX_CAT_NAME_TAG_CHARS: usize = 16;
 
 /// Phase 2 profile files that Phase 1 must never read, modify, or delete (ADR 0002).
 pub const UNTOUCHED_PHASE2_FILES: &[&str] = &[
@@ -165,6 +169,12 @@ pub fn normalize_display_id(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+/// Sanitize a per-breed `catNameTags.<breed>.name` string (collapsing whitespace and capping length).
+pub fn sanitize_cat_name_tag(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(MAX_CAT_NAME_TAG_CHARS).collect()
 }
 
 /// Lossless `Drop-In Profile` representation of `~/.config/kuro-cat-pet/settings.json`.
@@ -312,6 +322,165 @@ impl ProfileSettings {
     pub fn normalized(mut self) -> Self {
         self.normalize();
         self
+    }
+
+    /// Returns `true` when peripheral-free `pure` desk mode (`deskPeripheralsHidden`) is enabled.
+    pub fn desk_peripherals_hidden(&self) -> bool {
+        self.extra
+            .get(EXTRA_KEY_DESK_PERIPHERALS_HIDDEN)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Persist peripheral-free `pure` desk mode (`deskPeripheralsHidden`) into `self.extra`.
+    pub fn set_desk_peripherals_hidden(&mut self, hidden: bool) {
+        self.extra.insert(
+            EXTRA_KEY_DESK_PERIPHERALS_HIDDEN.to_string(),
+            serde_json::Value::Bool(hidden),
+        );
+    }
+
+    /// Read configured `collarColor` from `self.extra` (defaulting to [`CollarColor::None`]).
+    pub fn collar_color(&self) -> CollarColor {
+        self.extra
+            .get(EXTRA_KEY_COLLAR_COLOR)
+            .and_then(serde_json::Value::as_str)
+            .map(CollarColor::from_wire_str)
+            .unwrap_or(CollarColor::None)
+    }
+
+    /// Persist `collarColor` (`"none" | "red" | "blue" | "pink" | "green"`) into `self.extra`.
+    pub fn set_collar_color(&mut self, color: CollarColor) {
+        self.extra.insert(
+            EXTRA_KEY_COLLAR_COLOR.to_string(),
+            serde_json::Value::String(color.as_wire_str().to_string()),
+        );
+    }
+
+    /// Read the raw configured `catNameTags.<breed>.name` string from `self.extra`
+    /// (regardless of whether `hidden` is set).
+    pub fn cat_name_tag_name(&self, breed_id: &str) -> String {
+        let Some(tags) = self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object)
+        else {
+            return String::new();
+        };
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+        let Some(entry) = tags
+            .get(raw_breed)
+            .or_else(|| tags.get(canonical))
+            .and_then(serde_json::Value::as_object)
+        else {
+            return String::new();
+        };
+        entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_cat_name_tag)
+            .unwrap_or_default()
+    }
+
+    /// Return the visible `catNameTags.<breed>.name` when `!hidden` and `name` is non-empty.
+    pub fn visible_cat_name_tag(&self, breed_id: &str) -> Option<String> {
+        let tags = self.extra.get(EXTRA_KEY_CAT_NAME_TAGS)?.as_object()?;
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+        let entry = tags
+            .get(raw_breed)
+            .or_else(|| tags.get(canonical))?
+            .as_object()?;
+        let hidden = entry
+            .get("hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if hidden {
+            return None;
+        }
+        let clean = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_cat_name_tag)?;
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    }
+
+    /// Update `catNameTags.<breed>.name` in place inside `self.extra`, preserving existing
+    /// `hidden`, `material`, unknown sub-fields, and all other breed entries losslessly.
+    ///
+    /// Returns `true` when `self.extra` changed.
+    pub fn set_cat_name_tag_name(&mut self, breed_id: &str, raw_name: &str) -> bool {
+        let clean_name = sanitize_cat_name_tag(raw_name);
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+
+        let existing_key = self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|tags| {
+                if !raw_breed.is_empty() && tags.contains_key(raw_breed) {
+                    Some(raw_breed.to_string())
+                } else if tags.contains_key(canonical) {
+                    Some(canonical.to_string())
+                } else {
+                    None
+                }
+            });
+
+        if existing_key.is_none() && clean_name.is_empty() {
+            return false;
+        }
+
+        if !self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .is_some_and(serde_json::Value::is_object)
+        {
+            self.extra.insert(
+                EXTRA_KEY_CAT_NAME_TAGS.to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
+
+        let Some(tags_map) = self
+            .extra
+            .get_mut(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return false;
+        };
+
+        let target_key = existing_key.unwrap_or_else(|| canonical.to_string());
+        if let Some(entry_obj) = tags_map
+            .get_mut(&target_key)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let prev = entry_obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if prev == clean_name {
+                return false;
+            }
+            entry_obj.insert("name".to_string(), serde_json::Value::String(clean_name));
+            true
+        } else {
+            let mut entry_obj = serde_json::Map::new();
+            entry_obj.insert("hidden".to_string(), serde_json::Value::Bool(false));
+            entry_obj.insert("name".to_string(), serde_json::Value::String(clean_name));
+            entry_obj.insert(
+                "material".to_string(),
+                serde_json::Value::String("silver".to_string()),
+            );
+            tags_map.insert(target_key, serde_json::Value::Object(entry_obj));
+            true
+        }
     }
 }
 
@@ -1022,5 +1191,115 @@ mod tests {
             let parsed = load_settings_from_path(&settings_path).expect("load blank displayId");
             assert_eq!(parsed.display_id, None);
         }
+    }
+
+    #[test]
+    fn desk_peripherals_hidden_defaults_false_and_round_trips_losslessly_in_extra() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        fs::write(
+            &settings_path,
+            r#"{"catBreed": "calico", "unknownKeep": 42}"#,
+        )
+        .unwrap();
+        let mut loaded = load_settings_from_path(&settings_path).expect("load initial");
+        assert!(!loaded.desk_peripherals_hidden());
+
+        loaded.set_desk_peripherals_hidden(true);
+        assert!(loaded.desk_peripherals_hidden());
+        save_settings_to_path(&settings_path, &loaded).expect("save pure true");
+
+        let raw_true: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw_true["deskPeripheralsHidden"], json!(true));
+        assert_eq!(raw_true["unknownKeep"], json!(42));
+
+        let mut reloaded = load_settings_from_path(&settings_path).expect("reload pure true");
+        assert!(reloaded.desk_peripherals_hidden());
+
+        reloaded.set_desk_peripherals_hidden(false);
+        assert!(!reloaded.desk_peripherals_hidden());
+        save_settings_to_path(&settings_path, &reloaded).expect("save pure false");
+
+        let raw_false: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw_false["deskPeripheralsHidden"], json!(false));
+        assert_eq!(raw_false["unknownKeep"], json!(42));
+    }
+
+    #[test]
+    fn collar_color_and_per_breed_cat_name_tags_preserve_hidden_material_and_unknown_fields() {
+        use crate::breeds::CollarColor;
+
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        let initial_json = r#"{
+            "catBreed": "ragdoll",
+            "collarColor": "pink",
+            "catNameTags": {
+                "ragdoll": {
+                    "hidden": true,
+                    "name": "糯米",
+                    "material": "rose",
+                    "futureSubKey": "preserved"
+                },
+                "black": {
+                    "hidden": false,
+                    "name": "煤球",
+                    "material": "gold"
+                }
+            },
+            "futureTopLevel": { "nested": [1, 2, 3] }
+        }"#;
+        fs::write(&settings_path, initial_json).unwrap();
+
+        let mut settings = load_settings_from_path(&settings_path).expect("load fixture");
+        assert_eq!(settings.collar_color(), CollarColor::Pink);
+        assert_eq!(settings.cat_name_tag_name("ragdoll"), "糯米");
+        assert_eq!(settings.visible_cat_name_tag("ragdoll"), None);
+        assert_eq!(settings.cat_name_tag_name("black"), "煤球");
+        assert_eq!(
+            settings.visible_cat_name_tag("black").as_deref(),
+            Some("煤球")
+        );
+
+        // Editing ragdoll's name preserves hidden=true, material="rose", futureSubKey, and black's entry!
+        assert!(settings.set_cat_name_tag_name("ragdoll", "  糯米   团子  "));
+        assert!(!settings.set_cat_name_tag_name("ragdoll", "糯米 团子")); // idempotent no-op
+        assert_eq!(settings.cat_name_tag_name("ragdoll"), "糯米 团子");
+
+        // Creating a new breed tag initializes hidden=false, material="silver"; empty new breed is a no-op
+        assert!(!settings.set_cat_name_tag_name("siamese", "   "));
+        assert!(settings.set_cat_name_tag_name("calico", " 三花喵 "));
+        assert_eq!(
+            settings.visible_cat_name_tag("calico").as_deref(),
+            Some("三花喵")
+        );
+
+        // Changing collarColor updates extra losslessly
+        settings.set_collar_color(CollarColor::Blue);
+        assert_eq!(settings.collar_color(), CollarColor::Blue);
+
+        save_settings_to_path(&settings_path, &settings).expect("save mutated settings");
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+
+        assert_eq!(saved["collarColor"], json!("blue"));
+        assert_eq!(saved["catNameTags"]["ragdoll"]["hidden"], json!(true));
+        assert_eq!(saved["catNameTags"]["ragdoll"]["name"], json!("糯米 团子"));
+        assert_eq!(saved["catNameTags"]["ragdoll"]["material"], json!("rose"));
+        assert_eq!(
+            saved["catNameTags"]["ragdoll"]["futureSubKey"],
+            json!("preserved")
+        );
+        assert_eq!(saved["catNameTags"]["black"]["name"], json!("煤球"));
+        assert_eq!(saved["catNameTags"]["black"]["material"], json!("gold"));
+        assert_eq!(saved["catNameTags"]["calico"]["hidden"], json!(false));
+        assert_eq!(saved["catNameTags"]["calico"]["name"], json!("三花喵"));
+        assert_eq!(saved["catNameTags"]["calico"]["material"], json!("silver"));
+        assert!(saved["catNameTags"].get("siamese").is_none());
+        assert_eq!(saved["futureTopLevel"], json!({ "nested": [1, 2, 3] }));
     }
 }

@@ -355,6 +355,10 @@ pub struct MainPetScene {
     pub white_keyboard: bool,
     /// Render Magic Trackpad instead of mini wireless mouse (`ProfileSettings::trackpad_enabled`).
     pub trackpad_enabled: bool,
+    /// Hide the 65% keyboard and mouse/trackpad in peripheral-free `pure` desk mode (`deskPeripheralsHidden`).
+    pub desk_peripherals_hidden: bool,
+    /// Render rising/fading floating keycap pop-up bubbles on keystrokes (`ProfileSettings::show_key_bubbles`).
+    pub show_key_bubbles: bool,
     /// Optional collar strap color (`ProfileSettings::extra["collarColor"]`).
     pub collar_color: CollarColor,
     /// Optional visible pet name tag pill below the desk.
@@ -366,10 +370,13 @@ pub struct MainPetScene {
 impl MainPetScene {
     /// Construct a default `MainPetScene` around `pet`.
     pub fn new(pet: PetState) -> Self {
+        let show_key_bubbles = pet.show_key_bubbles;
         Self {
             pet,
             white_keyboard: false,
             trackpad_enabled: false,
+            desk_peripherals_hidden: false,
+            show_key_bubbles,
             collar_color: CollarColor::None,
             name_tag: None,
             inline_chat: None,
@@ -377,14 +384,17 @@ impl MainPetScene {
     }
 
     /// Construct a `MainPetScene` populated from `ProfileSettings` (`whiteKeyboard`, `trackpadEnabled`,
-    /// `collarColor`, and optional `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
+    /// `deskPeripheralsHidden`, `showKeyBubbles`, `collarColor`, and optional `catNameTags.<breed>`
+    /// preserved in `ProfileSettings::extra`).
     pub fn from_profile(pet: PetState, settings: &ProfileSettings) -> Self {
-        let name_tag = extract_profile_name_tag(settings, pet.palette().id, &pet.breed);
-        let collar_color = extract_profile_collar_color(settings);
+        let name_tag = settings.visible_cat_name_tag(&pet.breed);
+        let collar_color = settings.collar_color();
         Self {
             pet,
             white_keyboard: settings.white_keyboard,
             trackpad_enabled: settings.trackpad_enabled,
+            desk_peripherals_hidden: settings.desk_peripherals_hidden(),
+            show_key_bubbles: settings.show_key_bubbles,
             collar_color,
             name_tag,
             inline_chat: None,
@@ -400,6 +410,18 @@ impl MainPetScene {
     /// Set trackpad vs mini wireless mouse desk peripheral mode.
     pub fn with_trackpad_enabled(mut self, trackpad_enabled: bool) -> Self {
         self.trackpad_enabled = trackpad_enabled;
+        self
+    }
+
+    /// Toggle peripheral-free `pure` desk mode (`deskPeripheralsHidden`).
+    pub fn with_desk_peripherals_hidden(mut self, hidden: bool) -> Self {
+        self.desk_peripherals_hidden = hidden;
+        self
+    }
+
+    /// Toggle rising/fading floating keycap pop-up bubbles (`showKeyBubbles`).
+    pub fn with_show_key_bubbles(mut self, enabled: bool) -> Self {
+        self.show_key_bubbles = enabled;
         self
     }
 
@@ -441,44 +463,6 @@ impl MainPetScene {
             logical_w,
             logical_h,
         )
-    }
-}
-
-fn extract_profile_collar_color(settings: &ProfileSettings) -> CollarColor {
-    settings
-        .extra
-        .get("collarColor")
-        .and_then(serde_json::Value::as_str)
-        .map(CollarColor::from_wire_str)
-        .unwrap_or(CollarColor::None)
-}
-
-/// Extract optional visible `catNameTags[breed]` from lossless `ProfileSettings::extra`.
-///
-/// Official `settings.json` `catNameTags` entries use `{ hidden: bool, name: String, material: String }`
-/// where `hidden` defaults to `false` (shown whenever `!hidden` and `name` is non-empty).
-fn extract_profile_name_tag(
-    settings: &ProfileSettings,
-    canonical_breed: &str,
-    raw_breed: &str,
-) -> Option<String> {
-    let tags = settings.extra.get("catNameTags")?.as_object()?;
-    let entry = tags
-        .get(raw_breed.trim())
-        .or_else(|| tags.get(canonical_breed))?
-        .as_object()?;
-    let hidden = entry
-        .get("hidden")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if hidden {
-        return None;
-    }
-    let name = entry.get("name")?.as_str()?.trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
     }
 }
 

@@ -14,7 +14,7 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Size, Subscription,
     Task, Theme,
 };
-use kurocat_core::breeds::{all_breeds, BreedPalette};
+use kurocat_core::breeds::{all_breeds, breed_palette, BreedPalette, CollarColor};
 use kurocat_core::ipc::{
     OverlayMode, PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
 };
@@ -633,7 +633,10 @@ fn render_settings_tab(
     // 3b. Monitor Selector Card (`Output Affinity` — ADR 0009)
     sections.push(render_monitor_card(model, pal, compact));
 
-    // 4. Window, Keyboard & Hotkeys Card
+    // 3c. Desk Peripherals, Collar & Per-Breed Name Tag Card
+    sections.push(render_desk_appearance_card(model, pal, compact));
+
+    // 4. Window & Hotkeys Card
     let active_pause_hk = if s.pause_hotkey.trim().is_empty() {
         "未启用 Off".to_string()
     } else {
@@ -658,7 +661,7 @@ fn render_settings_tab(
     let behavior_card = card_box(
         pal,
         column![
-            section_heading("窗口、外观与快捷键 · Window & Hotkeys", pal),
+            section_heading("窗口与快捷键 · Window & Hotkeys", pal),
             setting_toggle_row(
                 "置顶显示 · Always on Top",
                 s.always_on_top,
@@ -675,12 +678,6 @@ fn render_settings_tab(
                 "穿透锁定 · Click-Through Lock",
                 s.click_through_locked,
                 PanelMessage::ToggleClickThroughLocked,
-                pal,
-            ),
-            setting_toggle_row(
-                "白色键盘 · White Keyboard",
-                s.white_keyboard,
-                PanelMessage::ToggleWhiteKeyboard,
                 pal,
             ),
             setting_toggle_row(
@@ -1294,6 +1291,122 @@ fn friend_display_label(friend: &VisitFriendSummary) -> String {
     } else {
         nick.to_string()
     }
+}
+
+fn render_desk_appearance_card(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let s = &model.snapshot.settings;
+    let active_collar = s.collar_color();
+    let cur_breed = breed_palette(model.active_breed_id());
+
+    let collar_chips: Vec<Element<'_, PanelMessage>> = CollarColor::ALL
+        .into_iter()
+        .map(|color| {
+            let selected = active_collar == color;
+            let (zh, en) = match color {
+                CollarColor::None => ("无", "None"),
+                CollarColor::Red => ("红", "Red"),
+                CollarColor::Blue => ("蓝", "Blue"),
+                CollarColor::Pink => ("粉", "Pink"),
+                CollarColor::Green => ("绿", "Green"),
+            };
+            let label = if compact {
+                zh.to_string()
+            } else {
+                format!("{zh} · {en}")
+            };
+            let content: Element<'_, PanelMessage> = if let Some((fill, _)) = color.strap_colors() {
+                let dot = Color::from_rgba8(fill[0], fill[1], fill[2], 1.0);
+                row![text("●").size(12).color(dot), text(label).size(12)]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                text(label).size(12).into()
+            };
+
+            button(content)
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectCollarColor(color))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let tag_heading = if compact {
+        format!("猫咪名牌 ({})", cur_breed.name_zh)
+    } else {
+        format!("猫咪名牌 · Name Tag ({})", cur_breed.name_zh)
+    };
+    let active_tag_badge = match s.visible_cat_name_tag(&s.cat_breed) {
+        Some(tag) => tag,
+        None if !s.cat_name_tag_name(&s.cat_breed).is_empty() => "已隐藏 Hidden".to_string(),
+        None => "未设置 Off".to_string(),
+    };
+    let tag_input = text_input("输入当前品种名牌 (留空不显示)…", &model.cat_name_tag_input)
+        .on_input(PanelMessage::CatNameTagInputChanged)
+        .on_submit(PanelMessage::SubmitCatNameTag)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
+
+    let apply_label = if compact { "保存" } else { "保存 · Save" };
+    let tag_save_btn = button(text(apply_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitCatNameTag)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    card_box(
+        pal,
+        column![
+            section_heading("桌面外设与外观 · Desk & Appearance", pal),
+            setting_toggle_row(
+                "纯净无外设模式 · Pure Desk Mode",
+                s.desk_peripherals_hidden(),
+                PanelMessage::TogglePureDeskMode,
+                pal,
+            ),
+            setting_toggle_row(
+                "触控板模式 · Trackpad Mode",
+                s.trackpad_enabled,
+                PanelMessage::ToggleTrackpadEnabled,
+                pal,
+            ),
+            setting_toggle_row(
+                "白色键盘与外设 · White Keyboard",
+                s.white_keyboard,
+                PanelMessage::ToggleWhiteKeyboard,
+                pal,
+            ),
+            setting_toggle_row(
+                "按键气泡提示 · Key Bubbles",
+                s.show_key_bubbles,
+                PanelMessage::ToggleShowKeyBubbles,
+                pal,
+            ),
+            rule::horizontal(1),
+            text("项圈颜色 · Collar Color")
+                .size(12)
+                .color(pal.text_secondary),
+            row(collar_chips).spacing(6).wrap(),
+            rule::horizontal(1),
+            row![
+                text(tag_heading).size(13).color(pal.text_primary),
+                space::horizontal(),
+                badge_pill(active_tag_badge, pal),
+            ]
+            .align_y(Alignment::Center),
+            row![tag_input, tag_save_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(9)
+        .width(Length::Fill)
+        .into(),
+    )
 }
 
 fn render_monitor_card(

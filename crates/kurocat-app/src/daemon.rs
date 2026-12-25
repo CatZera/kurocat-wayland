@@ -969,6 +969,7 @@ impl DaemonCore {
             GlobalInputEvent::MouseButton { pressed: true, .. } => {
                 if !self.pet.paused {
                     self.pet.on_mouse_click();
+                    effects.push(DaemonEffect::PlaySound(SoundCue::MouseClick));
                     effects.push(self.update_main_scene_effect());
                 }
             }
@@ -1059,6 +1060,7 @@ impl DaemonCore {
                 }
 
                 let prev = self.settings.clone();
+                let prev_appearance = self.local_visit_appearance();
                 let next_door_policy = DoorPolicy::from_settings(&next);
                 let position_was_reset = prev.x.is_some() && next.x.is_none() && next.y.is_none();
 
@@ -1166,9 +1168,12 @@ impl DaemonCore {
                         nick: self.visit.my_nick.clone(),
                         breed: self.settings.cat_breed.clone(),
                     }));
-                    if self.visit.phase == VisitSessionPhase::Visiting {
+                }
+                if self.visit.phase == VisitSessionPhase::Visiting {
+                    let next_appearance = self.local_visit_appearance();
+                    if prev_appearance != next_appearance {
                         effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
-                            appearance: self.local_visit_appearance(),
+                            appearance: next_appearance,
                         }));
                     }
                 }
@@ -3110,14 +3115,30 @@ mod tests {
         assert!(core.pet.pose().squash > 0.08);
         assert!(body_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
 
-        // 2. Global mouse button click triggers mouse_click_impulse
+        // 2. Global mouse button click triggers mouse_click_impulse and subtle click audio cue
         let click_fx = core.on_input_event(GlobalInputEvent::MouseButton {
             button: MouseBtn::Left,
             pressed: true,
         });
-        assert!(!click_fx.is_empty());
+        assert!(click_fx.contains(&DaemonEffect::PlaySound(SoundCue::MouseClick)));
         let _ = core.on_tick(0.02);
         assert!(core.pet.pose().mouse_click_impulse > 0.5);
+
+        // Button release and paused state do not trigger click cue or reset impulse
+        assert!(core
+            .on_input_event(GlobalInputEvent::MouseButton {
+                button: MouseBtn::Left,
+                pressed: false,
+            })
+            .is_empty());
+        let _ = core.on_panel_command(PanelCommand::SetPaused { paused: true });
+        assert!(core
+            .on_input_event(GlobalInputEvent::MouseButton {
+                button: MouseBtn::Right,
+                pressed: true,
+            })
+            .is_empty());
+        let _ = core.on_panel_command(PanelCommand::SetPaused { paused: false });
 
         // 3. Wayland drag start -> rapid back-and-forth shake -> drag end triggers scruff, dizzy, and landing bounce
         let _ = core.on_wayland_event(WaylandEvent::SurfaceDragStarted {
@@ -3173,6 +3194,80 @@ mod tests {
         assert_eq!(
             core.recommended_frame_interval(),
             Some(Duration::from_millis(33))
+        );
+    }
+
+    #[test]
+    fn desk_settings_update_live_scene_bubbles_visit_skin_and_round_trip_losslessly() {
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        core.settings.extra.insert(
+            "catNameTags".to_string(),
+            json!({
+                "black": { "hidden": false, "name": "小黑", "material": "gold" }
+            }),
+        );
+        core.visit.phase = VisitSessionPhase::Visiting;
+
+        // Mutate all desk settings as PanelModel does via UpdateSettings
+        let mut next = core.settings.clone();
+        next.trackpad_enabled = true;
+        next.show_key_bubbles = false;
+        next.set_desk_peripherals_hidden(true);
+        next.set_collar_color(CollarColor::Red);
+        assert!(next.set_cat_name_tag_name("black", "煤球大王"));
+
+        let fx = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(next),
+        });
+        assert!(fx.contains(&DaemonEffect::SaveSettings));
+        assert!(fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. })
+            )),
+            "changing collarColor/catNameTags during active Visit must sync v_skin"
+        );
+
+        // PetState::show_key_bubbles updated live -> typing spawns zero key_bubbles
+        assert!(!core.pet.show_key_bubbles);
+        let _ = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "a".to_string(),
+            is_left_hand: true,
+        });
+        assert!(core.pet.key_bubbles.is_empty());
+
+        // MainPetScene reflects pure mode, trackpad, collar, and updated name tag
+        match core.build_main_scene() {
+            RenderScene::Main(main) => {
+                assert!(main.trackpad_enabled);
+                assert!(main.desk_peripherals_hidden);
+                assert!(!main.show_key_bubbles);
+                assert_eq!(main.collar_color, CollarColor::Red);
+                assert_eq!(main.name_tag.as_deref(), Some("煤球大王"));
+            }
+            other => panic!("expected Main scene, got {other:?}"),
+        }
+
+        // Lossless Drop-In Profile disk round-trip preserves material="gold" and futurePhase2Field
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save settings");
+        let reloaded = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert!(reloaded.trackpad_enabled);
+        assert!(reloaded.desk_peripherals_hidden());
+        assert!(!reloaded.show_key_bubbles);
+        assert_eq!(reloaded.collar_color(), CollarColor::Red);
+        assert_eq!(reloaded.cat_name_tag_name("black"), "煤球大王");
+        assert_eq!(
+            reloaded.extra["catNameTags"]["black"]["material"],
+            json!("gold")
+        );
+        assert_eq!(
+            reloaded.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
         );
     }
 }
