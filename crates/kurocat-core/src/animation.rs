@@ -82,6 +82,58 @@ pub enum PetExpression {
     Wink,
 }
 
+impl PetExpression {
+    pub const ALL: [Self; 8] = [
+        Self::Neutral,
+        Self::Happy,
+        Self::Squint,
+        Self::Surprised,
+        Self::Sleepy,
+        Self::Love,
+        Self::Angry,
+        Self::Wink,
+    ];
+
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::Neutral => "默认",
+            Self::Happy => "开心",
+            Self::Squint => "眯眼",
+            Self::Surprised => "惊讶",
+            Self::Sleepy => "犯困",
+            Self::Love => "喜欢",
+            Self::Angry => "生气",
+            Self::Wink => "眨眼",
+        }
+    }
+
+    pub const fn name_en(self) -> &'static str {
+        match self {
+            Self::Neutral => "Neutral",
+            Self::Happy => "Happy",
+            Self::Squint => "Squint",
+            Self::Surprised => "Surprised",
+            Self::Sleepy => "Sleepy",
+            Self::Love => "Love",
+            Self::Angry => "Angry",
+            Self::Wink => "Wink",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Neutral => Self::Happy,
+            Self::Happy => Self::Squint,
+            Self::Squint => Self::Surprised,
+            Self::Surprised => Self::Sleepy,
+            Self::Sleepy => Self::Love,
+            Self::Love => Self::Angry,
+            Self::Angry => Self::Wink,
+            Self::Wink => Self::Neutral,
+        }
+    }
+}
+
 /// Active speech or Visit chat bubble with deterministic countdown expiry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeechBubble {

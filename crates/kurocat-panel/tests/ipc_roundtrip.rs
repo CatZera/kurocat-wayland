@@ -4,11 +4,12 @@ use std::fs;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::time::{Duration, Instant};
 
+use kurocat_core::animation::PetExpression;
 use kurocat_core::ipc::{
     ConnectedOutput, DaemonSnapshot, OverlayMode, PanelCommand, PendingFriendRequest,
     VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
 };
-use kurocat_core::state::GuestDockMode;
+use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_panel::{
     render_panel, DoorPolicy, IpcError, PanelIpcClient, PanelIpcEvent, PanelIpcServer,
     PanelMessage, PanelModel, PanelTab, PanelThemeMode, PanelToDaemon,
@@ -354,4 +355,75 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn unix_socket_ipc_round_trips_hover_fade_purr_autostart_expressions_nick_prop_dock_and_inline_chat(
+) {
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-wayland.sock");
+    let mut server =
+        PanelIpcServer::bind_at(&sock_path, DaemonSnapshot::default()).expect("bind IPC server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+    let _welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected_cmds = vec![
+        PanelCommand::SetHoverFadeMode { enabled: true },
+        PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: false,
+            idle_purr_enabled: true,
+            sound_muted: false,
+            sound_volume: 0.9,
+        },
+        PanelCommand::SetAutostart { enabled: true },
+        PanelCommand::SetExpression {
+            expression: PetExpression::Wink,
+        },
+        PanelCommand::VisitUpdateNick {
+            nick: "糯米团子".to_string(),
+        },
+        PanelCommand::VisitSetProp {
+            prop: CompanionProp::Cafe,
+        },
+        PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::CoType,
+        },
+        PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::EdgeLeft,
+        },
+        PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::EdgeRight,
+        },
+        PanelCommand::OpenInlineChat { guest: true },
+    ];
+
+    for cmd in &expected_cmds {
+        client.send_command(cmd.clone()).expect("send command");
+    }
+
+    for expected in &expected_cmds {
+        let received = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, expected);
+    }
+
+    // Verify server's optimistic cached snapshot reflects mutations immediately
+    let cached = server.latest_snapshot();
+    assert!(cached.settings.hover_fade_enabled());
+    assert!(cached.settings.idle_purr_enabled);
+    assert!(cached.settings.autostart_enabled());
+    assert_eq!(cached.active_expression, PetExpression::Wink);
+    assert_eq!(cached.visit.my_nick, "糯米团子");
+    assert_eq!(cached.visit.my_prop, CompanionProp::Cafe);
+    assert_eq!(cached.visit.dock_mode, GuestDockMode::EdgeRight);
+
+    server.shutdown();
 }

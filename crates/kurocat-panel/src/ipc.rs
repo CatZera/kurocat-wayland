@@ -12,7 +12,8 @@ use std::thread::{self, JoinHandle as ThreadJoinHandle};
 
 use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand};
 use kurocat_core::profile::{
-    normalize_display_id, normalize_menu_height, normalize_menu_width, ProfileSettings,
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_sound_volume,
+    ProfileSettings,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -243,6 +244,43 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         }
         PanelToDaemon::Command(PanelCommand::SetOutputAffinity { display_id }) => {
             snapshot.settings.display_id = normalize_display_id(display_id.as_deref());
+        }
+        PanelToDaemon::Command(PanelCommand::SetHoverFadeMode { enabled }) => {
+            snapshot.settings.set_hover_fade_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetAutostart { enabled }) => {
+            snapshot.settings.set_autostart_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetPetVisible { visible }) => {
+            snapshot.pet_visible = *visible;
+        }
+        PanelToDaemon::Command(PanelCommand::SetExpression { expression }) => {
+            snapshot.active_expression = *expression;
+        }
+        PanelToDaemon::Command(PanelCommand::SetSoundConfig {
+            sound_enabled,
+            typing_sound_enabled,
+            idle_purr_enabled,
+            sound_muted,
+            sound_volume,
+        }) => {
+            snapshot.settings.sound_enabled = *sound_enabled;
+            snapshot.settings.typing_sound_enabled = *typing_sound_enabled;
+            snapshot.settings.idle_purr_enabled = *idle_purr_enabled;
+            snapshot.settings.sound_muted = *sound_muted;
+            snapshot.settings.sound_volume = normalize_sound_volume(*sound_volume);
+        }
+        PanelToDaemon::Command(PanelCommand::VisitUpdateNick { nick }) => {
+            let clean: String = nick.trim().chars().take(16).collect();
+            if !clean.is_empty() {
+                snapshot.visit.my_nick = clean;
+            }
+        }
+        PanelToDaemon::Command(PanelCommand::VisitSetDockMode { mode }) => {
+            snapshot.visit.dock_mode = *mode;
+        }
+        PanelToDaemon::Command(PanelCommand::VisitSetProp { prop }) => {
+            snapshot.visit.my_prop = *prop;
         }
         PanelToDaemon::Command(PanelCommand::UpdateSettings { settings }) => {
             snapshot.settings = (**settings).clone().normalized();

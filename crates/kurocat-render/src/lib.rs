@@ -806,4 +806,58 @@ mod tests {
 
         renderer.release_surface(surf_id);
     }
+
+    #[test]
+    fn hover_fade_sub_20_percent_opacity_dims_pixels_while_preserving_hit_mask() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let mut pet_base = PetState::new("black");
+        pet_base.opacity = 0.5;
+        let mut pet_faded = pet_base.clone();
+        pet_faded.opacity = 0.5 * 0.25; // 0.125 (< 0.20)
+
+        let main_base = renderer.render_frame(&RenderScene::main(pet_base), 315, 330, 1.0);
+        let main_faded = renderer.render_frame(&RenderScene::main(pet_faded), 315, 330, 1.0);
+        assert_eq!(
+            main_base.hit_mask, main_faded.hit_mask,
+            "hover-fade must preserve exact Analytic Hit-Mask click/drag interaction"
+        );
+        let max_alpha_base = main_base
+            .surface
+            .pixels
+            .chunks_exact(4)
+            .map(|px| px[3])
+            .max()
+            .unwrap_or(0);
+        let max_alpha_faded = main_faded
+            .surface
+            .pixels
+            .chunks_exact(4)
+            .map(|px| px[3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_alpha_faded < 40 && max_alpha_base > 110,
+            "expected ~12.5% hover-faded alpha (< 40) vs 50% base alpha (> 110), got faded={max_alpha_faded}, base={max_alpha_base}"
+        );
+
+        let guest = GuestPetState::new("KC-7K9M3P2", "糯米", "ragdoll", true);
+        let guest_faded = renderer.render_frame(
+            &RenderScene::Guest(GuestPetScene::new(guest).with_opacity(0.125)),
+            315,
+            330,
+            1.0,
+        );
+        let guest_max_alpha = guest_faded
+            .surface
+            .pixels
+            .chunks_exact(4)
+            .map(|px| px[3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            guest_max_alpha < 40 && guest_max_alpha > 20,
+            "expected ~12.5% guest hover-faded alpha (~32), got {guest_max_alpha}"
+        );
+    }
 }

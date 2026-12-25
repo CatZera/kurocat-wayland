@@ -508,10 +508,10 @@ impl GuestPetScene {
         }
     }
 
-    /// Set overall guest surface opacity (`0.2..=1.0`).
+    /// Set overall guest surface opacity (`0.05..=1.0`).
     pub fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = if opacity.is_finite() {
-            opacity.clamp(0.2, 1.0)
+            opacity.clamp(0.05, 1.0)
         } else {
             1.0
         };
