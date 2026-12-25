@@ -1085,7 +1085,7 @@ fn build_autostart_desktop_entry(exec_path: &Path) -> String {
          Comment=Pure-Rust Wayland-native desktop cat typing & online visit companion\n\
          Comment[zh_CN]=纯 Rust 原生 Wayland 桌面打字伴侣猫（兼容官方联机串门）\n\
          Exec={exec_field}\n\
-         Icon=com.kurocat.pet\n\
+         Icon=org.kurocat.wayland\n\
          Terminal=false\n\
          Type=Application\n\
          Categories=Utility;Amusement;\n\
@@ -1710,6 +1710,9 @@ mod tests {
         assert!(content.contains("[Desktop Entry]"));
         assert!(content.contains("Type=Application"));
         assert!(content.contains("Exec=\"/opt/kuro cat/kurocat-wayland\""));
+        assert!(content.contains("Icon=org.kurocat.wayland"));
+        assert!(!content.contains("input-keyboard"));
+        assert!(!content.contains("Icon=com.kurocat.pet"));
         assert!(!content.contains("--panel"));
         assert!(content.contains("X-GNOME-Autostart-enabled=true"));
 
