@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-x86_64:
+    name: Build, Verify & Publish x86_64 Linux Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libasound2-dev \
+            pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized stripped release binary
+        run: cargo build --release --locked --bin kurocat-wayland
+
+      - name: Verify zero GTK / WebKit runtime dependencies
+        run: |
+          BIN="target/release/kurocat-wayland"
+          test -x "${BIN}"
+          "${BIN}" --version
+          DYN_DEPS="$(readelf -d "${BIN}")"
+          echo "${DYN_DEPS}"
+          if echo "${DYN_DEPS}" | grep -Eqi 'libgtk|libgdk|libwebkit|javascriptcoregtk|libayatana'; then
+            echo "::error::Forbidden GTK/WebKit/AppIndicator runtime dependency detected in ${BIN}"
+            exit 1
+          fi
+
+      - name: Package release archive & SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="kurocat-wayland-${TAG}-x86_64-linux.tar.gz"
+          STAGE_DIR="$(mktemp -d)"
+
+          install -Dm755 target/release/kurocat-wayland \
+            "${STAGE_DIR}/bin/kurocat-wayland"
+          install -Dm644 packaging/icons/org.kurocat.wayland.svg \
+            "${STAGE_DIR}/share/icons/hicolor/scalable/apps/org.kurocat.wayland.svg"
+          install -Dm644 packaging/com.kurocat.pet.desktop \
+            "${STAGE_DIR}/share/applications/com.kurocat.pet.desktop"
+          install -Dm644 LICENSE \
+            "${STAGE_DIR}/share/licenses/kurocat-wayland/LICENSE"
+
+          mkdir -p dist
+          tar -C "${STAGE_DIR}" --owner=0 --group=0 --numeric-owner \
+            -czf "dist/${ARCHIVE}" bin share
+          rm -rf "${STAGE_DIR}"
+
+          tar -tzf "dist/${ARCHIVE}"
+
+          (
+            cd dist
+            sha256sum "${ARCHIVE}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="kurocat-wayland-${TAG}-x86_64-linux.tar.gz"
+          PRERELEASE_ARGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${ARCHIVE}" \
+              "dist/SHA256SUMS" \
+              --clobber \
+              --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" \
+              "dist/${ARCHIVE}" \
+              "dist/SHA256SUMS" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "KuroCat Wayland ${TAG}" \
+              --generate-notes \
+              --verify-tag \
+              "${PRERELEASE_ARGS[@]}"
+          fi

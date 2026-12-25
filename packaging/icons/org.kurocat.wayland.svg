@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Velvety black-cat fur fill with soft top-lit depth -->
+    <radialGradient id="fur-grad" cx="50%" cy="35%" r="65%" fx="48%" fy="25%">
+      <stop offset="0%" stop-color="#292832"/>
+      <stop offset="52%" stop-color="#16151B"/>
+      <stop offset="100%" stop-color="#0E0D11"/>
+    </radialGradient>
+
+    <!-- Subtle light rim so the black silhouette pops on dark launchers while staying sleek on light launchers -->
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#8F97AD"/>
+      <stop offset="50%" stop-color="#666D82"/>
+      <stop offset="100%" stop-color="#484E5F"/>
+    </linearGradient>
+
+    <!-- Soft muted plum-rose inner ear gradient -->
+    <linearGradient id="ear-inner-grad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#6E4756"/>
+      <stop offset="100%" stop-color="#3C2730"/>
+    </linearGradient>
+
+    <!-- Signature KuroCat chartreuse-lime iris gradient -->
+    <linearGradient id="eye-grad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#B5DE26"/>
+      <stop offset="46%" stop-color="#D4F044"/>
+      <stop offset="100%" stop-color="#E8FA6E"/>
+    </linearGradient>
+
+    <!-- Crimson collar & gleaming bell -->
+    <linearGradient id="collar-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#D9453A"/>
+      <stop offset="100%" stop-color="#98231B"/>
+    </linearGradient>
+
+    <radialGradient id="bell-grad" cx="38%" cy="32%" r="65%">
+      <stop offset="0%" stop-color="#F8FFA3"/>
+      <stop offset="55%" stop-color="#D4F044"/>
+      <stop offset="100%" stop-color="#98B61C"/>
+    </radialGradient>
+
+    <!-- Paw fill -->
+    <radialGradient id="paw-grad" cx="50%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#292833"/>
+      <stop offset="100%" stop-color="#131217"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Soft grounded ambient shadow -->
+  <ellipse cx="128" cy="233" rx="74" ry="9" fill="#000000" fill-opacity="0.16"/>
+
+  <!-- Outer dark hairline contour (razor-sharp boundary on white/light launchers) -->
+  <path
+    d="M 128 47
+       C 113 47, 100 49, 89 53
+       C 75 31, 60 22, 48 25
+       C 37 28, 37 54, 34 82
+       C 32 102, 25 124, 26 147
+       C 27 185, 58 212, 128 212
+       C 198 212, 229 185, 230 147
+       C 231 124, 224 102, 222 82
+       C 219 54, 219 28, 208 25
+       C 196 22, 181 31, 167 53
+       C 156 49, 143 47, 128 47 Z"
+    fill="#0B0A0E"
+    stroke="#0B0A0E"
+    stroke-width="5.6"
+    stroke-linejoin="round"
+  />
+
+  <!-- Continuous mochi head + rounded ears silhouette with subtle light rim -->
+  <path
+    d="M 128 47
+       C 113 47, 100 49, 89 53
+       C 75 31, 60 22, 48 25
+       C 37 28, 37 54, 34 82
+       C 32 102, 25 124, 26 147
+       C 27 185, 58 212, 128 212
+       C 198 212, 229 185, 230 147
+       C 231 124, 224 102, 222 82
+       C 219 54, 219 28, 208 25
+       C 196 22, 181 31, 167 53
+       C 156 49, 143 47, 128 47 Z"
+    fill="url(#fur-grad)"
+    stroke="url(#rim-grad)"
+    stroke-width="3.0"
+    stroke-linejoin="round"
+  />
+
+  <!-- Inner ear pinnae (rounded goofy-cute triangles) -->
+  <path
+    d="M 52 39
+       C 47 41, 45 55, 48 77
+       C 58 67, 70 60, 81 57
+       C 71 45, 59 38, 52 39 Z"
+    fill="url(#ear-inner-grad)"
+  />
+  <path
+    d="M 204 39
+       C 209 41, 211 55, 208 77
+       C 198 67, 186 60, 175 57
+       C 185 45, 197 38, 204 39 Z"
+    fill="url(#ear-inner-grad)"
+  />
+
+  <!-- Collar strap & golden-chartreuse bell tucked under chin -->
+  <path
+    d="M 80 201
+       Q 128 217 176 201
+       L 172 213
+       Q 128 228 84 213 Z"
+    fill="url(#collar-grad)"
+    stroke="#581410"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+
+  <!-- Cute little bell -->
+  <circle cx="128" cy="218" r="12.5" fill="url(#bell-grad)" stroke="#444E0E" stroke-width="2.2"/>
+  <path d="M 117 216 Q 128 220 139 216" fill="none" stroke="#6B7A15" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="128" cy="222.5" r="2.5" fill="#363E0A"/>
+
+  <!-- Soft rosy cheek blushes -->
+  <ellipse cx="60" cy="157" rx="14.5" ry="9" fill="#E46B84" fill-opacity="0.21"/>
+  <ellipse cx="196" cy="157" rx="14.5" ry="9" fill="#E46B84" fill-opacity="0.21"/>
+
+  <!-- Left Eye (big expressive chartreuse-lime oval) -->
+  <g transform="rotate(-3 84 131)">
+    <ellipse cx="84" cy="131" rx="25.5" ry="27.5" fill="#0A090D"/>
+    <ellipse cx="84" cy="131" rx="23" ry="25" fill="url(#eye-grad)"/>
+    <!-- Upper iris depth crescent -->
+    <path
+      d="M 61.5 126
+         A 23 25 0 0 1 106.5 126
+         Q 84 117.5 61.5 126 Z"
+      fill="#8AB612"
+      fill-opacity="0.52"
+    />
+    <!-- Goofy-cute large dark pupil -->
+    <ellipse cx="86" cy="132" rx="12.8" ry="14.6" fill="#13160E"/>
+    <!-- Dual crisp specular catchlights -->
+    <circle cx="76.5" cy="120.5" r="7.0" fill="#FFFFFF"/>
+    <circle cx="93.5" cy="140.5" r="3.2" fill="#FFFFFF" fill-opacity="0.92"/>
+  </g>
+
+  <!-- Right Eye (big expressive chartreuse-lime oval) -->
+  <g transform="rotate(3 172 131)">
+    <ellipse cx="172" cy="131" rx="25.5" ry="27.5" fill="#0A090D"/>
+    <ellipse cx="172" cy="131" rx="23" ry="25" fill="url(#eye-grad)"/>
+    <!-- Upper iris depth crescent -->
+    <path
+      d="M 149.5 126
+         A 23 25 0 0 1 194.5 126
+         Q 172 117.5 149.5 126 Z"
+      fill="#8AB612"
+      fill-opacity="0.52"
+    />
+    <!-- Goofy-cute large dark pupil -->
+    <ellipse cx="170" cy="132" rx="12.8" ry="14.6" fill="#13160E"/>
+    <!-- Dual crisp specular catchlights -->
+    <circle cx="162.5" cy="120.5" r="7.0" fill="#FFFFFF"/>
+    <circle cx="179.5" cy="140.5" r="3.2" fill="#FFFFFF" fill-opacity="0.92"/>
+  </g>
+
+  <!-- Cute rounded triangular nose -->
+  <path
+    d="M 120 151
+       Q 128 148 136 151
+       Q 137 156 128 161
+       Q 119 156 120 151 Z"
+    fill="#5F454F"
+    stroke="#100F13"
+    stroke-width="1.6"
+    stroke-linejoin="round"
+  />
+  <ellipse cx="126.5" cy="152.2" rx="3.4" ry="1.3" fill="#926E7B" fill-opacity="0.75"/>
+
+  <!-- Goofy-cute 'ω' cat mouth -->
+  <path
+    d="M 113.5 167
+       Q 120.8 174.5 128 166
+       Q 135.2 174.5 142.5 167"
+    fill="none"
+    stroke="#7B6570"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Crisp rounded whiskers -->
+  <g stroke="url(#rim-grad)" stroke-width="3.0" stroke-linecap="round" opacity="0.86">
+    <path d="M 41 147 Q 25 144 15 147"/>
+    <path d="M 43 160 Q 27 161 17 166"/>
+    <path d="M 215 147 Q 231 144 241 147"/>
+    <path d="M 213 160 Q 229 161 239 166"/>
+  </g>
+
+  <!-- Two plump mochi front paws peeking at the bottom -->
+  <g>
+    <!-- Left paw -->
+    <ellipse cx="78" cy="218" rx="24.8" ry="16.8" fill="#0B0A0E"/>
+    <ellipse cx="78" cy="218" rx="22.5" ry="14.6" fill="url(#paw-grad)" stroke="url(#rim-grad)" stroke-width="2.6"/>
+    <path d="M 71 221.5 L 71 228 M 85 221.5 L 85 228" stroke="#4D5364" stroke-width="2.3" stroke-linecap="round"/>
+
+    <!-- Right paw -->
+    <ellipse cx="178" cy="218" rx="24.8" ry="16.8" fill="#0B0A0E"/>
+    <ellipse cx="178" cy="218" rx="22.5" ry="14.6" fill="url(#paw-grad)" stroke="url(#rim-grad)" stroke-width="2.6"/>
+    <path d="M 171 221.5 L 171 228 M 185 221.5 L 185 228" stroke="#4D5364" stroke-width="2.3" stroke-linecap="round"/>
+  </g>
+</svg>

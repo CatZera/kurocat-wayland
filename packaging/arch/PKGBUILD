@@ -13,6 +13,7 @@ depends=(
   'alsa-lib'
   'gcc-libs'
   'glibc'
+  'hicolor-icon-theme'
   'libxkbcommon'
   'wayland'
 )
@@ -25,7 +26,8 @@ makedepends=(
   'cargo'
   'pkg-config'
 )
-# Update sha256sums once the v${pkgver} release tag is published on GitHub.
+options=('!lto')
+# Human-gated release step: replace 'SKIP' with the real archive sha256 once the v${pkgver} tag is cut on GitHub.
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
@@ -53,22 +55,12 @@ package() {
   cd "${srcdir}/${pkgname}-${pkgver}"
   local target_dir="${CARGO_TARGET_DIR:-target}"
 
-  install -Dm755 "${target_dir}/release/kurocat-wayland" "${pkgdir}/usr/bin/kurocat-wayland"
-
-  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/com.kurocat.pet.desktop" <<'EOF'
-[Desktop Entry]
-Name=KuroCat Wayland
-Name[zh_CN]=KuroCat 小黑猫 (Wayland)
-Comment=Pure-Rust Wayland-native desktop cat typing & online visit companion
-Comment[zh_CN]=纯 Rust 原生 Wayland 桌面打字伴侣猫（兼容官方联机串门）
-Exec=/usr/bin/kurocat-wayland
-Icon=input-keyboard
-Terminal=false
-Type=Application
-Categories=Utility;Amusement;
-StartupNotify=false
-StartupWMClass=org.kurocat.wayland
-EOF
-
-  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm755 "${target_dir}/release/kurocat-wayland" \
+    "${pkgdir}/usr/bin/kurocat-wayland"
+  install -Dm644 packaging/com.kurocat.pet.desktop \
+    "${pkgdir}/usr/share/applications/com.kurocat.pet.desktop"
+  install -Dm644 packaging/icons/org.kurocat.wayland.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kurocat.wayland.svg"
+  install -Dm644 LICENSE \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

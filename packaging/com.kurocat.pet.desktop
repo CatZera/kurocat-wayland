@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=KuroCat Wayland
+Name[zh_CN]=KuroCat 小黑猫 (Wayland)
+GenericName=Desktop Typing Companion
+GenericName[zh_CN]=桌面打字伴侣桌宠
+Comment=Pure-Rust Wayland-native desktop cat typing & online visit companion
+Comment[zh_CN]=纯 Rust 原生 Wayland 桌面打字伴侣猫（兼容官方联机串门）
+Exec=kurocat-wayland
+Icon=org.kurocat.wayland
+Terminal=false
+Type=Application
+Categories=Utility;Amusement;
+Keywords=cat;pet;typing;companion;bongo;wayland;kurocat;
+Keywords[zh_CN]=桌宠;小黑猫;猫咪;打字;串门;
+StartupNotify=false
+StartupWMClass=org.kurocat.wayland
