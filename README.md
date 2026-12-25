@@ -138,6 +138,15 @@ makepkg -si
 
 ---
 
+## 后续路线图 · Phase 2 Roadmap
+
+- **2D 猫猫「蠢萌」画风与微表情/动作精修 · 2D Goofy-Cute Art & Micro-Expression Polish**：对照原版 `KuroCat` 精调圆润头身比例、呆萌大眼高光与眼神追踪、弹性耳朵抖动、拎起垂坠摆动、戳鼻/捏尾搞怪表情以及打字连敲时的软弹节奏，还原更有灵魂的蠢萌观感。
+- **`wgpu` 3D `PetRenderer` 后端与社区装饰 · `wgpu` 3D Renderer & Accessories**：在现有 `PetRenderer` 抽象后新增 `wgpu` 3D 渲染实现与社区 GLB 配饰支持。
+- **`niri_ipc` 原生感知与多显示器管理 · Native `niri_ipc` & Multi-Monitor Picker**：通过 `$NIRI_SOCKET` 实现前台应用、全屏/游戏自动避让以及多显示器输出选择。
+- **正式发版与社区分发 · Release & Distribution**：打 `v0.1.0` tag、填实 `PKGBUILD` 的 `sha256sums` 并发布 GitHub Release / AUR 包。
+
+---
+
 ## 致谢与问题反馈 · Attribution & Issue Reporting
 
 - 灵感、联机协议生态与原始桌面伴侣概念归功于官方上游项目 **[`qianyiai/KuroCat`](https://github.com/qianyiai/KuroCat)**。
