@@ -392,3 +392,92 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
         }
     }
 }
+
+#[tokio::test]
+async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_losslessly() {
+    use kurocat_core::profile::{load_settings_from_path, save_settings_in, settings_path_in};
+    use kurocat_core::CollarColor;
+    use kurocat_panel::PanelEffect;
+    use serde_json::json;
+
+    let dir = tempdir().expect("create temp dir");
+    let sock_path = dir.path().join("kurocat-wayland.sock");
+    let profile_dir = dir.path().join("profile");
+
+    let mut initial = DaemonSnapshot::default();
+    initial.settings.cat_breed = "ragdoll".to_string();
+    initial.settings.extra.insert(
+        "catNameTags".to_string(),
+        json!({
+            "ragdoll": { "hidden": false, "name": "糯米", "material": "rose" }
+        }),
+    );
+    initial.settings.extra.insert(
+        "unknownUpstreamSetting".to_string(),
+        json!({ "keep": true, "count": 9 }),
+    );
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial).expect("bind server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+
+    let PanelIpcEvent::Snapshot(welcome) =
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected welcome snapshot");
+    };
+
+    let mut model = PanelModel::from_snapshot(*welcome);
+    assert_eq!(model.cat_name_tag_input, "糯米");
+
+    let mut outbound = Vec::new();
+    outbound.extend(model.update(PanelMessage::ToggleTrackpadEnabled(true)));
+    outbound.extend(model.update(PanelMessage::TogglePureDeskMode(true)));
+    outbound.extend(model.update(PanelMessage::ToggleShowKeyBubbles(false)));
+    outbound.extend(model.update(PanelMessage::SelectCollarColor(CollarColor::Pink)));
+    let _ = model.update(PanelMessage::CatNameTagInputChanged("糯米团".to_string()));
+    outbound.extend(model.update(PanelMessage::SubmitCatNameTag));
+
+    for fx in outbound {
+        if let PanelEffect::SendIpc(msg) = fx {
+            client.send(msg).expect("send IPC msg");
+        }
+    }
+
+    let mut latest_settings = None;
+    for _ in 0..5 {
+        let cmd = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let PanelCommand::UpdateSettings { settings } = cmd {
+            latest_settings = Some(*settings);
+        }
+    }
+
+    let final_settings = latest_settings.expect("received UpdateSettings");
+    save_settings_in(&profile_dir, &final_settings).expect("save to Drop-In Profile");
+
+    let disk = load_settings_from_path(&settings_path_in(&profile_dir)).expect("reload from disk");
+    assert!(disk.trackpad_enabled);
+    assert!(disk.desk_peripherals_hidden());
+    assert!(!disk.show_key_bubbles);
+    assert_eq!(disk.collar_color(), CollarColor::Pink);
+    assert_eq!(disk.cat_name_tag_name("ragdoll"), "糯米团");
+    assert_eq!(disk.extra["catNameTags"]["ragdoll"]["hidden"], json!(false));
+    assert_eq!(
+        disk.extra["catNameTags"]["ragdoll"]["material"],
+        json!("rose")
+    );
+    assert_eq!(
+        disk.extra.get("unknownUpstreamSetting"),
+        Some(&json!({ "keep": true, "count": 9 }))
+    );
+
+    client.disconnect();
+    server.shutdown();
+}

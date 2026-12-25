@@ -4,7 +4,7 @@
 //! `menuPinned` focus-loss behavior, status banner synthesis, UID validation, and IPC
 //! command generation from `iced` windowing so every behavior is unit-tested headless.
 
-use kurocat_core::breeds::{all_breeds, canonical_breed_id};
+use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
 use kurocat_core::ipc::{
     DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitSessionPhase,
 };
@@ -218,6 +218,12 @@ pub enum PanelMessage {
     ToggleYieldOnFullscreen(bool),
     ToggleClickThroughLocked(bool),
     ToggleWhiteKeyboard(bool),
+    ToggleTrackpadEnabled(bool),
+    TogglePureDeskMode(bool),
+    ToggleShowKeyBubbles(bool),
+    SelectCollarColor(CollarColor),
+    CatNameTagInputChanged(String),
+    SubmitCatNameTag,
     ToggleSoundEnabled(bool),
     ToggleTypingSound(bool),
     ToggleSoundMuted(bool),
@@ -282,6 +288,7 @@ pub struct PanelModel {
     pub last_persisted_size: (f64, f64),
     pub has_focused: bool,
     pub uid_copied_feedback: bool,
+    pub cat_name_tag_input: String,
     pub pause_hotkey_input: String,
     pub niri_hide_app_ids_input: String,
     pub add_friend_uid_input: String,
@@ -302,6 +309,9 @@ impl PanelModel {
         snapshot.settings.normalize();
         let size = initial_panel_size(&snapshot);
         let door_policy = DoorPolicy::from_settings(&snapshot.settings);
+        let cat_name_tag_input = snapshot
+            .settings
+            .cat_name_tag_name(&snapshot.settings.cat_breed);
         let pause_hotkey_input = snapshot.settings.pause_hotkey.clone();
         let niri_hide_app_ids_input = snapshot.settings.niri_hide_app_ids().join(", ");
         Self {
@@ -314,6 +324,7 @@ impl PanelModel {
             last_persisted_size: size,
             has_focused: true,
             uid_copied_feedback: false,
+            cat_name_tag_input,
             pause_hotkey_input,
             niri_hide_app_ids_input,
             add_friend_uid_input: String::new(),
@@ -607,6 +618,7 @@ impl PanelModel {
                 };
                 if self.snapshot.settings.cat_breed != canonical {
                     self.snapshot.settings.cat_breed = canonical.clone();
+                    self.cat_name_tag_input = self.snapshot.settings.cat_name_tag_name(&canonical);
                     self.emit_ipc(
                         &mut effects,
                         PanelToDaemon::Command(PanelCommand::SetBreed { breed: canonical }),
@@ -663,6 +675,50 @@ impl PanelModel {
             PanelMessage::ToggleWhiteKeyboard(white) => {
                 if self.snapshot.settings.white_keyboard != white {
                     self.snapshot.settings.white_keyboard = white;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleTrackpadEnabled(enabled) => {
+                if self.snapshot.settings.trackpad_enabled != enabled {
+                    self.snapshot.settings.trackpad_enabled = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::TogglePureDeskMode(hidden) => {
+                if self.snapshot.settings.desk_peripherals_hidden() != hidden {
+                    self.snapshot.settings.set_desk_peripherals_hidden(hidden);
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleShowKeyBubbles(enabled) => {
+                if self.snapshot.settings.show_key_bubbles != enabled {
+                    self.snapshot.settings.show_key_bubbles = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::SelectCollarColor(color) => {
+                if self.snapshot.settings.collar_color() != color {
+                    self.snapshot.settings.set_collar_color(color);
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::CatNameTagInputChanged(value) => {
+                self.cat_name_tag_input = value;
+            }
+
+            PanelMessage::SubmitCatNameTag => {
+                let breed = self.snapshot.settings.cat_breed.clone();
+                let changed = self
+                    .snapshot
+                    .settings
+                    .set_cat_name_tag_name(&breed, &self.cat_name_tag_input);
+                self.cat_name_tag_input = self.snapshot.settings.cat_name_tag_name(&breed);
+                if changed {
                     self.emit_settings_update(&mut effects);
                 }
             }
@@ -966,6 +1022,18 @@ impl PanelModel {
                 incoming.settings.normalize();
                 self.daemon_connected = true;
                 self.door_policy = DoorPolicy::from_settings(&incoming.settings);
+                let prev_saved_tag = self
+                    .snapshot
+                    .settings
+                    .cat_name_tag_name(&self.snapshot.settings.cat_breed);
+                let next_saved_tag = incoming
+                    .settings
+                    .cat_name_tag_name(&incoming.settings.cat_breed);
+                if incoming.settings.cat_breed != self.snapshot.settings.cat_breed
+                    || next_saved_tag != prev_saved_tag
+                {
+                    self.cat_name_tag_input = next_saved_tag;
+                }
                 if incoming.settings.pause_hotkey != self.snapshot.settings.pause_hotkey {
                     self.pause_hotkey_input = incoming.settings.pause_hotkey.clone();
                 }
@@ -1184,6 +1252,94 @@ mod tests {
         assert_eq!(
             reset_fx,
             vec![PanelEffect::SendIpc(PanelToDaemon::ResetPosition)]
+        );
+    }
+
+    #[test]
+    fn desk_customization_controls_update_settings_switch_breed_tags_and_preserve_extra() {
+        use kurocat_core::CollarColor;
+        use serde_json::json;
+
+        let mut snap = DaemonSnapshot::default();
+        snap.settings.cat_breed = "ragdoll".to_string();
+        snap.settings.extra.insert(
+            "catNameTags".to_string(),
+            json!({
+                "ragdoll": { "hidden": true, "name": "糯米", "material": "rose" },
+                "black": { "hidden": false, "name": "煤球", "material": "gold" }
+            }),
+        );
+        snap.settings
+            .extra
+            .insert("unknownFutureField".to_string(), json!("untouched"));
+
+        let mut model = PanelModel::from_snapshot(snap);
+        assert_eq!(model.cat_name_tag_input, "糯米");
+
+        // 1. Toggle trackpadEnabled, pure desk mode (deskPeripheralsHidden), showKeyBubbles, and collarColor
+        assert_eq!(
+            model
+                .update(PanelMessage::ToggleTrackpadEnabled(true))
+                .len(),
+            1
+        );
+        assert!(model.snapshot.settings.trackpad_enabled);
+
+        assert_eq!(
+            model.update(PanelMessage::TogglePureDeskMode(true)).len(),
+            1
+        );
+        assert!(model.snapshot.settings.desk_peripherals_hidden());
+
+        assert_eq!(
+            model
+                .update(PanelMessage::ToggleShowKeyBubbles(false))
+                .len(),
+            1
+        );
+        assert!(!model.snapshot.settings.show_key_bubbles);
+
+        assert_eq!(
+            model
+                .update(PanelMessage::SelectCollarColor(CollarColor::Green))
+                .len(),
+            1
+        );
+        assert_eq!(model.snapshot.settings.collar_color(), CollarColor::Green);
+
+        // 2. Edit ragdoll's name tag -> preserves hidden=true & material="rose"
+        let _ = model.update(PanelMessage::CatNameTagInputChanged(
+            "  糯米小团  ".to_string(),
+        ));
+        let tag_fx = model.update(PanelMessage::SubmitCatNameTag);
+        assert_eq!(tag_fx.len(), 1);
+        assert_eq!(model.cat_name_tag_input, "糯米小团");
+        assert_eq!(
+            model.snapshot.settings.extra["catNameTags"]["ragdoll"]["hidden"],
+            json!(true)
+        );
+        assert_eq!(
+            model.snapshot.settings.extra["catNameTags"]["ragdoll"]["material"],
+            json!("rose")
+        );
+
+        // 3. Switching breed to "black" automatically loads black's name tag ("煤球") into the input!
+        let _ = model.update(PanelMessage::SelectBreed("black".to_string()));
+        assert_eq!(model.cat_name_tag_input, "煤球");
+
+        // 4. Unrelated incoming snapshot does not clobber in-progress IME typing in cat_name_tag_input
+        let _ = model.update(PanelMessage::CatNameTagInputChanged(
+            "正在输入黑猫".to_string(),
+        ));
+        let mut incoming = model.snapshot.clone();
+        incoming.visit.rtt_ms = Some(18);
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(incoming)));
+        assert_eq!(model.cat_name_tag_input, "正在输入黑猫");
+
+        // Unknown top-level field survived every desk customization mutation
+        assert_eq!(
+            model.snapshot.settings.extra.get("unknownFutureField"),
+            Some(&json!("untouched"))
         );
     }
 

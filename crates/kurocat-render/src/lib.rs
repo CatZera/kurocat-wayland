@@ -640,6 +640,275 @@ mod tests {
     }
 
     #[test]
+    fn global_mouse_click_visibly_animates_mouse_and_trackpad_paw_press() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        for trackpad_enabled in [false, true] {
+            let idle_pet = PetState::new("ragdoll");
+            let idle_scene = RenderScene::Main(
+                MainPetScene::new(idle_pet.clone()).with_trackpad_enabled(trackpad_enabled),
+            );
+            let idle_frame = renderer.render_frame(&idle_scene, 315, 330, 1.0);
+
+            let mut clicked_pet = idle_pet;
+            clicked_pet.on_mouse_click();
+            let clicked_scene = RenderScene::Main(
+                MainPetScene::new(clicked_pet.clone()).with_trackpad_enabled(trackpad_enabled),
+            );
+            let clicked_frame = renderer.render_frame(&clicked_scene, 315, 330, 1.0);
+
+            assert_transparent_corners_and_premultiplied(&clicked_frame.surface);
+            assert_compact_valid_hit_mask(&clicked_frame);
+
+            // Count changed pixels specifically in the upper mouse-paw arm & paw region (x: 35..140, y: 150..240)
+            // to prove the cat's paw itself visibly deflects downward on click, not only the mouse highlight.
+            let mut paw_diff_pixels = 0_usize;
+            for y in 150..240 {
+                for x in 35..140 {
+                    if idle_frame.surface.pixel_at(x, y) != clicked_frame.surface.pixel_at(x, y) {
+                        paw_diff_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                paw_diff_pixels >= 220,
+                "expected clear paw press motion (trackpad={trackpad_enabled}), got only {paw_diff_pixels} changed pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_desk_mode_hides_peripherals_shrinks_analytic_hit_mask_and_updates_hit_test() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let mut desk_settings = ProfileSettings {
+            cat_breed: "tuxedo".to_string(),
+            ..Default::default()
+        };
+        desk_settings.extra.insert(
+            "catNameTags".to_string(),
+            json!({ "tuxedo": { "hidden": false, "name": "奶牛", "material": "silver" } }),
+        );
+        let mut pure_settings = desk_settings.clone();
+        pure_settings.set_desk_peripherals_hidden(true);
+
+        let pet = PetState::from_profile(&desk_settings);
+        let desk_scene = RenderScene::main_with_profile(pet.clone(), &desk_settings);
+        let pure_scene = RenderScene::main_with_profile(pet.clone(), &pure_settings);
+
+        // 1. Hit-test clears desk keyboard & mouse pad in pure mode while preserving 5 cat zones + name tag
+        assert_eq!(
+            renderer.hit_test(&desk_scene, 50.0, 250.0, 315.0, 330.0),
+            HitZone::Keyboard
+        );
+        assert_eq!(
+            renderer.hit_test(&desk_scene, 164.0, 255.0, 315.0, 330.0),
+            HitZone::Keyboard
+        );
+        assert_eq!(
+            renderer.hit_test(&pure_scene, 50.0, 250.0, 315.0, 330.0),
+            HitZone::None
+        );
+        assert_eq!(
+            renderer.hit_test(&pure_scene, 164.0, 255.0, 315.0, 330.0),
+            HitZone::None
+        );
+        assert_eq!(
+            renderer.hit_test(&pure_scene, 164.0, 116.0, 315.0, 330.0),
+            HitZone::Nose
+        );
+        assert_eq!(
+            renderer.hit_test(&pure_scene, 164.0, 180.0, 315.0, 330.0),
+            HitZone::Body
+        );
+        assert_eq!(
+            renderer.hit_test(&pure_scene, 164.0, 293.0, 315.0, 330.0),
+            HitZone::NameTag
+        );
+
+        // 2. Analytic Hit-Mask shrinks substantially (>= 25% smaller area) and drops desk points
+        let desk_mask = renderer.hit_mask(&desk_scene, 315, 330);
+        let pure_mask = renderer.hit_mask(&pure_scene, 315, 330);
+        let desk_area: i64 = desk_mask.iter().map(LogicalRect::area).sum();
+        let pure_area: i64 = pure_mask.iter().map(LogicalRect::area).sum();
+        assert!(
+            pure_area * 100 <= desk_area * 75,
+            "expected pure mode Analytic Hit-Mask ({pure_area}) to shrink >= 25% vs desk mode ({desk_area})"
+        );
+        assert!(desk_mask.iter().any(|r| r.contains(50, 250)));
+        assert!(desk_mask.iter().any(|r| r.contains(164, 255)));
+        assert!(!pure_mask.iter().any(|r| r.contains(50, 250)));
+        assert!(!pure_mask.iter().any(|r| r.contains(164, 255)));
+
+        // 3. Rendered pixels in mouse-pad and lower-keyboard bands are 100% transparent, and recall >= 98.5%
+        for (pw, ph, scale) in [(315, 330, 1.0_f32), (630, 660, 2.0), (840, 880, 2.6667)] {
+            let pure_frame = renderer.render_frame(&pure_scene, pw, ph, scale);
+            assert_transparent_corners_and_premultiplied(&pure_frame.surface);
+            assert_compact_valid_hit_mask(&pure_frame);
+
+            if (scale - 1.0).abs() < 1e-4 {
+                for y in 244..274 {
+                    for x in 24..246 {
+                        assert_eq!(
+                            pure_frame.surface.alpha_at(x, y),
+                            0,
+                            "expected hidden desk pixel ({x}, {y}) to be transparent in pure mode"
+                        );
+                    }
+                }
+            }
+
+            let (lw, lh) = (pure_frame.logical_width, pure_frame.logical_height);
+            let mut visible_px = 0_usize;
+            let mut covered_px = 0_usize;
+            for py in 0..ph {
+                let ly = (((py as f32 + 0.5) / scale).floor() as i32).clamp(0, lh - 1);
+                for px in 0..pw {
+                    if pure_frame.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                        visible_px += 1;
+                        let lx = (((px as f32 + 0.5) / scale).floor() as i32).clamp(0, lw - 1);
+                        if pure_frame.hit_mask.iter().any(|r| r.contains(lx, ly)) {
+                            covered_px += 1;
+                        }
+                    }
+                }
+            }
+            let recall = (covered_px as f64) / (visible_px.max(1) as f64);
+            assert!(
+                recall >= 0.985,
+                "pure mode hit-mask recall at scale {scale} was {:.4} < 0.985",
+                recall
+            );
+        }
+
+        // 4. Resting paws in pure mode still visibly tap on global mouse click
+        let pure_idle = renderer.render_frame(&pure_scene, 315, 330, 1.0);
+        let mut clicked_pet = pet;
+        clicked_pet.on_mouse_click();
+        let pure_clicked = renderer.render_frame(
+            &RenderScene::Main(MainPetScene::from_profile(clicked_pet, &pure_settings)),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(pure_idle.surface.pixels, pure_clicked.surface.pixels);
+    }
+
+    #[test]
+    fn show_key_bubbles_renders_rising_fading_keycaps_without_clipping_and_fades_cleanly() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let mut settings_on = ProfileSettings {
+            cat_breed: "black".to_string(),
+            show_key_bubbles: true,
+            ..Default::default()
+        };
+        settings_on.set_desk_peripherals_hidden(true);
+
+        let mut settings_off = settings_on.clone();
+        settings_off.show_key_bubbles = false;
+
+        let mut pet_on = PetState::from_profile(&settings_on);
+        let mut pet_off = PetState::from_profile(&settings_off);
+
+        for key in ["q", "space", "enter", "ctrl", "p"] {
+            pet_on.on_key_down(key, None);
+            pet_off.on_key_down(key, None);
+        }
+        for key in ["q", "space", "enter", "ctrl", "p"] {
+            pet_on.on_key_up(key);
+            pet_off.on_key_up(key);
+        }
+
+        assert_eq!(pet_on.key_bubbles.len(), 5);
+        assert!(pet_off.key_bubbles.is_empty());
+
+        let scene_on_t0 = RenderScene::main_with_profile(pet_on.clone(), &settings_on);
+        let scene_off_t0 = RenderScene::main_with_profile(pet_off.clone(), &settings_off);
+
+        let frame_on_t0 = renderer.render_frame(&scene_on_t0, 315, 330, 1.0);
+        let frame_off_t0 = renderer.render_frame(&scene_off_t0, 315, 330, 1.0);
+        assert_ne!(
+            frame_on_t0.surface.pixels, frame_off_t0.surface.pixels,
+            "expected showKeyBubbles=true to render visible floating keycap bubbles"
+        );
+
+        // Verify zero clipping at all 4 outer surface borders (margin 16px on every side stays alpha == 0)
+        for x in 0..315 {
+            for y in (0..16).chain(314..330) {
+                assert_eq!(
+                    frame_on_t0.surface.alpha_at(x, y),
+                    0,
+                    "bubble clipped near top/bottom border at ({x}, {y})"
+                );
+            }
+        }
+        for y in 0..330 {
+            for x in (0..16).chain(299..315) {
+                assert_eq!(
+                    frame_on_t0.surface.alpha_at(x, y),
+                    0,
+                    "bubble clipped near left/right border at ({x}, {y})"
+                );
+            }
+        }
+
+        // Verify rising motion and >= 98.5% Analytic Hit-Mask recall across ticks & fractional scales
+        pet_on.tick(0.35);
+        pet_off.tick(0.35);
+        let scene_on_mid = RenderScene::main_with_profile(pet_on.clone(), &settings_on);
+        let frame_on_mid = renderer.render_frame(&scene_on_mid, 315, 330, 1.0);
+        assert_ne!(frame_on_t0.surface.pixels, frame_on_mid.surface.pixels);
+
+        for (pw, ph, scale) in [(315, 330, 1.0_f32), (630, 660, 2.0), (840, 880, 2.6667)] {
+            let f = renderer.render_frame(&scene_on_mid, pw, ph, scale);
+            assert_transparent_corners_and_premultiplied(&f.surface);
+            assert_compact_valid_hit_mask(&f);
+
+            let (lw, lh) = (f.logical_width, f.logical_height);
+            let mut visible_px = 0_usize;
+            let mut covered_px = 0_usize;
+            for py in 0..ph {
+                let ly = (((py as f32 + 0.5) / scale).floor() as i32).clamp(0, lh - 1);
+                for px in 0..pw {
+                    if f.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                        visible_px += 1;
+                        let lx = (((px as f32 + 0.5) / scale).floor() as i32).clamp(0, lw - 1);
+                        if f.hit_mask.iter().any(|r| r.contains(lx, ly)) {
+                            covered_px += 1;
+                        }
+                    }
+                }
+            }
+            let recall = (covered_px as f64) / (visible_px.max(1) as f64);
+            assert!(
+                recall >= 0.985,
+                "floating key bubble hit-mask recall at scale {scale} was {:.4} < 0.985",
+                recall
+            );
+        }
+
+        // Advance past bubble lifetime -> bubbles fade completely to identical pixels & hit_mask
+        pet_on.tick(0.65);
+        pet_off.tick(0.65);
+        assert!(pet_on.key_bubbles.is_empty());
+        let expired_on = renderer.render_frame(
+            &RenderScene::main_with_profile(pet_on, &settings_on),
+            315,
+            330,
+            1.0,
+        );
+        let expired_off = renderer.render_frame(
+            &RenderScene::main_with_profile(pet_off, &settings_off),
+            315,
+            330,
+            1.0,
+        );
+        assert_eq!(expired_on.surface.pixels, expired_off.surface.pixels);
+        assert_eq!(expired_on.hit_mask, expired_off.hit_mask);
+    }
+
+    #[test]
     fn analytic_hit_mask_matches_rendered_visible_geometry_without_pixel_readback() {
         let mut renderer = TinySkia2dRenderer::new();
 

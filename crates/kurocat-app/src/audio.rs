@@ -25,6 +25,8 @@ pub const TYPING_TAP_MIN_INTERVAL: Duration = Duration::from_millis(22);
 pub enum SoundCue {
     /// Subtle soft PBT/wooden keycap tap on local typing.
     TypingTap,
+    /// Subtle crisp micro-switch click on global mouse button press.
+    MouseClick,
     /// Soft chirp/pop when booping nose or patting the pet.
     PetClick,
     /// Gentle melodic cat meow glide on tail tap or playful reaction.
@@ -36,8 +38,9 @@ pub enum SoundCue {
 }
 
 impl SoundCue {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::TypingTap,
+        Self::MouseClick,
         Self::PetClick,
         Self::PetMeow,
         Self::KnockChime,
@@ -78,7 +81,7 @@ impl AudioConfig {
         if !self.sound_enabled || self.sound_muted {
             return None;
         }
-        if cue == SoundCue::TypingTap && !self.typing_sound_enabled {
+        if matches!(cue, SoundCue::TypingTap | SoundCue::MouseClick) && !self.typing_sound_enabled {
             return None;
         }
         let vol = normalize_sound_volume(self.sound_volume) as f32;
@@ -122,6 +125,7 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
 
     let duration_secs = match cue {
         SoundCue::TypingTap => 0.034,
+        SoundCue::MouseClick => 0.028,
         SoundCue::PetClick => 0.055,
         SoundCue::PetMeow => 0.190,
         SoundCue::KnockChime => 0.250,
@@ -149,6 +153,16 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
                 let transient_env = (-t * 420.0).exp();
                 0.18 * (0.78 * phase_primary.sin() * body_env
                     + 0.22 * phase_secondary.sin() * transient_env)
+            }
+            SoundCue::MouseClick => {
+                // Subtle micro-switch snap: 1120 -> 640 Hz crisp transient + 280 Hz soft shell resonance
+                let f_snap = 1120.0 - 480.0 * progress;
+                phase_primary = (phase_primary + TAU * f_snap / sr).rem_euclid(TAU);
+                phase_secondary = (phase_secondary + TAU * 280.0 / sr).rem_euclid(TAU);
+                let snap_env = (-t * 310.0).exp();
+                let body_env = (-t * 125.0).exp();
+                0.15 * (0.58 * phase_primary.sin() * snap_env
+                    + 0.42 * phase_secondary.sin() * body_env)
             }
             SoundCue::PetClick => {
                 // Cute rising boop chirp: 520 -> 880 Hz
@@ -203,8 +217,9 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
 pub struct AudioEngine {
     config: AudioConfig,
     sink: Option<MixerDeviceSink>,
-    unit_templates: [(SoundCue, Arc<[f32]>); 5],
+    unit_templates: [(SoundCue, Arc<[f32]>); 6],
     last_typing_tap: Option<Instant>,
+    last_mouse_click: Option<Instant>,
     played_count: u64,
 }
 
@@ -252,6 +267,7 @@ impl AudioEngine {
             sink,
             unit_templates,
             last_typing_tap: None,
+            last_mouse_click: None,
             played_count: 0,
         }
     }
@@ -279,6 +295,13 @@ impl AudioEngine {
                 }
             }
             self.last_typing_tap = Some(now);
+        } else if cue == SoundCue::MouseClick {
+            if let Some(prev) = self.last_mouse_click {
+                if now.saturating_duration_since(prev) < TYPING_TAP_MIN_INTERVAL {
+                    return None;
+                }
+            }
+            self.last_mouse_click = Some(now);
         }
 
         let template = self
@@ -418,5 +441,44 @@ mod tests {
             .prepare_samples(SoundCue::PetMeow, t0 + Duration::from_secs(3))
             .is_none());
         assert_eq!(engine.played_count(), 3);
+    }
+
+    #[test]
+    fn mouse_click_cue_honors_typing_sound_sound_enabled_and_mute_gates() {
+        let mut cfg = AudioConfig {
+            sound_enabled: true,
+            typing_sound_enabled: false,
+            idle_purr_enabled: false,
+            sound_muted: false,
+            sound_volume: 0.75,
+        };
+        let mut engine = AudioEngine::new_headless(cfg);
+        let t0 = Instant::now();
+
+        // Suppressed when typing_sound_enabled == false
+        assert!(engine.prepare_samples(SoundCue::MouseClick, t0).is_none());
+
+        // Audible when typing_sound_enabled && sound_enabled && !sound_muted
+        cfg.typing_sound_enabled = true;
+        engine.set_config(cfg);
+        assert!(engine.prepare_samples(SoundCue::MouseClick, t0).is_some());
+        // Rate-limited within 22ms burst
+        assert!(engine
+            .prepare_samples(SoundCue::MouseClick, t0 + Duration::from_millis(5))
+            .is_none());
+
+        // Suppressed when muted or master sound disabled
+        cfg.sound_muted = true;
+        engine.set_config(cfg);
+        assert!(engine
+            .prepare_samples(SoundCue::MouseClick, t0 + Duration::from_secs(1))
+            .is_none());
+
+        cfg.sound_muted = false;
+        cfg.sound_enabled = false;
+        engine.set_config(cfg);
+        assert!(engine
+            .prepare_samples(SoundCue::MouseClick, t0 + Duration::from_secs(2))
+            .is_none());
     }
 }

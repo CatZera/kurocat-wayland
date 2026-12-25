@@ -11,7 +11,7 @@ pub mod profile;
 pub mod rig;
 pub mod state;
 
-pub use animation::{ClickTarget, PawSide, PetExpression, SpeechBubble};
+pub use animation::{ClickTarget, FloatingKeyBubble, PawSide, PetExpression, SpeechBubble};
 pub use breeds::{
     all_breeds, breed_palette, canonical_breed_id, BreedPalette, BreedPattern, CollarColor, Rgba,
 };
@@ -26,9 +26,11 @@ pub use profile::{
     load_settings_from_path, load_settings_or_default, load_settings_or_default_in,
     normalize_client_uid, normalize_display_id, normalize_menu_height, normalize_menu_width,
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
-    normalize_visit_uid, normalize_visit_uid_input, parse_niri_hide_app_ids, save_settings,
-    save_settings_in, save_settings_to_path, settings_path_in, ProfileError, ProfileSettings,
-    EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_NIRI_HIDE_APP_IDS,
+    normalize_visit_uid, normalize_visit_uid_input, parse_niri_hide_app_ids, sanitize_cat_name_tag,
+    save_settings, save_settings_in, save_settings_to_path, settings_path_in, ProfileError,
+    ProfileSettings, EXTRA_KEY_CAT_NAME_TAGS, EXTRA_KEY_COLLAR_COLOR,
+    EXTRA_KEY_DESK_PERIPHERALS_HIDDEN, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    EXTRA_KEY_NIRI_HIDE_APP_IDS, MAX_CAT_NAME_TAG_CHARS,
 };
 pub use rig::{
     CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D, BODY_SLICES,

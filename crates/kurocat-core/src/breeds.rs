@@ -37,6 +37,9 @@ pub enum CollarColor {
 }
 
 impl CollarColor {
+    /// All selectable official `collarColor` options in UI display order.
+    pub const ALL: [Self; 5] = [Self::None, Self::Red, Self::Blue, Self::Pink, Self::Green];
+
     /// Parse an official `collarColor` setting/wire string (falling back to [`CollarColor::None`]).
     pub fn from_wire_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
