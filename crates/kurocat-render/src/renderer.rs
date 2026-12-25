@@ -1,14 +1,17 @@
-//! `PetRenderer` trait, frame/surface buffers, scene descriptors, and interactive hit zones.
+//! Presentation-capable `PetRenderer` boundary, `SurfacePresenter` target, frame/surface buffers,
+//! scene descriptors, and interactive hit zones (ADR 0007).
 //!
-//! Keeps rendering completely decoupled from Wayland presentation (`wl_shm` / `smithay-client-toolkit`)
-//! per ADR 0003 so Phase 2 can add a `wgpu` 3D backend without altering `kurocat-wayland`.
+//! Decouples CPU **Analytic Hit-Mask** click-through and Wayland shell lifecycle from backing
+//! surface presentation (`tiny-skia` `wl_shm` in 2D, `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 
 use kurocat_core::{GuestPetState, PetState, ProfileSettings};
+use thiserror::Error;
 
 use crate::cat_draw::{
     guest_typing_badge_logical_rect, hit_test_scene, CANONICAL_LOGICAL_HEIGHT,
     CANONICAL_LOGICAL_WIDTH,
 };
+use crate::hit_mask::compute_analytic_hit_mask;
 
 /// Fade-out window (seconds) at the end of a `Guest Typing Feedback` badge pulse.
 pub const GUEST_TYPING_BADGE_FADE_OUT_SECS: f32 = 0.35;
@@ -231,7 +234,7 @@ impl RenderSurface {
     }
 }
 
-/// Complete output of `PetRenderer::render_frame`: physical premultiplied surface + compact logical hit-mask.
+/// Complete output of `PetRenderer::render_frame`: physical premultiplied surface + compact logical **Analytic Hit-Mask**.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedFrame {
     pub surface: RenderSurface,
@@ -638,12 +641,89 @@ pub fn logical_size_from_physical(physical_w: u32, physical_h: u32, scale: f32) 
     (lw, lh)
 }
 
-/// Trait separating procedural 2D (`tiny-skia`) or future 3D (`wgpu`) pet rendering and
-/// pixel-alpha hit-mask extraction from Wayland buffer presentation (ADR 0003).
+/// Opaque unique token identifying a mapped surface instance across [`PetRenderer::present_frame`]
+/// calls until [`PetRenderer::release_surface`] runs on unmap/teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentSurfaceId(pub u64);
+
+/// Physical and logical target dimensions for a single [`PetRenderer::present_frame`] pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresentGeometry {
+    pub surface_id: PresentSurfaceId,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub logical_width: i32,
+    pub logical_height: i32,
+    pub scale: f32,
+}
+
+impl PresentGeometry {
+    /// Derive [`PresentGeometry`] from physical pixel dimensions and fractional `scale`.
+    pub fn from_physical(
+        surface_id: PresentSurfaceId,
+        physical_width: u32,
+        physical_height: u32,
+        scale: f32,
+    ) -> Self {
+        let clean_scale = sanitize_scale(scale);
+        let (logical_width, logical_height) =
+            logical_size_from_physical(physical_width, physical_height, clean_scale);
+        Self {
+            surface_id,
+            physical_width,
+            physical_height,
+            logical_width,
+            logical_height,
+            scale: clean_scale,
+        }
+    }
+}
+
+/// Error returned when presenting a rendered frame onto a [`SurfacePresenter`] fails.
+#[derive(Debug, Error)]
+#[error("surface presentation failed: {0}")]
+pub struct PresentError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
+
+impl PresentError {
+    /// Wrap an arbitrary underlying presentation error.
+    pub fn new<E>(err: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self(Box::new(err))
+    }
+}
+
+/// Surface-side presentation adapter owned by `WaylandShell` (or a headless test harness) per ADR 0007.
+///
+/// Coordinates backing buffer presentation and the single atomic `wl_surface.commit()` after the
+/// shell has staged pending double-buffered surface state (`set_input_region`, `wp_viewport`,
+/// `buffer_scale`, `window_geometry`, and `wl_surface.frame` callback).
+pub trait SurfacePresenter {
+    /// Present a `WL_SHM_FORMAT_ARGB8888` (`[B, G, R, A]` little-endian premultiplied) buffer
+    /// of `physical_w * physical_h * 4` bytes, attach and damage it on the target surface,
+    /// and execute the single atomic surface commit for this frame.
+    fn present_shm_argb8888(
+        &mut self,
+        physical_w: u32,
+        physical_h: u32,
+        fill_argb_le: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), PresentError>;
+}
+
+/// Presentation-capable rendering boundary (ADR 0007) decoupling CPU **Analytic Hit-Mask**
+/// click-through and Wayland shell orchestration from backing surface presentation
+/// (`tiny-skia` `wl_shm` in 2D, direct `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 pub trait PetRenderer {
-    /// Render `scene` at `(physical_w, physical_h)` physical pixels and fractional `scale`,
+    /// Compute the compact, disjoint logical click-through **Analytic Hit-Mask** for `scene`
+    /// inside `(logical_w, logical_h)` purely from analytic geometry (< 10 µs, zero pixel readback).
+    fn hit_mask(&self, scene: &RenderScene, logical_w: i32, logical_h: i32) -> Vec<LogicalRect> {
+        compute_analytic_hit_mask(scene, logical_w, logical_h)
+    }
+
+    /// Render `scene` headlessly at `(physical_w, physical_h)` physical pixels and fractional `scale`,
     /// returning premultiplied RGBA8 pixels on a 100% transparent background along with
-    /// compact logical `wl_surface.set_input_region` hit-mask rectangles.
+    /// compact logical `wl_surface.set_input_region` **Analytic Hit-Mask** rectangles.
     fn render_frame(
         &mut self,
         scene: &RenderScene,
@@ -651,6 +731,36 @@ pub trait PetRenderer {
         physical_h: u32,
         scale: f32,
     ) -> RenderedFrame;
+
+    /// Render and present `scene` onto `presenter` for `geometry`, delegating backing buffer
+    /// attachment and the single atomic surface commit without redundant commits.
+    fn present_frame(
+        &mut self,
+        scene: &RenderScene,
+        geometry: PresentGeometry,
+        presenter: &mut dyn SurfacePresenter,
+    ) -> Result<(), PresentError> {
+        if geometry.physical_width == 0 || geometry.physical_height == 0 {
+            return Ok(());
+        }
+        let frame = self.render_frame(
+            scene,
+            geometry.physical_width,
+            geometry.physical_height,
+            geometry.scale,
+        );
+        presenter.present_shm_argb8888(
+            geometry.physical_width,
+            geometry.physical_height,
+            &mut |dst| {
+                copy_rgba_to_argb8888_le(frame.surface.as_bytes(), dst);
+            },
+        )
+    }
+
+    /// Release any per-surface renderer resources (such as `v0.2.0` `wl_egl_window` / `EGLSurface`)
+    /// strictly before the shell destroys the underlying Wayland surface.
+    fn release_surface(&mut self, _surface_id: PresentSurfaceId) {}
 
     /// Classify a logical pointer coordinate `(logical_x, logical_y)` within `(logical_w, logical_h)`.
     fn hit_test(

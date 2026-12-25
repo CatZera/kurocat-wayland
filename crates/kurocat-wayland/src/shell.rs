@@ -1,7 +1,7 @@
 //! Native Wayland client shell (`smithay-client-toolkit` 0.19) supporting `Overlay Surface`
 //! (`zwlr_layer_surface_v1`), automatic `Graceful Fallback` (`xdg_toplevel`),
-//! `wp_fractional_scale_v1` + `wp_viewporter`, pixel-exact `wl_surface.set_input_region`,
-//! auto-probed `Grab Coordinate Mode` 1:1 dragging, and native `zwp_text_input_v3` inline chat.
+//! `wp_fractional_scale_v1` + `wp_viewporter`, CPU `Analytic Hit-Mask` `wl_surface.set_input_region`,
+//! auto-probed `Grab Coordinate Mode` 1:1 dragging, and native `zwp_text_input_v3` inline chat (ADR 0007).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::SendError;
@@ -14,8 +14,8 @@ use calloop::{
 };
 use kurocat_core::{GrabCoordinateMode, GuestDockMode, OverlayMode, PetState, ProfileSettings};
 use kurocat_render::{
-    copy_rgba_to_argb8888_le, HitZone, InlineChatCompose, LogicalRect, PetRenderer, RenderScene,
-    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
+    HitZone, InlineChatCompose, LogicalRect, PetRenderer, PresentError, PresentGeometry,
+    PresentSurfaceId, RenderScene, SurfacePresenter, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
 };
 use smithay_client_toolkit::{
     activation::{ActivationHandler, ActivationState, RequestData},
@@ -106,6 +106,8 @@ pub enum WaylandError {
     CreatePool(#[from] CreatePoolError),
     #[error("failed to allocate Wayland wl_shm buffer: {0}")]
     CreateBuffer(#[from] CreateBufferError),
+    #[error("failed to present rendered surface frame: {0}")]
+    Present(#[from] PresentError),
     #[error("Wayland protocol dispatch error: {0}")]
     Dispatch(#[from] DispatchError),
     #[error("calloop event loop error: {0}")]
@@ -322,6 +324,229 @@ impl SurfaceRole {
     }
 }
 
+/// Per-surface double-buffered presentation state tracked by `WaylandShell` (ADR 0007).
+#[derive(Debug)]
+struct PresentTrackingState {
+    present_id: PresentSurfaceId,
+    configured: bool,
+    frame_callback_pending: bool,
+    commit_seq: u64,
+    pending_frame_seq: Option<u64>,
+    force_immediate_present: bool,
+    needs_redraw: bool,
+    applied_input_region: Option<Vec<LogicalRect>>,
+}
+
+impl PresentTrackingState {
+    fn new(present_id: PresentSurfaceId) -> Self {
+        Self {
+            present_id,
+            configured: false,
+            frame_callback_pending: false,
+            commit_seq: 1,
+            pending_frame_seq: None,
+            force_immediate_present: true,
+            needs_redraw: true,
+            applied_input_region: None,
+        }
+    }
+}
+
+/// Internal seam combining pending `wl_surface` state staging with [`SurfacePresenter`] backing
+/// so `WaylandShell`'s presentation pass is decoupled from buffer transport and testable headlessly.
+trait WaylandSurfacePresentTarget: SurfacePresenter {
+    fn stage_input_region(&mut self, rects: &[LogicalRect]) -> bool;
+    fn stage_viewport_and_scale(&mut self, logical_w: u32, logical_h: u32);
+    fn stage_window_geometry(&mut self, logical_w: u32, logical_h: u32);
+    fn stage_frame_callback(&mut self);
+}
+
+struct SurfacePresentContext<'a> {
+    scene: &'a RenderScene,
+    visible: bool,
+    logical_width: u32,
+    logical_height: u32,
+    scale_120: u32,
+    is_dragging: bool,
+    inline_chat_active: bool,
+    click_through_locked: bool,
+}
+
+fn coordinate_surface_present(
+    ctx: SurfacePresentContext<'_>,
+    tracking: &mut PresentTrackingState,
+    last_hit_mask: &mut Vec<LogicalRect>,
+    renderer: &mut dyn PetRenderer,
+    target: &mut dyn WaylandSurfacePresentTarget,
+) -> Result<bool, PresentError> {
+    if !ctx.visible
+        || !tracking.configured
+        || !tracking.needs_redraw
+        || (tracking.frame_callback_pending && !tracking.force_immediate_present)
+    {
+        return Ok(false);
+    }
+
+    let logical_w = ctx.logical_width.max(1);
+    let logical_h = ctx.logical_height.max(1);
+    let (phys_w, phys_h) = fractional_physical_size(logical_w, logical_h, ctx.scale_120);
+    let scale = scale_factor_from_120(ctx.scale_120);
+    let geometry = PresentGeometry {
+        surface_id: tracking.present_id,
+        physical_width: phys_w,
+        physical_height: phys_h,
+        logical_width: logical_w as i32,
+        logical_height: logical_h as i32,
+        scale,
+    };
+
+    // 1. CPU Analytic Hit-Mask (< 10 µs, zero pixel readback) -> pending wl_surface.set_input_region
+    let hit_mask = renderer.hit_mask(ctx.scene, geometry.logical_width, geometry.logical_height);
+    let desired_region = effective_input_region(
+        &hit_mask,
+        logical_w,
+        logical_h,
+        ctx.is_dragging,
+        ctx.inline_chat_active,
+        ctx.click_through_locked,
+    );
+    if tracking.applied_input_region.as_deref() != Some(desired_region.as_slice())
+        && target.stage_input_region(&desired_region)
+    {
+        tracking.applied_input_region = Some(desired_region);
+    }
+    *last_hit_mask = hit_mask;
+
+    // 2. Pending fractional viewport destination, buffer scale, window geometry, and frame callback
+    target.stage_viewport_and_scale(logical_w, logical_h);
+    target.stage_window_geometry(logical_w, logical_h);
+
+    tracking.commit_seq = tracking.commit_seq.saturating_add(1);
+    if !tracking.frame_callback_pending {
+        target.stage_frame_callback();
+        tracking.frame_callback_pending = true;
+        tracking.pending_frame_seq = Some(tracking.commit_seq);
+    }
+
+    // 3. Delegate backing buffer presentation + single atomic wl_surface.commit() to PetRenderer
+    renderer.present_frame(ctx.scene, geometry, target)?;
+
+    tracking.needs_redraw = false;
+    tracking.force_immediate_present = false;
+    Ok(true)
+}
+
+fn reap_unmapped_surfaces<S>(
+    unmapped: &mut Vec<S>,
+    renderer: &mut dyn PetRenderer,
+    id_of: impl Fn(&S) -> PresentSurfaceId,
+) {
+    for surface in unmapped.drain(..) {
+        let id = id_of(&surface);
+        renderer.release_surface(id);
+        drop(surface);
+    }
+}
+
+struct ShmWaylandSurfaceAdapter<'a> {
+    compositor: &'a CompositorState,
+    qh: &'a QueueHandle<ShellState>,
+    pool: &'a mut SlotPool,
+    role: &'a SurfaceRole,
+    viewport: Option<&'a WpViewport>,
+    integer_scale: i32,
+    buffers: &'a mut Vec<CachedShmBuffer>,
+}
+
+impl SurfacePresenter for ShmWaylandSurfaceAdapter<'_> {
+    fn present_shm_argb8888(
+        &mut self,
+        physical_w: u32,
+        physical_h: u32,
+        fill_argb_le: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), PresentError> {
+        self.buffers
+            .retain(|b| b.width == physical_w && b.height == physical_h);
+
+        let wl_surface = self.role.wl_surface().clone();
+        if let Some(free_idx) = self
+            .buffers
+            .iter()
+            .position(|b| self.pool.canvas(&b.buffer).is_some())
+        {
+            if let Some(canvas) = self.pool.canvas(&self.buffers[free_idx].buffer) {
+                fill_argb_le(canvas);
+            }
+            let _ = self.buffers[free_idx].buffer.attach_to(&wl_surface);
+        } else {
+            let stride = (physical_w as i32) * 4;
+            let (buffer, canvas) = self
+                .pool
+                .create_buffer(
+                    physical_w as i32,
+                    physical_h as i32,
+                    stride,
+                    wl_shm::Format::Argb8888,
+                )
+                .map_err(PresentError::new)?;
+            fill_argb_le(canvas);
+            let _ = buffer.attach_to(&wl_surface);
+            self.buffers.push(CachedShmBuffer {
+                buffer,
+                width: physical_w,
+                height: physical_h,
+            });
+        }
+
+        if wl_surface.version() >= 4 {
+            wl_surface.damage_buffer(0, 0, physical_w as i32, physical_h as i32);
+        } else {
+            wl_surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+
+        wl_surface.commit();
+        Ok(())
+    }
+}
+
+impl WaylandSurfacePresentTarget for ShmWaylandSurfaceAdapter<'_> {
+    fn stage_input_region(&mut self, rects: &[LogicalRect]) -> bool {
+        let Ok(region) = Region::new(self.compositor) else {
+            return false;
+        };
+        for rect in rects {
+            region.add(rect.x, rect.y, rect.width, rect.height);
+        }
+        self.role
+            .wl_surface()
+            .set_input_region(Some(region.wl_region()));
+        true
+    }
+
+    fn stage_viewport_and_scale(&mut self, logical_w: u32, logical_h: u32) {
+        let wl_surface = self.role.wl_surface();
+        if let Some(vp) = self.viewport {
+            if wl_surface.version() >= 3 {
+                wl_surface.set_buffer_scale(1);
+            }
+            vp.set_destination(logical_w as i32, logical_h as i32);
+        } else if wl_surface.version() >= 3 {
+            wl_surface.set_buffer_scale(self.integer_scale.max(1));
+        }
+    }
+
+    fn stage_window_geometry(&mut self, logical_w: u32, logical_h: u32) {
+        if let SurfaceRole::Toplevel(win) = self.role {
+            win.set_window_geometry(0, 0, logical_w, logical_h);
+        }
+    }
+
+    fn stage_frame_callback(&mut self) {
+        let wl_surface = self.role.wl_surface();
+        wl_surface.frame(self.qh, wl_surface.clone());
+    }
+}
+
 /// Active Wayland protocol objects for a currently mapped surface.
 #[derive(Debug)]
 struct MappedSurface {
@@ -332,13 +557,7 @@ struct MappedSurface {
     preferred_scale_120: Option<u32>,
     /// Integer `wl_output` buffer scale fallback (`>= 1`).
     integer_scale: i32,
-    configured: bool,
-    frame_callback_pending: bool,
-    commit_seq: u64,
-    pending_frame_seq: Option<u64>,
-    force_immediate_present: bool,
-    needs_redraw: bool,
-    applied_input_region: Option<Vec<LogicalRect>>,
+    tracking: PresentTrackingState,
     buffers: Vec<CachedShmBuffer>,
 }
 
@@ -479,6 +698,8 @@ struct ShellState {
 
     main: SurfaceEntry,
     guest: Option<SurfaceEntry>,
+    next_present_surface_id: u64,
+    unmapped_surfaces: Vec<MappedSurface>,
 
     active_drag: Option<ActiveDrag>,
     inline_chat: InlineChatController,
@@ -607,6 +828,9 @@ impl ShellState {
             return;
         };
 
+        let present_id = PresentSurfaceId(self.next_present_surface_id);
+        self.next_present_surface_id = self.next_present_surface_id.saturating_add(1);
+
         if let Some(entry) = self.entry_mut(id) {
             entry.needs_remap = false;
             entry.mapped = Some(MappedSurface {
@@ -615,13 +839,7 @@ impl ShellState {
                 fractional_scale,
                 preferred_scale_120: None,
                 integer_scale: 1,
-                configured: false,
-                frame_callback_pending: false,
-                commit_seq: 1,
-                pending_frame_seq: None,
-                force_immediate_present: true,
-                needs_redraw: true,
-                applied_input_region: None,
+                tracking: PresentTrackingState::new(present_id),
                 buffers: Vec::with_capacity(2),
             });
         }
@@ -655,9 +873,14 @@ impl ShellState {
         if self.active_drag.as_ref().is_some_and(|d| d.surface == id) {
             self.active_drag = None;
         }
-        if let Some(entry) = self.entry_mut(id) {
-            entry.mapped = None;
+        if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.take()) {
+            self.unmapped_surfaces.push(mapped);
         }
+    }
+
+    fn unmap_all_for_shutdown(&mut self) {
+        self.unmap_surface(SurfaceId::VisitGuest);
+        self.unmap_surface(SurfaceId::Main);
     }
 
     /// Update `wl_surface.set_input_region` only when the effective region actually changed.
@@ -682,7 +905,7 @@ impl ShellState {
                 inline_active,
                 click_locked,
             );
-            if mapped.applied_input_region.as_deref() == Some(desired.as_slice()) {
+            if mapped.tracking.applied_input_region.as_deref() == Some(desired.as_slice()) {
                 return false;
             }
             desired
@@ -699,7 +922,7 @@ impl ShellState {
             mapped
                 .wl_surface()
                 .set_input_region(Some(region.wl_region()));
-            mapped.applied_input_region = Some(desired);
+            mapped.tracking.applied_input_region = Some(desired);
             true
         } else {
             false
@@ -839,7 +1062,7 @@ impl ShellState {
         if let Some(mapped) = &entry.mapped {
             if let SurfaceRole::Layer(ls) = &mapped.role {
                 ls.set_margin(clamped.1, 0, 0, clamped.0);
-                if mapped.configured {
+                if mapped.tracking.configured {
                     ls.commit();
                 }
             }
@@ -894,7 +1117,7 @@ impl ShellState {
         if let Some(mapped) = &entry.mapped {
             if let SurfaceRole::Layer(ls) = &mapped.role {
                 ls.set_layer(layer.into());
-                if mapped.configured {
+                if mapped.tracking.configured {
                     ls.commit();
                 }
             }
@@ -960,15 +1183,8 @@ impl ShellState {
         if let Some(entry) = self.entry_mut(id) {
             sync_scene_inline_chat(&mut entry.scene, compose);
             if let Some(mapped) = &mut entry.mapped {
-                mapped.needs_redraw = true;
-            }
-        }
-        let region_changed = self.sync_surface_input_region(id);
-        if region_changed {
-            if let Some(mapped) = self.entry(id).and_then(|e| e.mapped.as_ref()) {
-                if mapped.configured {
-                    mapped.wl_surface().commit();
-                }
+                mapped.tracking.needs_redraw = true;
+                mapped.tracking.force_immediate_present = true;
             }
         }
     }
@@ -988,23 +1204,12 @@ impl ShellState {
 
             self.set_surface_keyboard_interactivity(surface, true);
             self.refresh_surface_inline_chat_scene(surface);
-
-            if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
-                if mapped.configured {
-                    mapped.wl_surface().commit();
-                }
-            }
             self.sync_text_input_for_surface(surface, ChangeCause::Other);
         } else if self.inline_chat.is_active_on(surface) {
             self.inline_chat.close();
             self.text_input.disable();
             self.set_surface_keyboard_interactivity(surface, false);
             self.refresh_surface_inline_chat_scene(surface);
-            if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
-                if mapped.configured {
-                    mapped.wl_surface().commit();
-                }
-            }
             if emit_close_event {
                 self.events
                     .push_back(WaylandEvent::InlineChatClosed { surface });
@@ -1022,7 +1227,7 @@ impl ShellState {
                     if entry.scene != *scene {
                         entry.scene = *scene;
                         if let Some(mapped) = &mut entry.mapped {
-                            mapped.needs_redraw = true;
+                            mapped.tracking.needs_redraw = true;
                         }
                     }
                 }
@@ -1077,7 +1282,7 @@ impl ShellState {
                     if existing.scene != *scene {
                         existing.scene = *scene;
                         if let Some(mapped) = &mut existing.mapped {
-                            mapped.needs_redraw = true;
+                            mapped.tracking.needs_redraw = true;
                         }
                     }
                     existing.visible = true;
@@ -1163,7 +1368,7 @@ impl ShellState {
                 for id in [SurfaceId::Main, SurfaceId::VisitGuest] {
                     if self.sync_surface_input_region(id) {
                         if let Some(mapped) = self.entry(id).and_then(|e| e.mapped.as_ref()) {
-                            if mapped.configured {
+                            if mapped.tracking.configured {
                                 mapped.wl_surface().commit();
                             }
                         }
@@ -1175,7 +1380,7 @@ impl ShellState {
             }
             ShellCommand::RequestRedraw { surface } => {
                 if let Some(mapped) = self.entry_mut(surface).and_then(|e| e.mapped.as_mut()) {
-                    mapped.needs_redraw = true;
+                    mapped.tracking.needs_redraw = true;
                 }
             }
             ShellCommand::Shutdown => {
@@ -1202,9 +1407,9 @@ impl ShellState {
             entry.last_hit_mask.clear();
 
             if let Some(mapped) = &mut entry.mapped {
-                mapped.applied_input_region = None;
-                mapped.needs_redraw = true;
-                mapped.force_immediate_present = true;
+                mapped.tracking.applied_input_region = None;
+                mapped.tracking.needs_redraw = true;
+                mapped.tracking.force_immediate_present = true;
                 match &mapped.role {
                     SurfaceRole::Layer(ls) => {
                         ls.set_size(width, height);
@@ -1224,11 +1429,23 @@ impl ShellState {
         }
     }
 
-    /// Resolve queued left-click taps through `PetRenderer::hit_test` and present any dirty surfaces.
+    /// Reap unmapped surfaces (`PetRenderer::release_surface` strictly before `WlSurface` drop),
+    /// resolve queued left-click taps through `PetRenderer::hit_test`, and present dirty surfaces.
     fn present_dirty_surfaces(
         &mut self,
         renderer: &mut dyn PetRenderer,
     ) -> Result<(), WaylandError> {
+        reap_unmapped_surfaces(&mut self.unmapped_surfaces, renderer, |m| {
+            m.tracking.present_id
+        });
+        if self.should_exit {
+            self.unmap_all_for_shutdown();
+            reap_unmapped_surfaces(&mut self.unmapped_surfaces, renderer, |m| {
+                m.tracking.present_id
+            });
+            return Ok(());
+        }
+
         while let Some(tap) = self.pending_taps.pop_front() {
             if let Some(entry) = self.entry(tap.surface) {
                 let zone = renderer.hit_test(
@@ -1256,40 +1473,12 @@ impl ShellState {
         id: SurfaceId,
         renderer: &mut dyn PetRenderer,
     ) -> Result<(), WaylandError> {
-        let (logical_w, logical_h, scale_120, scene_clone) = {
-            let Some(entry) = self.entry(id) else {
-                return Ok(());
-            };
-            if !entry.visible {
-                return Ok(());
-            }
-            let Some(mapped) = &entry.mapped else {
-                return Ok(());
-            };
-            if !mapped.configured
-                || !mapped.needs_redraw
-                || (mapped.frame_callback_pending && !mapped.force_immediate_present)
-            {
-                return Ok(());
-            }
-            (
-                entry.logical_width.max(1),
-                entry.logical_height.max(1),
-                mapped.effective_scale_120(),
-                entry.scene.clone(),
-            )
-        };
-
-        let (phys_w, phys_h) = fractional_physical_size(logical_w, logical_h, scale_120);
-        let scale_factor = scale_factor_from_120(scale_120);
-        let frame = renderer.render_frame(&scene_clone, phys_w, phys_h, scale_factor);
-
-        if let Some(entry) = self.entry_mut(id) {
-            entry.last_hit_mask = frame.hit_mask;
-        }
-        self.sync_surface_input_region(id);
+        let is_dragging = self.is_dragging_surface(id);
+        let inline_chat_active = self.inline_chat.is_active_on(id);
+        let click_through_locked = self.click_through_locked;
 
         let qh = self.qh.clone();
+        let compositor = &self.compositor;
         let pool = &mut self.pool;
         let entry = match id {
             SurfaceId::Main => &mut self.main,
@@ -1302,67 +1491,35 @@ impl ShellState {
             return Ok(());
         };
 
-        // Drop stale-sized cached SHM buffers so SlotPool reclaims their slots immediately.
-        mapped
-            .buffers
-            .retain(|b| b.width == phys_w && b.height == phys_h);
+        let scale_120 = mapped.effective_scale_120();
+        let ctx = SurfacePresentContext {
+            scene: &entry.scene,
+            visible: entry.visible,
+            logical_width: entry.logical_width,
+            logical_height: entry.logical_height,
+            scale_120,
+            is_dragging,
+            inline_chat_active,
+            click_through_locked,
+        };
 
-        let wl_surface = mapped.wl_surface().clone();
-        if let Some(free_idx) = mapped
-            .buffers
-            .iter()
-            .position(|b| pool.canvas(&b.buffer).is_some())
-        {
-            if let Some(canvas) = pool.canvas(&mapped.buffers[free_idx].buffer) {
-                copy_rgba_to_argb8888_le(frame.surface.as_bytes(), canvas);
-            }
-            let _ = mapped.buffers[free_idx].buffer.attach_to(&wl_surface);
-        } else {
-            let stride = (phys_w as i32) * 4;
-            let (buffer, canvas) = pool.create_buffer(
-                phys_w as i32,
-                phys_h as i32,
-                stride,
-                wl_shm::Format::Argb8888,
-            )?;
-            copy_rgba_to_argb8888_le(frame.surface.as_bytes(), canvas);
-            let _ = buffer.attach_to(&wl_surface);
-            mapped.buffers.push(CachedShmBuffer {
-                buffer,
-                width: phys_w,
-                height: phys_h,
-            });
-        }
+        let mut target = ShmWaylandSurfaceAdapter {
+            compositor,
+            qh: &qh,
+            pool,
+            role: &mapped.role,
+            viewport: mapped.viewport.as_ref(),
+            integer_scale: mapped.integer_scale,
+            buffers: &mut mapped.buffers,
+        };
 
-        if let Some(vp) = &mapped.viewport {
-            if wl_surface.version() >= 3 {
-                wl_surface.set_buffer_scale(1);
-            }
-            vp.set_destination(logical_w as i32, logical_h as i32);
-        } else if wl_surface.version() >= 3 {
-            wl_surface.set_buffer_scale(mapped.integer_scale.max(1));
-        }
-
-        if let SurfaceRole::Toplevel(win) = &mapped.role {
-            win.set_window_geometry(0, 0, logical_w, logical_h);
-        }
-
-        if wl_surface.version() >= 4 {
-            wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
-        } else {
-            wl_surface.damage(0, 0, i32::MAX, i32::MAX);
-        }
-
-        mapped.commit_seq = mapped.commit_seq.saturating_add(1);
-        if !mapped.frame_callback_pending {
-            wl_surface.frame(&qh, wl_surface.clone());
-            mapped.frame_callback_pending = true;
-            mapped.pending_frame_seq = Some(mapped.commit_seq);
-        }
-        mapped.needs_redraw = false;
-        mapped.force_immediate_present = false;
-
-        wl_surface.commit();
+        coordinate_surface_present(
+            ctx,
+            &mut mapped.tracking,
+            &mut entry.last_hit_mask,
+            renderer,
+            &mut target,
+        )?;
         Ok(())
     }
 
@@ -1388,7 +1545,7 @@ impl ShellState {
         if drag.session.crossed_threshold() {
             if self.sync_surface_input_region(surface_id) {
                 if let Some(mapped) = self.entry(surface_id).and_then(|e| e.mapped.as_ref()) {
-                    if mapped.configured {
+                    if mapped.tracking.configured {
                         mapped.wl_surface().commit();
                     }
                 }
@@ -1506,7 +1663,7 @@ impl ShellState {
             self.set_layer_drag_margin(surface_id, target, step.request_compositor_ack);
         } else if region_changed {
             if let Some(mapped) = self.entry(surface_id).and_then(|e| e.mapped.as_ref()) {
-                if mapped.configured {
+                if mapped.tracking.configured {
                     mapped.wl_surface().commit();
                 }
             }
@@ -1520,8 +1677,8 @@ impl ShellState {
             entry.needs_origin_recovery = false;
             if let Some(mapped) = &mut entry.mapped {
                 if let SurfaceRole::Layer(ls) = &mapped.role {
-                    mapped.commit_seq = mapped.commit_seq.saturating_add(1);
-                    committed_seq = Some(mapped.commit_seq);
+                    mapped.tracking.commit_seq = mapped.tracking.commit_seq.saturating_add(1);
+                    committed_seq = Some(mapped.tracking.commit_seq);
                     ls.set_margin(target.1, 0, 0, target.0);
                     ls.commit();
                 }
@@ -1572,11 +1729,6 @@ impl ShellState {
                 self.text_input.disable();
                 self.set_surface_keyboard_interactivity(surface, false);
                 self.refresh_surface_inline_chat_scene(surface);
-                if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
-                    if mapped.configured {
-                        mapped.wl_surface().commit();
-                    }
-                }
                 self.events
                     .push_back(WaylandEvent::InlineChatSubmitted { surface, text });
                 self.events
@@ -1586,11 +1738,6 @@ impl ShellState {
                 self.text_input.disable();
                 self.set_surface_keyboard_interactivity(surface, false);
                 self.refresh_surface_inline_chat_scene(surface);
-                if let Some(mapped) = self.entry(surface).and_then(|e| e.mapped.as_ref()) {
-                    if mapped.configured {
-                        mapped.wl_surface().commit();
-                    }
-                }
                 self.events
                     .push_back(WaylandEvent::InlineChatClosed { surface });
             }
@@ -1614,8 +1761,8 @@ impl CompositorHandler for ShellState {
             if mapped.integer_scale != clean {
                 mapped.integer_scale = clean;
                 if mapped.preferred_scale_120.is_none() || mapped.viewport.is_none() {
-                    mapped.needs_redraw = true;
-                    mapped.force_immediate_present = true;
+                    mapped.tracking.needs_redraw = true;
+                    mapped.tracking.force_immediate_present = true;
                 }
             }
         }
@@ -1642,8 +1789,8 @@ impl CompositorHandler for ShellState {
         };
         let mut frame_seq = None;
         if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.as_mut()) {
-            mapped.frame_callback_pending = false;
-            frame_seq = mapped.pending_frame_seq.take();
+            mapped.tracking.frame_callback_pending = false;
+            frame_seq = mapped.tracking.pending_frame_seq.take();
         }
         if let Some(seq) = frame_seq {
             self.on_drag_compositor_ack(id, seq);
@@ -1730,9 +1877,9 @@ impl LayerShellHandler for ShellState {
                 entry.logical_height = configure.new_size.1;
             }
             if let Some(mapped) = &mut entry.mapped {
-                mapped.configured = true;
-                mapped.needs_redraw = true;
-                mapped.force_immediate_present = true;
+                mapped.tracking.configured = true;
+                mapped.tracking.needs_redraw = true;
+                mapped.tracking.force_immediate_present = true;
             }
         }
     }
@@ -1770,9 +1917,9 @@ impl WindowHandler for ShellState {
                 entry.logical_height = h.get();
             }
             if let Some(mapped) = &mut entry.mapped {
-                mapped.configured = true;
-                mapped.needs_redraw = true;
-                mapped.force_immediate_present = true;
+                mapped.tracking.configured = true;
+                mapped.tracking.needs_redraw = true;
+                mapped.tracking.force_immediate_present = true;
             }
         }
     }
@@ -2026,12 +2173,12 @@ impl PointerHandler for ShellState {
                     {
                         let drag = self.active_drag.take().expect("checked active_drag");
                         if drag.session.crossed_threshold() {
-                            // Restore pixel-exact input region now that drag finished.
+                            // Restore Analytic Hit-Mask input region now that drag finished.
                             if self.sync_surface_input_region(surface_id) {
                                 if let Some(mapped) =
                                     self.entry(surface_id).and_then(|e| e.mapped.as_ref())
                                 {
-                                    if mapped.configured {
+                                    if mapped.tracking.configured {
                                         mapped.wl_surface().commit();
                                     }
                                 }
@@ -2140,8 +2287,8 @@ impl Dispatch<WpFractionalScaleV1, SurfaceId> for ShellState {
             if let Some(mapped) = state.entry_mut(*surface_id).and_then(|e| e.mapped.as_mut()) {
                 if mapped.preferred_scale_120 != Some(clean) {
                     mapped.preferred_scale_120 = Some(clean);
-                    mapped.needs_redraw = true;
-                    mapped.force_immediate_present = true;
+                    mapped.tracking.needs_redraw = true;
+                    mapped.tracking.force_immediate_present = true;
                 }
             }
         }
@@ -2375,6 +2522,8 @@ impl WaylandShell {
                 mapped: None,
             },
             guest: None,
+            next_present_surface_id: 1,
+            unmapped_surfaces: Vec::new(),
             active_drag: None,
             inline_chat: InlineChatController::new(),
             pending_taps: VecDeque::new(),
@@ -2753,5 +2902,313 @@ mod tests {
             Some(GrabCoordinateMode::LiveSurfaceOrigin)
         );
         assert_eq!(mode, GrabCoordinateMode::LiveSurfaceOrigin);
+    }
+
+    #[derive(Default)]
+    struct MockWaylandPresentTarget {
+        ops: Vec<&'static str>,
+        commit_count: usize,
+        shm_present_count: usize,
+        last_input_region: Vec<LogicalRect>,
+        last_viewport: Option<(u32, u32)>,
+        last_buffer_size: Option<(u32, u32)>,
+        argb_bytes: Vec<u8>,
+    }
+
+    impl SurfacePresenter for MockWaylandPresentTarget {
+        fn present_shm_argb8888(
+            &mut self,
+            physical_w: u32,
+            physical_h: u32,
+            fill_argb_le: &mut dyn FnMut(&mut [u8]),
+        ) -> Result<(), PresentError> {
+            self.ops.push("present_shm_commit");
+            let len = (physical_w as usize) * (physical_h as usize) * 4;
+            self.argb_bytes.resize(len, 0);
+            fill_argb_le(&mut self.argb_bytes);
+            self.last_buffer_size = Some((physical_w, physical_h));
+            self.shm_present_count += 1;
+            self.commit_count += 1;
+            Ok(())
+        }
+    }
+
+    impl WaylandSurfacePresentTarget for MockWaylandPresentTarget {
+        fn stage_input_region(&mut self, rects: &[LogicalRect]) -> bool {
+            self.ops.push("stage_input_region");
+            self.last_input_region = rects.to_vec();
+            true
+        }
+
+        fn stage_viewport_and_scale(&mut self, logical_w: u32, logical_h: u32) {
+            self.ops.push("stage_viewport_and_scale");
+            self.last_viewport = Some((logical_w, logical_h));
+        }
+
+        fn stage_window_geometry(&mut self, _logical_w: u32, _logical_h: u32) {
+            self.ops.push("stage_window_geometry");
+        }
+
+        fn stage_frame_callback(&mut self) {
+            self.ops.push("stage_frame_callback");
+        }
+    }
+
+    #[test]
+    fn presentation_coordinator_stages_analytic_hit_mask_and_commits_once_without_redundancy() {
+        use kurocat_render::TinySkia2dRenderer;
+
+        let mut renderer = TinySkia2dRenderer::new_headless_empty();
+        let mut target = MockWaylandPresentTarget::default();
+        let mut tracking = PresentTrackingState::new(PresentSurfaceId(1));
+        tracking.configured = true;
+        let mut last_hit_mask = Vec::new();
+
+        let mut pet = PetState::new("black");
+        let scene1 = RenderScene::main(pet.clone());
+
+        // 1. Initial dirty frame at Niri 2.6667x (scale_120 = 320 -> 840x880 physical, 315x330 logical)
+        let presented = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &scene1,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 320,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut tracking,
+            &mut last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("present frame 1");
+
+        assert!(presented);
+        assert_eq!(target.commit_count, 1, "must commit strictly once");
+        assert_eq!(target.shm_present_count, 1);
+        assert_eq!(target.last_viewport, Some((315, 330)));
+        assert_eq!(target.last_buffer_size, Some((840, 880)));
+        assert!(!last_hit_mask.is_empty());
+        assert_eq!(target.last_input_region, last_hit_mask);
+        // All pending surface state must be staged strictly BEFORE the single buffer commit
+        assert_eq!(
+            target.ops,
+            vec![
+                "stage_input_region",
+                "stage_viewport_and_scale",
+                "stage_window_geometry",
+                "stage_frame_callback",
+                "present_shm_commit",
+            ]
+        );
+        assert!(!tracking.needs_redraw);
+        assert!(tracking.frame_callback_pending);
+
+        // 2. Clean pass (!needs_redraw) -> 0 renders, 0 commits
+        target.ops.clear();
+        let clean_pass = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &scene1,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 320,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut tracking,
+            &mut last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("clean pass");
+        assert!(!clean_pass);
+        assert_eq!(target.commit_count, 1);
+        assert!(target.ops.is_empty());
+
+        // 3. Dirty while frame callback still pending (without force_immediate_present) -> throttled (0 commits)
+        tracking.needs_redraw = true;
+        let throttled_pass = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &scene1,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 320,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut tracking,
+            &mut last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("throttled pass");
+        assert!(!throttled_pass);
+        assert_eq!(target.commit_count, 1);
+
+        // 4. Frame callback completes; eye blink updates interior pixels without changing silhouette hit-mask
+        tracking.frame_callback_pending = false;
+        pet.trigger_blink();
+        let scene2 = RenderScene::main(pet);
+        target.ops.clear();
+
+        let presented2 = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &scene2,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 320,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut tracking,
+            &mut last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("present frame 2");
+        assert!(presented2);
+        assert_eq!(target.commit_count, 2, "second frame commits strictly once");
+        assert!(
+            !target.ops.contains(&"stage_input_region"),
+            "unchanged analytic hit-mask must not re-stage wl_region"
+        );
+    }
+
+    #[test]
+    fn presentation_coordinator_supports_direct_swap_renderer_with_single_commit_and_unmap_release_ordering(
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let shared_log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let swap_commits: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+
+        // Simulates a v0.2.0 `glow` + `wayland-egl` renderer whose `eglSwapBuffers` commits directly
+        // without calling `SurfacePresenter::present_shm_argb8888`.
+        struct DirectSwapMockRenderer {
+            log: Rc<RefCell<Vec<String>>>,
+            swap_commits: Rc<RefCell<usize>>,
+        }
+
+        impl PetRenderer for DirectSwapMockRenderer {
+            fn render_frame(
+                &mut self,
+                scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> kurocat_render::RenderedFrame {
+                let (lw, lh) =
+                    kurocat_render::logical_size_from_physical(physical_w, physical_h, scale);
+                kurocat_render::RenderedFrame {
+                    surface: kurocat_render::RenderSurface::new(physical_w, physical_h),
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                    hit_mask: self.hit_mask(scene, lw, lh),
+                }
+            }
+
+            fn present_frame(
+                &mut self,
+                _scene: &RenderScene,
+                geometry: PresentGeometry,
+                _presenter: &mut dyn SurfacePresenter,
+            ) -> Result<(), PresentError> {
+                self.log
+                    .borrow_mut()
+                    .push(format!("direct_egl_swap:{}", geometry.surface_id.0));
+                *self.swap_commits.borrow_mut() += 1;
+                Ok(())
+            }
+
+            fn release_surface(&mut self, surface_id: PresentSurfaceId) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("release_surface:{}", surface_id.0));
+            }
+        }
+
+        struct DropRecordingMappedSurface {
+            id: PresentSurfaceId,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for DropRecordingMappedSurface {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("drop_wl_surface:{}", self.id.0));
+            }
+        }
+
+        let mut renderer = DirectSwapMockRenderer {
+            log: Rc::clone(&shared_log),
+            swap_commits: Rc::clone(&swap_commits),
+        };
+        let mut target = MockWaylandPresentTarget::default();
+        let mut tracking = PresentTrackingState::new(PresentSurfaceId(7));
+        tracking.configured = true;
+        let mut last_hit_mask = Vec::new();
+        let scene = RenderScene::guest(GuestPetState::new("KC-7K9M3P2", "糯米", "calico", true));
+
+        let presented = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &scene,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 240,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut tracking,
+            &mut last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("direct swap present");
+
+        assert!(presented);
+        assert_eq!(
+            target.shm_present_count, 0,
+            "direct 3D swap must not allocate or touch wl_shm"
+        );
+        assert_eq!(
+            target.commit_count, 0,
+            "shell target must not emit a redundant wl_surface.commit() around direct swap"
+        );
+        assert_eq!(
+            *swap_commits.borrow(),
+            1,
+            "direct swapchain commits strictly once"
+        );
+        assert!(!target.last_input_region.is_empty());
+
+        // Verify strict unmap destruction ordering: PetRenderer::release_surface runs BEFORE WlSurface drops!
+        shared_log.borrow_mut().clear();
+        let mut unmapped = vec![DropRecordingMappedSurface {
+            id: PresentSurfaceId(7),
+            log: Rc::clone(&shared_log),
+        }];
+        reap_unmapped_surfaces(&mut unmapped, &mut renderer, |s| s.id);
+        assert!(unmapped.is_empty());
+        assert_eq!(
+            *shared_log.borrow(),
+            vec![
+                "release_surface:7".to_string(),
+                "drop_wl_surface:7".to_string()
+            ]
+        );
     }
 }

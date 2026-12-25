@@ -1,4 +1,5 @@
-//! `PetRenderer` trait, procedural 2D `tiny-skia` rendering, and pixel-alpha hit-mask generation.
+//! Presentation-capable `PetRenderer` boundary, procedural 2D `tiny-skia` rendering,
+//! and CPU `Analytic Hit-Mask` generation (ADR 0007).
 
 pub mod cat_draw;
 pub mod hit_mask;
@@ -10,14 +11,15 @@ pub use cat_draw::{
     DesignRect, CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH, TYPING_BADGE_DESIGN_RECT,
 };
 pub use hit_mask::{
-    compute_default_hit_mask, decompose_alpha_hit_mask, DEFAULT_HIT_ALPHA_THRESHOLD,
+    compute_analytic_hit_mask, compute_analytic_hit_mask_tiled, DEFAULT_HIT_ALPHA_THRESHOLD,
     DEFAULT_HIT_TILE_LOGICAL_PX,
 };
 pub use renderer::{
     copy_rgba_to_argb8888_le, logical_size_from_physical, rgba_to_argb8888_le,
     rgba_to_argb8888_le_in_place, sanitize_scale, GuestPetScene, GuestTypingExt, HitZone,
-    InlineChatCompose, LogicalRect, MainPetScene, PetRenderer, RenderScene, RenderSurface,
-    RenderedFrame, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, GUEST_TYPING_BADGE_FADE_OUT_SECS,
+    InlineChatCompose, LogicalRect, MainPetScene, PetRenderer, PresentError, PresentGeometry,
+    PresentSurfaceId, RenderScene, RenderSurface, RenderedFrame, SurfacePresenter,
+    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, GUEST_TYPING_BADGE_FADE_OUT_SECS,
 };
 pub use skia2d::TinySkia2dRenderer;
 pub use text::TextEngine;
@@ -452,5 +454,173 @@ mod tests {
         );
         assert_ne!(plain_frame.surface.pixels, preedit_frame.surface.pixels);
         assert_transparent_corners_and_premultiplied(&preedit_frame.surface);
+    }
+
+    #[test]
+    fn analytic_hit_mask_matches_rendered_visible_geometry_without_pixel_readback() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let mut main_pet = PetState::new("calico");
+        main_pet.on_key_down("KeyJ", Some(PawSide::Right));
+        main_pet.set_cursor_target(0.15, 0.85);
+        main_pet.trigger_nose_click();
+        main_pet.trigger_tail_click();
+        main_pet.show_default_bubble("Hello KuroCat 🐾");
+        main_pet.tick(0.05);
+        let main_scene = RenderScene::Main(MainPetScene::new(main_pet).with_name_tag("三花"));
+
+        let mut guest_pet = GuestPetState::new("KC-7K9M3P2", "糯米团子", "ragdoll", true);
+        guest_pet.set_prop(CompanionProp::Cafe);
+        guest_pet.on_remote_key_pulse();
+        guest_pet.show_default_chat_bubble("来喝拿铁啦！");
+        let guest_scene = RenderScene::Guest(GuestPetScene::new(guest_pet));
+
+        let mut scenes = vec![
+            main_scene.clone(),
+            RenderScene::Main(
+                MainPetScene::new(PetState::new("siamese"))
+                    .with_trackpad_enabled(true)
+                    .with_inline_chat(InlineChatCompose::new("今晚串门！", 12)),
+            ),
+            guest_scene,
+        ];
+        for prop in [
+            CompanionProp::Pure,
+            CompanionProp::Cushion,
+            CompanionProp::Keyboard,
+            CompanionProp::Book,
+            CompanionProp::Scratcher,
+        ] {
+            let mut g = GuestPetState::new("KC-8M4P2Q9", "好友", "tuxedo", true);
+            g.set_prop(prop);
+            scenes.push(RenderScene::guest(g));
+        }
+
+        for scene in &scenes {
+            for (pw, ph, scale) in [
+                (315_u32, 330_u32, 1.0_f32),
+                (630, 660, 2.0),
+                (840, 880, 2.6667),
+            ] {
+                let (lw, lh) = logical_size_from_physical(pw, ph, scale);
+                let analytic_mask = renderer.hit_mask(scene, lw, lh);
+                let frame = renderer.render_frame(scene, pw, ph, scale);
+
+                assert_eq!(frame.hit_mask, analytic_mask);
+                assert_transparent_corners_and_premultiplied(&frame.surface);
+                assert_compact_valid_hit_mask(&frame);
+
+                // Total mask area must tightly hug the cat/desk silhouette (< 58% of logical canvas)
+                let mask_area: i64 = analytic_mask.iter().map(LogicalRect::area).sum();
+                let canvas_area = i64::from(lw) * i64::from(lh);
+                assert!(
+                    mask_area * 100 <= canvas_area * 58,
+                    "expected tight silhouette hit-mask (<= 58% of canvas), got {mask_area}/{canvas_area}"
+                );
+
+                // Every visible rendered pixel (alpha >= DEFAULT_HIT_ALPHA_THRESHOLD) must map
+                // into the analytic hit-mask (>= 98.5% recall across anti-aliased fringes).
+                let mut visible_px = 0_usize;
+                let mut covered_px = 0_usize;
+                for py in 0..ph {
+                    let ly = (((py as f32 + 0.5) / scale).floor() as i32).clamp(0, lh - 1);
+                    for px in 0..pw {
+                        if frame.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                            visible_px += 1;
+                            let lx = (((px as f32 + 0.5) / scale).floor() as i32).clamp(0, lw - 1);
+                            if analytic_mask.iter().any(|r| r.contains(lx, ly)) {
+                                covered_px += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(visible_px > 5_000);
+                let recall = (covered_px as f64) / (visible_px as f64);
+                assert!(
+                    recall >= 0.985,
+                    "expected analytic hit-mask to cover >= 98.5% of rendered visible pixels at scale {scale}, got {:.4} ({covered_px}/{visible_px})",
+                    recall
+                );
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingShmPresenter {
+        commit_count: usize,
+        last_width: u32,
+        last_height: u32,
+        argb_bytes: Vec<u8>,
+    }
+
+    impl SurfacePresenter for RecordingShmPresenter {
+        fn present_shm_argb8888(
+            &mut self,
+            physical_w: u32,
+            physical_h: u32,
+            fill_argb_le: &mut dyn FnMut(&mut [u8]),
+        ) -> Result<(), PresentError> {
+            let byte_len = (physical_w as usize) * (physical_h as usize) * 4;
+            // Fill with non-zero sentinel bytes first to prove the renderer clears transparent regions
+            self.argb_bytes.clear();
+            self.argb_bytes.resize(byte_len, 0xCC);
+            fill_argb_le(&mut self.argb_bytes);
+            self.last_width = physical_w;
+            self.last_height = physical_h;
+            self.commit_count += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pet_renderer_present_frame_commits_once_per_frame_with_exact_argb8888_pixels() {
+        let mut renderer = TinySkia2dRenderer::new();
+        let mut presenter = RecordingShmPresenter::default();
+        let surf_id = PresentSurfaceId(1);
+
+        let mut pet = PetState::new("ragdoll");
+        pet.on_key_down("KeyF", Some(PawSide::Left));
+        let scene = RenderScene::Main(MainPetScene::new(pet.clone()).with_name_tag("布偶"));
+
+        // Degenerate 0x0 geometry must not commit
+        let zero_geom = PresentGeometry::from_physical(surf_id, 0, 0, 1.0);
+        renderer
+            .present_frame(&scene, zero_geom, &mut presenter)
+            .expect("zero present");
+        assert_eq!(presenter.commit_count, 0);
+
+        // Present across 1.0x, 2.0x, 2.6667x, and back to 1.0x (verifying scratch pixmap reuse & resize)
+        for (idx, (pw, ph, scale)) in [
+            (315_u32, 330_u32, 1.0_f32),
+            (315, 330, 1.0),
+            (630, 660, 2.0),
+            (840, 880, 2.6667),
+            (315, 330, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pet.tick(0.05);
+            let live_scene =
+                RenderScene::Main(MainPetScene::new(pet.clone()).with_name_tag("布偶"));
+            let geom = PresentGeometry::from_physical(surf_id, pw, ph, scale);
+            let before_commits = presenter.commit_count;
+
+            renderer
+                .present_frame(&live_scene, geom, &mut presenter)
+                .expect("present_frame");
+
+            assert_eq!(
+                presenter.commit_count,
+                before_commits + 1,
+                "expected single commit at step {idx}"
+            );
+            assert_eq!((presenter.last_width, presenter.last_height), (pw, ph));
+
+            let reference = renderer.render_frame(&live_scene, pw, ph, scale);
+            assert_eq!(presenter.argb_bytes, reference.surface.to_argb8888_le());
+        }
+
+        renderer.release_surface(surf_id);
     }
 }
