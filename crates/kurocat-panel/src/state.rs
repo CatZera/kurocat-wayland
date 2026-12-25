@@ -9,9 +9,9 @@ use kurocat_core::ipc::{
     DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitSessionPhase,
 };
 use kurocat_core::profile::{
-    normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
-    normalize_sound_volume, normalize_visit_uid, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
-    MENU_WIDTH_MIN,
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
+    normalize_scale, normalize_sound_volume, normalize_visit_uid, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN,
+    MENU_WIDTH_MAX, MENU_WIDTH_MIN,
 };
 use kurocat_core::state::GuestDockMode;
 
@@ -69,6 +69,38 @@ pub fn initial_panel_size(snapshot: &DaemonSnapshot) -> (f64, f64) {
 #[inline]
 pub fn normalize_friend_uid_input(raw: &str) -> Option<String> {
     normalize_visit_uid(raw)
+}
+
+/// Format an output scale factor compactly for UI labels (e.g. `1.0` -> `"1x"`, `1.5` -> `"1.5x"`, `2.6667` -> `"2.67x"`).
+pub fn format_output_scale(scale: f64) -> String {
+    if !scale.is_finite() || scale <= 0.0 {
+        return "1x".to_string();
+    }
+    let rounded2 = (scale * 100.0).round() / 100.0;
+    if (rounded2 - rounded2.round()).abs() < 0.005 {
+        format!("{:.0}x", rounded2.round())
+    } else if ((rounded2 * 10.0) - (rounded2 * 10.0).round()).abs() < 0.005 {
+        format!("{:.1}x", rounded2)
+    } else {
+        format!("{:.2}x", rounded2)
+    }
+}
+
+/// Monitor selector option projected from [`DaemonSnapshot`] for `Output Affinity` selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorOption {
+    /// Target `displayId` (`None` for `Auto (Follow Focused)`, `Some(name)` for a connector).
+    pub display_id: Option<String>,
+    /// Optional monitor description / make & model.
+    pub description: Option<String>,
+    /// Whether this option matches the user's persisted `ProfileSettings::display_id`.
+    pub selected: bool,
+    /// `true` when this represents a saved `displayId` that is currently disconnected.
+    pub offline: bool,
+    /// Logical `(width, height)` when connected.
+    pub logical_size: Option<(u32, u32)>,
+    /// Effective scale factor when connected.
+    pub scale: Option<f64>,
 }
 
 /// Top-level utility panel tab.
@@ -175,6 +207,7 @@ pub enum PanelMessage {
     ToggleTheme,
 
     // Settings tab controls
+    SelectOutputAffinity(Option<String>),
     SelectBreed(String),
     ScaleChanged(f32),
     OpacityChanged(f32),
@@ -313,6 +346,75 @@ impl PanelModel {
             || self.snapshot.visit.active_guest_uid.is_some()
     }
 
+    /// Project the live `Output Affinity` monitor selector choices (`Auto` + connected outputs
+    /// + saved offline `displayId` if currently disconnected).
+    pub fn monitor_options(&self) -> Vec<MonitorOption> {
+        let saved = normalize_display_id(self.snapshot.settings.display_id.as_deref());
+        let mut options = Vec::with_capacity(self.snapshot.connected_outputs.len() + 2);
+        options.push(MonitorOption {
+            display_id: None,
+            description: None,
+            selected: saved.is_none(),
+            offline: false,
+            logical_size: None,
+            scale: None,
+        });
+
+        for out in &self.snapshot.connected_outputs {
+            options.push(MonitorOption {
+                display_id: Some(out.name.clone()),
+                description: out.description.clone(),
+                selected: saved.as_deref() == Some(out.name.as_str()),
+                offline: false,
+                logical_size: Some((out.logical_width, out.logical_height)),
+                scale: Some(out.scale),
+            });
+        }
+
+        if let Some(saved_name) = saved {
+            if !self
+                .snapshot
+                .connected_outputs
+                .iter()
+                .any(|out| out.name == saved_name)
+            {
+                options.push(MonitorOption {
+                    display_id: Some(saved_name),
+                    description: None,
+                    selected: true,
+                    offline: true,
+                    logical_size: None,
+                    scale: None,
+                });
+            }
+        }
+
+        options
+    }
+
+    /// Warning text displayed inside the Monitor card when the user's saved `displayId` is offline.
+    pub fn offline_output_notice(&self) -> Option<String> {
+        if !self.snapshot.is_saved_output_offline() {
+            return None;
+        }
+        let saved = normalize_display_id(self.snapshot.settings.display_id.as_deref())?;
+        if let Some(active) = self
+            .snapshot
+            .active_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(format!(
+                "已绑定的显示器 {saved} 当前未连接，正临时显示在 {active}；重新接入后将自动迁回 · Saved output {saved} is offline (temporarily on {active}); will return on reconnect."
+            ))
+        } else {
+            Some(format!(
+                "已绑定的显示器 {saved} 当前未连接；重新接入后将自动迁回 · Saved output {saved} is offline; will return automatically on reconnect."
+            ))
+        }
+    }
+
     /// Build status banners for the Settings tab (**Graceful Fallback**, `evdev` permission denied,
     /// daemon disconnect, and custom daemon status notices).
     pub fn settings_status_banners(&self) -> Vec<StatusBanner> {
@@ -437,6 +539,19 @@ impl PanelModel {
 
             PanelMessage::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggled();
+            }
+
+            PanelMessage::SelectOutputAffinity(display_id) => {
+                let normalized = normalize_display_id(display_id.as_deref());
+                if self.snapshot.settings.display_id != normalized {
+                    self.snapshot.settings.display_id = normalized.clone();
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetOutputAffinity {
+                            display_id: normalized,
+                        }),
+                    );
+                }
             }
 
             PanelMessage::SelectBreed(breed_id) => {
@@ -1289,5 +1404,95 @@ mod tests {
                 PanelCommand::VisitLeave
             ))]
         );
+    }
+
+    #[test]
+    fn monitor_selector_projects_auto_connected_and_offline_outputs_and_emits_affinity_commands() {
+        use kurocat_core::ipc::ConnectedOutput;
+
+        let snap = DaemonSnapshot {
+            connected_outputs: vec![
+                ConnectedOutput {
+                    name: "eDP-1".to_string(),
+                    description: Some("Built-in".to_string()),
+                    logical_width: 1440,
+                    logical_height: 900,
+                    scale: 2.6667,
+                },
+                ConnectedOutput {
+                    name: "DP-2".to_string(),
+                    description: Some("External 4K".to_string()),
+                    logical_width: 2560,
+                    logical_height: 1440,
+                    scale: 1.5,
+                },
+            ],
+            active_output: Some("eDP-1".to_string()),
+            ..Default::default()
+        };
+
+        let mut model = PanelModel::from_snapshot(snap);
+
+        // 1. Default Auto (displayId: None) -> Auto selected, 2 connected outputs, no offline warning
+        let opts0 = model.monitor_options();
+        assert_eq!(opts0.len(), 3);
+        assert_eq!(opts0[0].display_id, None);
+        assert!(opts0[0].selected);
+        assert!(!opts0[0].offline);
+        assert_eq!(opts0[1].display_id.as_deref(), Some("eDP-1"));
+        assert!(!opts0[1].selected);
+        assert_eq!(opts0[2].display_id.as_deref(), Some("DP-2"));
+        assert!(!opts0[2].selected);
+        assert!(model.offline_output_notice().is_none());
+
+        // 2. User selects DP-2 -> emits SetOutputAffinity { display_id: Some("DP-2") }
+        let pin_fx = model.update(PanelMessage::SelectOutputAffinity(Some("DP-2".to_string())));
+        assert_eq!(model.snapshot.settings.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(
+            pin_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetOutputAffinity {
+                    display_id: Some("DP-2".to_string()),
+                }
+            ))]
+        );
+        let opts1 = model.monitor_options();
+        assert!(opts1[2].selected);
+        assert!(!opts1[2].offline);
+
+        // 3. Hot-unplug snapshot arrives: DP-2 gone, active_output temporarily fell back to eDP-1,
+        //    saved displayId preserved -> DP-2 appears as selected+offline with clear notice!
+        let mut unplugged_snap = model.snapshot.clone();
+        unplugged_snap
+            .connected_outputs
+            .retain(|o| o.name != "DP-2");
+        unplugged_snap.active_output = Some("eDP-1".to_string());
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(unplugged_snap)));
+
+        let opts_offline = model.monitor_options();
+        assert_eq!(opts_offline.len(), 3); // Auto + eDP-1 + DP-2 (offline)
+        assert_eq!(opts_offline[2].display_id.as_deref(), Some("DP-2"));
+        assert!(opts_offline[2].selected);
+        assert!(opts_offline[2].offline);
+        let notice = model.offline_output_notice().expect("offline notice shown");
+        assert!(notice.contains("DP-2"));
+        assert!(notice.contains("eDP-1"));
+
+        // 4. Selecting Auto clears displayId and removes the offline entry & warning
+        let auto_fx = model.update(PanelMessage::SelectOutputAffinity(None));
+        assert_eq!(model.snapshot.settings.display_id, None);
+        assert_eq!(
+            auto_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetOutputAffinity { display_id: None }
+            ))]
+        );
+        assert!(model.offline_output_notice().is_none());
+        assert_eq!(model.monitor_options().len(), 2);
+
+        assert_eq!(format_output_scale(1.0), "1x");
+        assert_eq!(format_output_scale(1.5), "1.5x");
+        assert_eq!(format_output_scale(1.25), "1.25x");
+        assert_eq!(format_output_scale(2.6667), "2.67x");
     }
 }

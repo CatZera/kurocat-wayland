@@ -21,9 +21,9 @@ pub use ipc::{
     PanelIpcSender, PanelIpcServer, PanelToDaemon, EXTRA_KEY_VISIT_DOOR_POLICY, MAX_IPC_LINE_BYTES,
 };
 pub use state::{
-    clamp_panel_size, initial_panel_size, normalize_friend_uid_input, BannerTone, PanelEffect,
-    PanelMessage, PanelModel, PanelTab, PanelThemeMode, StatusBanner, StatusBannerKind,
-    COMPACT_LAYOUT_WIDTH_PX, DEFAULT_PANEL_HEIGHT, DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS,
-    PANEL_DOCK_MODES, RESIZE_PERSIST_THRESHOLD_PX,
+    clamp_panel_size, format_output_scale, initial_panel_size, normalize_friend_uid_input,
+    BannerTone, MonitorOption, PanelEffect, PanelMessage, PanelModel, PanelTab, PanelThemeMode,
+    StatusBanner, StatusBannerKind, COMPACT_LAYOUT_WIDTH_PX, DEFAULT_PANEL_HEIGHT,
+    DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS, PANEL_DOCK_MODES, RESIZE_PERSIST_THRESHOLD_PX,
 };
 pub use ui::{render_panel, run_panel_process, PanelError};

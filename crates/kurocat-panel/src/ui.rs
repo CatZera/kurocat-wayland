@@ -16,7 +16,7 @@ use iced::{
 };
 use kurocat_core::breeds::{all_breeds, BreedPalette};
 use kurocat_core::ipc::{
-    PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
+    OverlayMode, PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
 };
 use kurocat_core::profile::{
     MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN,
@@ -31,8 +31,8 @@ use crate::ipc::{
     PanelIpcSender,
 };
 use crate::state::{
-    initial_panel_size, BannerTone, PanelEffect, PanelMessage, PanelModel, PanelTab,
-    PanelThemeMode, StatusBanner, PANEL_DOCK_MODES,
+    format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
+    PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_DOCK_MODES,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -629,6 +629,9 @@ fn render_settings_tab(
         .width(Length::Fill)
         .into(),
     ));
+
+    // 3b. Monitor Selector Card (`Output Affinity` — ADR 0009)
+    sections.push(render_monitor_card(model, pal, compact));
 
     // 4. Window, Keyboard & Hotkeys Card
     let active_pause_hk = if s.pause_hotkey.trim().is_empty() {
@@ -1291,6 +1294,121 @@ fn friend_display_label(friend: &VisitFriendSummary) -> String {
     } else {
         nick.to_string()
     }
+}
+
+fn render_monitor_card(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let mut heading_row = row![section_heading("显示器绑定 · Monitor", pal)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    if let Some(active) = model
+        .snapshot
+        .active_output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let active_badge = if compact {
+            active.to_string()
+        } else {
+            format!("当前 · Active: {active}")
+        };
+        heading_row = heading_row
+            .push(space::horizontal())
+            .push(badge_pill(active_badge, pal));
+    }
+
+    let monitor_chips: Vec<Element<'_, PanelMessage>> = model
+        .monitor_options()
+        .into_iter()
+        .map(|opt| render_monitor_chip(opt, pal, compact))
+        .collect();
+
+    let mut col = column![heading_row, row(monitor_chips).spacing(6).wrap()]
+        .spacing(8)
+        .width(Length::Fill);
+
+    if let Some(offline_notice) = model.offline_output_notice() {
+        col = col.push(
+            container(text(offline_notice).size(11).color(pal.warning_fg))
+                .width(Length::Fill)
+                .padding([7, 9])
+                .style(move |_theme| tinted_banner_style(pal.warning_bg, pal.warning_border)),
+        );
+    }
+
+    if model.snapshot.overlay_mode == OverlayMode::GracefulFallback {
+        col = col.push(
+            text(
+                "当前为 xdg_toplevel 兼容窗口模式，屏幕位置由合成器管理（displayId 偏好仍会保存）",
+            )
+            .size(11)
+            .color(pal.text_secondary),
+        );
+    }
+
+    card_box(pal, col.into())
+}
+
+fn render_monitor_chip<'a>(
+    opt: MonitorOption,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let label = match &opt.display_id {
+        None => {
+            if compact {
+                "自动 Auto".to_string()
+            } else {
+                "自动 (跟随焦点) · Auto (Follow Focused)".to_string()
+            }
+        }
+        Some(name) if opt.offline => {
+            if compact {
+                format!("⚠ {name} (离线)")
+            } else {
+                format!("⚠ {name} (未连接 · Offline)")
+            }
+        }
+        Some(name) => match (opt.logical_size, opt.scale) {
+            (Some((w, h)), Some(scale)) => {
+                if compact {
+                    format!("{name} ({w}×{h})")
+                } else {
+                    format!("{name} ({w}×{h} · {})", format_output_scale(scale))
+                }
+            }
+            _ => name.clone(),
+        },
+    };
+
+    let selected = opt.selected;
+    let offline = opt.offline;
+    button(text(label).size(12))
+        .padding([6, 10])
+        .on_press(PanelMessage::SelectOutputAffinity(opt.display_id))
+        .style(move |_theme, status| {
+            if offline && selected {
+                button::Style {
+                    background: Some(Background::Color(pal.warning_bg)),
+                    text_color: pal.warning_fg,
+                    border: Border {
+                        color: pal.warning_border,
+                        width: 1.2,
+                        radius: 8.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            } else {
+                pill_button_style(pal, selected, status)
+            }
+        })
+        .into()
 }
 
 fn render_breed_chip<'a>(

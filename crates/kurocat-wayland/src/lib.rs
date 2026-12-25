@@ -2,6 +2,7 @@
 //! `wp_fractional_scale_v1`, `zwp_text_input_v3`, and auto-probed `Grab Coordinate Mode` dragging.
 
 pub mod geometry;
+pub mod output;
 pub mod shell;
 pub mod text_input;
 
@@ -16,6 +17,10 @@ pub use geometry::{
     DRAG_THRESHOLD_LOGICAL_PX, EDGE_DOCK_PADDING_LOGICAL_PX, FRACTIONAL_SCALE_DENOMINATOR,
     MAIN_SURFACE_NAMESPACE, MIN_EDGE_PEEK_LOGICAL_PX, MIN_EDGE_PEEK_RATIO,
     VISIT_GUEST_SURFACE_NAMESPACE,
+};
+pub use output::{
+    derive_output_logical_size_and_scale, should_rebind_layer_surface, OutputAffinityTracker,
+    OutputBinding, ResolvedOutputAffinity, TrackedOutput,
 };
 pub use shell::{
     ShellCommand, ShellCommandSender, ShellWaker, WaylandError, WaylandEvent, WaylandShell,

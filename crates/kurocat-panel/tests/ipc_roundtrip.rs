@@ -5,8 +5,8 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    DaemonSnapshot, OverlayMode, PanelCommand, PendingFriendRequest, VisitConnectionState,
-    VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+    ConnectedOutput, DaemonSnapshot, OverlayMode, PanelCommand, PendingFriendRequest,
+    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
 };
 use kurocat_core::state::GuestDockMode;
 use kurocat_panel::{
@@ -75,6 +75,11 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         })
         .expect("send breed");
     client1
+        .send_command(PanelCommand::SetOutputAffinity {
+            display_id: Some("DP-2".to_string()),
+        })
+        .expect("send output affinity");
+    client1
         .send(PanelToDaemon::ResetPosition)
         .expect("send reset position");
     client1
@@ -122,6 +127,17 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         }
     );
 
+    let cmd_affinity = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd_affinity,
+        PanelCommand::SetOutputAffinity {
+            display_id: Some("DP-2".to_string()),
+        }
+    );
+
     let cmd4 = tokio::time::timeout(Duration::from_secs(2), server.recv())
         .await
         .unwrap()
@@ -130,6 +146,11 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         PanelCommand::UpdateSettings { settings } => {
             assert_eq!(settings.x, None);
             assert_eq!(settings.y, None);
+            assert_eq!(
+                settings.display_id.as_deref(),
+                Some("DP-2"),
+                "back-to-back ResetPosition must preserve optimistic displayId mutation"
+            );
         }
         other => panic!("expected UpdateSettings for ResetPosition, got {other:?}"),
     }
@@ -262,9 +283,17 @@ fn synchronous_non_tokio_ipc_stale_socket_cleanup_and_active_daemon_guard() {
 
 #[test]
 fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
-    let snap = DaemonSnapshot {
+    let mut snap = DaemonSnapshot {
         overlay_mode: OverlayMode::GracefulFallback,
         global_input_active: false,
+        connected_outputs: vec![ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Built-in".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.6667,
+        }],
+        active_output: Some("eDP-1".to_string()),
         visit: VisitStatusSummary {
             my_uid: "KC-7K9M3P2".to_string(),
             my_nick: "小黑猫".to_string(),
@@ -309,6 +338,7 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
         },
         ..Default::default()
     };
+    snap.settings.display_id = Some("DP-2".to_string()); // Also exercises offline monitor badge & banner!
 
     let mut model = PanelModel::from_snapshot(snap);
     for width in [260.0_f32, 360.0, 480.0, 720.0] {

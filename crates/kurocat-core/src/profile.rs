@@ -159,6 +159,14 @@ pub fn normalize_menu_height(raw: Option<f64>) -> Option<f64> {
         .map(|v| v.clamp(MENU_HEIGHT_MIN, MENU_HEIGHT_MAX))
 }
 
+/// Normalize optional `Output Affinity` monitor connector name (`displayId`),
+/// trimming whitespace and mapping blank strings to `None` (`Auto`).
+pub fn normalize_display_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 /// Lossless `Drop-In Profile` representation of `~/.config/kuro-cat-pet/settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +175,9 @@ pub struct ProfileSettings {
     pub x: Option<i32>,
     #[serde(default)]
     pub y: Option<i32>,
+    /// Optional persistent Wayland output connector binding (`None` = auto-follow focused output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
     #[serde(default = "default_scale")]
     pub scale: f64,
     #[serde(default = "default_opacity")]
@@ -231,6 +242,7 @@ impl Default for ProfileSettings {
         Self {
             x: None,
             y: None,
+            display_id: None,
             scale: default_scale(),
             opacity: default_opacity(),
             always_on_top: true,
@@ -266,6 +278,7 @@ impl ProfileSettings {
     /// Clamp numeric settings to valid bounds and repair empty strings in place
     /// without altering unknown `extra` fields or valid Phase 2 breed IDs.
     pub fn normalize(&mut self) {
+        self.display_id = normalize_display_id(self.display_id.as_deref());
         self.scale = normalize_scale(self.scale);
         self.opacity = normalize_opacity(self.opacity);
         self.sound_volume = normalize_sound_volume(self.sound_volume);
@@ -762,6 +775,7 @@ mod tests {
         let mut loaded = load_settings_from_path(&settings_path).expect("load fixture");
         assert_eq!(loaded.x, Some(1420));
         assert_eq!(loaded.y, Some(860));
+        assert_eq!(loaded.display_id.as_deref(), Some("DP-2"));
         assert_eq!(loaded.scale, 1.35);
         assert_eq!(loaded.opacity, 0.92);
         assert!(loaded.yield_on_fullscreen);
@@ -970,6 +984,43 @@ mod tests {
                 "Phase 2 file was modified: {}",
                 path.display()
             );
+        }
+    }
+
+    #[test]
+    fn display_id_normalizes_whitespace_omits_none_and_round_trips_losslessly() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        // 1. Whitespace-padded displayId trims cleanly and serializes as `"displayId"`
+        fs::write(
+            &settings_path,
+            r#"{"displayId": "  DP-2  ", "unknownField": "kept"}"#,
+        )
+        .unwrap();
+        let mut loaded = load_settings_from_path(&settings_path).expect("load displayId");
+        assert_eq!(loaded.display_id.as_deref(), Some("DP-2"));
+        assert!(!loaded.extra.contains_key("displayId"));
+
+        save_settings_to_path(&settings_path, &loaded).expect("save pinned displayId");
+        let saved_pinned: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved_pinned["displayId"], json!("DP-2"));
+        assert_eq!(saved_pinned["unknownField"], json!("kept"));
+
+        // 2. Clearing to None (`Auto`) omits `displayId` on save while preserving unknown fields
+        loaded.display_id = None;
+        save_settings_to_path(&settings_path, &loaded).expect("save auto displayId");
+        let saved_auto: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(saved_auto.get("displayId").is_none());
+        assert_eq!(saved_auto["unknownField"], json!("kept"));
+
+        // 3. Explicit null or blank string in JSON normalizes to None (`Auto`)
+        for blank in [r#"{"displayId": null}"#, r#"{"displayId": "   "}"#] {
+            fs::write(&settings_path, blank).unwrap();
+            let parsed = load_settings_from_path(&settings_path).expect("load blank displayId");
+            assert_eq!(parsed.display_id, None);
         }
     }
 }
