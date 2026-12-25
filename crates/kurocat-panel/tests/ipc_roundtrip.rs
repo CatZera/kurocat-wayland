@@ -80,6 +80,12 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         })
         .expect("send output affinity");
     client1
+        .send_command(PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: false,
+            hide_app_ids: vec!["mpv".to_string(), "obs".to_string()],
+        })
+        .expect("send niri awareness config");
+    client1
         .send(PanelToDaemon::ResetPosition)
         .expect("send reset position");
     client1
@@ -138,6 +144,18 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         }
     );
 
+    let cmd_niri = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd_niri,
+        PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: false,
+            hide_app_ids: vec!["mpv".to_string(), "obs".to_string()],
+        }
+    );
+
     let cmd4 = tokio::time::timeout(Duration::from_secs(2), server.recv())
         .await
         .unwrap()
@@ -150,6 +168,15 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
                 settings.display_id.as_deref(),
                 Some("DP-2"),
                 "back-to-back ResetPosition must preserve optimistic displayId mutation"
+            );
+            assert!(
+                !settings.hide_on_niri_overview(),
+                "back-to-back ResetPosition must preserve optimistic hideOnNiriOverview mutation"
+            );
+            assert_eq!(
+                settings.niri_hide_app_ids(),
+                vec!["mpv", "obs"],
+                "back-to-back ResetPosition must preserve optimistic niriHideAppIds mutation"
             );
         }
         other => panic!("expected UpdateSettings for ResetPosition, got {other:?}"),
@@ -341,16 +368,26 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
     snap.settings.display_id = Some("DP-2".to_string()); // Also exercises offline monitor badge & banner!
 
     let mut model = PanelModel::from_snapshot(snap);
-    for width in [260.0_f32, 360.0, 480.0, 720.0] {
-        let _ = model.update(PanelMessage::WindowResized {
-            width,
-            height: 640.0,
-        });
-        for theme in [PanelThemeMode::Dark, PanelThemeMode::Light] {
-            model.theme_mode = theme;
-            for tab in [PanelTab::Settings, PanelTab::Visit] {
-                let _ = model.update(PanelMessage::SelectTab(tab));
-                let _element = render_panel(&model);
+    for compositor_active in [false, true] {
+        model.snapshot.compositor_awareness_active = compositor_active;
+        if compositor_active {
+            model
+                .snapshot
+                .settings
+                .set_niri_hide_app_ids(vec!["mpv".to_string(), "steam_app_730".to_string()]);
+            model.niri_hide_app_ids_input = "mpv, steam_app_730".to_string();
+        }
+        for width in [260.0_f32, 360.0, 480.0, 720.0] {
+            let _ = model.update(PanelMessage::WindowResized {
+                width,
+                height: 640.0,
+            });
+            for theme in [PanelThemeMode::Dark, PanelThemeMode::Light] {
+                model.theme_mode = theme;
+                for tab in [PanelTab::Settings, PanelTab::Visit] {
+                    let _ = model.update(PanelMessage::SelectTab(tab));
+                    let _element = render_panel(&model);
+                }
             }
         }
     }

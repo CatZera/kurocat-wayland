@@ -22,6 +22,12 @@ use crate::breeds::DEFAULT_BREED_ID;
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const CLIENT_UID_FILE_NAME: &str = ".client-uid";
 
+/// Local-only `ProfileSettings.extra` key toggling 0-FPS hide when Niri Overview opens (default `true`).
+pub const EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW: &str = "hideOnNiriOverview";
+
+/// Local-only `ProfileSettings.extra` key listing case-insensitive Wayland `app_id`s that hide the pet on Niri.
+pub const EXTRA_KEY_NIRI_HIDE_APP_IDS: &str = "niriHideAppIds";
+
 /// Phase 2 profile files that Phase 1 must never read, modify, or delete (ADR 0002).
 pub const UNTOUCHED_PHASE2_FILES: &[&str] = &[
     "wardrobe.json",
@@ -165,6 +171,36 @@ pub fn normalize_display_id(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+/// Normalize an iterator of Niri auto-hide `app_id` entries: splits embedded commas/newlines,
+/// trims whitespace, drops empty items, and deduplicates case-insensitively while preserving display casing.
+pub fn normalize_niri_hide_app_ids<I, S>(items: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        for part in item.as_ref().split([',', '\n', '\r']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Parse a comma- or newline-separated user input string into normalized `niriHideAppIds`.
+pub fn parse_niri_hide_app_ids(raw: &str) -> Vec<String> {
+    normalize_niri_hide_app_ids(std::iter::once(raw))
 }
 
 /// Lossless `Drop-In Profile` representation of `~/.config/kuro-cat-pet/settings.json`.
@@ -312,6 +348,69 @@ impl ProfileSettings {
     pub fn normalized(mut self) -> Self {
         self.normalize();
         self
+    }
+
+    /// Returns whether Niri `Compositor Awareness` should unmap the `Overlay Surface` while
+    /// Niri Overview is open (`settings.json` `extra["hideOnNiriOverview"]`, default `true`).
+    pub fn hide_on_niri_overview(&self) -> bool {
+        self.extra
+            .get(EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// Persist `hideOnNiriOverview` inside `ProfileSettings.extra` losslessly.
+    pub fn set_hide_on_niri_overview(&mut self, enabled: bool) {
+        self.extra.insert(
+            EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+    }
+
+    /// Return the normalized local `niriHideAppIds` list from `ProfileSettings.extra` (default empty).
+    pub fn niri_hide_app_ids(&self) -> Vec<String> {
+        match self.extra.get(EXTRA_KEY_NIRI_HIDE_APP_IDS) {
+            Some(serde_json::Value::Array(items)) => {
+                normalize_niri_hide_app_ids(items.iter().filter_map(serde_json::Value::as_str))
+            }
+            Some(serde_json::Value::String(raw)) => parse_niri_hide_app_ids(raw),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Persist normalized `niriHideAppIds` inside `ProfileSettings.extra` losslessly.
+    pub fn set_niri_hide_app_ids(&mut self, app_ids: Vec<String>) {
+        let normalized = normalize_niri_hide_app_ids(app_ids);
+        self.extra.insert(
+            EXTRA_KEY_NIRI_HIDE_APP_IDS.to_string(),
+            serde_json::Value::Array(
+                normalized
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    /// Returns `true` when `app_id` case-insensitively matches any configured entry in `niriHideAppIds`.
+    pub fn matches_niri_hide_app_id(&self, app_id: &str) -> bool {
+        let target = app_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        match self.extra.get(EXTRA_KEY_NIRI_HIDE_APP_IDS) {
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .flat_map(|s| s.split([',', '\n', '\r']))
+                .map(str::trim)
+                .any(|entry| !entry.is_empty() && entry.eq_ignore_ascii_case(target)),
+            Some(serde_json::Value::String(raw)) => raw
+                .split([',', '\n', '\r'])
+                .map(str::trim)
+                .any(|entry| !entry.is_empty() && entry.eq_ignore_ascii_case(target)),
+            _ => false,
+        }
     }
 }
 
@@ -1022,5 +1121,58 @@ mod tests {
             let parsed = load_settings_from_path(&settings_path).expect("load blank displayId");
             assert_eq!(parsed.display_id, None);
         }
+    }
+
+    #[test]
+    fn niri_compositor_awareness_rules_round_trip_in_extra_with_case_insensitive_matching() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        // 1. Default profile omits local Niri keys on save while defaulting hideOnNiriOverview=true and niriHideAppIds=[]
+        let untouched_raw = r#"{"catBreed": "black", "unknownOfficialField": 42}"#;
+        fs::write(&settings_path, untouched_raw).unwrap();
+        let mut settings = load_settings_from_path(&settings_path).expect("load untouched");
+        assert!(settings.hide_on_niri_overview());
+        assert!(settings.niri_hide_app_ids().is_empty());
+        assert!(!settings.matches_niri_hide_app_id("mpv"));
+
+        save_settings_to_path(&settings_path, &settings).expect("save untouched");
+        let saved_untouched: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(saved_untouched
+            .get(EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW)
+            .is_none());
+        assert!(saved_untouched.get(EXTRA_KEY_NIRI_HIDE_APP_IDS).is_none());
+        assert_eq!(saved_untouched["unknownOfficialField"], json!(42));
+
+        // 2. Comma- and newline-separated parsing deduplicates case-insensitively while preserving display casing
+        let parsed = parse_niri_hide_app_ids("  mpv , Steam_App_730\nOBS\r\nmpv,  , obs  ");
+        assert_eq!(parsed, vec!["mpv", "Steam_App_730", "OBS"]);
+
+        // 3. Updating rules persists cleanly inside `extra` and matches case-insensitively
+        settings.set_hide_on_niri_overview(false);
+        settings.set_niri_hide_app_ids(parsed);
+        save_settings_to_path(&settings_path, &settings).expect("save niri rules");
+
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved_json["hideOnNiriOverview"], json!(false));
+        assert_eq!(
+            saved_json["niriHideAppIds"],
+            json!(["mpv", "Steam_App_730", "OBS"])
+        );
+        assert_eq!(saved_json["unknownOfficialField"], json!(42));
+
+        let reloaded = load_settings_from_path(&settings_path).expect("reload niri rules");
+        assert!(!reloaded.hide_on_niri_overview());
+        assert_eq!(
+            reloaded.niri_hide_app_ids(),
+            vec!["mpv", "Steam_App_730", "OBS"]
+        );
+        assert!(reloaded.matches_niri_hide_app_id("MPV"));
+        assert!(reloaded.matches_niri_hide_app_id("  steam_app_730 "));
+        assert!(reloaded.matches_niri_hide_app_id("obs"));
+        assert!(!reloaded.matches_niri_hide_app_id("foot"));
+        assert!(!reloaded.matches_niri_hide_app_id("   "));
     }
 }

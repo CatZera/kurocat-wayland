@@ -244,6 +244,17 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         PanelToDaemon::Command(PanelCommand::SetOutputAffinity { display_id }) => {
             snapshot.settings.display_id = normalize_display_id(display_id.as_deref());
         }
+        PanelToDaemon::Command(PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview,
+            hide_app_ids,
+        }) => {
+            snapshot
+                .settings
+                .set_hide_on_niri_overview(*hide_on_overview);
+            snapshot
+                .settings
+                .set_niri_hide_app_ids(hide_app_ids.clone());
+        }
         PanelToDaemon::Command(PanelCommand::UpdateSettings { settings }) => {
             snapshot.settings = (**settings).clone().normalized();
         }

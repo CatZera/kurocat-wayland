@@ -125,6 +125,7 @@ pub struct OutputAffinityTracker {
     preferred_display_id: Option<String>,
     outputs: BTreeMap<u32, TrackedOutput>,
     main_entered_outputs: Vec<u32>,
+    last_entered_output_name: Option<String>,
 }
 
 impl OutputAffinityTracker {
@@ -134,6 +135,7 @@ impl OutputAffinityTracker {
             preferred_display_id: normalize_display_id(preferred_display_id.as_deref()),
             outputs: BTreeMap::new(),
             main_entered_outputs: Vec::new(),
+            last_entered_output_name: None,
         }
     }
 
@@ -148,6 +150,7 @@ impl OutputAffinityTracker {
         let normalized = normalize_display_id(display_id.as_deref());
         if self.preferred_display_id != normalized {
             self.preferred_display_id = normalized;
+            self.last_entered_output_name = None;
             true
         } else {
             false
@@ -188,15 +191,28 @@ impl OutputAffinityTracker {
 
     /// Record `wl_surface.enter` for `SurfaceId::Main`.
     pub fn on_main_surface_enter(&mut self, global_id: u32) {
-        if self.outputs.contains_key(&global_id) && !self.main_entered_outputs.contains(&global_id)
-        {
-            self.main_entered_outputs.push(global_id);
+        if let Some(out) = self.outputs.get(&global_id) {
+            if !self.main_entered_outputs.contains(&global_id) {
+                self.main_entered_outputs.push(global_id);
+            }
+            if let Some(primary_id) = self.main_entered_outputs.first() {
+                if let Some(primary_out) = self.outputs.get(primary_id) {
+                    self.last_entered_output_name = Some(primary_out.name.clone());
+                }
+            } else {
+                self.last_entered_output_name = Some(out.name.clone());
+            }
         }
     }
 
     /// Record `wl_surface.leave` for `SurfaceId::Main`.
     pub fn on_main_surface_leave(&mut self, global_id: u32) {
         self.main_entered_outputs.retain(|&id| id != global_id);
+        if let Some(primary_id) = self.main_entered_outputs.first() {
+            if let Some(primary_out) = self.outputs.get(primary_id) {
+                self.last_entered_output_name = Some(primary_out.name.clone());
+            }
+        }
     }
 
     /// Clear tracked `wl_surface.enter` outputs when `SurfaceId::Main` unmaps.
@@ -250,6 +266,11 @@ impl OutputAffinityTracker {
                     if let Some(matched) = deduped.iter().copied().find(|o| o.name == raw.name) {
                         return matched;
                     }
+                }
+            }
+            if let Some(last_name) = self.last_entered_output_name.as_deref() {
+                if let Some(matched) = deduped.iter().copied().find(|o| o.name == last_name) {
+                    return matched;
                 }
             }
             deduped[0]
@@ -371,6 +392,19 @@ mod tests {
         tracker.on_main_surface_enter(10);
         tracker.on_main_surface_leave(20);
         assert_eq!(tracker.resolve().active_output.as_deref(), Some("eDP-1"));
+
+        // Re-enter DP-2, then temporarily unmap Main (0-FPS Compositor Awareness hide):
+        // active_output must remain DP-2 while hidden so fullscreen state never flickers!
+        tracker.on_main_surface_enter(20);
+        tracker.on_main_surface_leave(10);
+        assert_eq!(tracker.resolve().active_output.as_deref(), Some("DP-2"));
+        tracker.clear_main_surface_enter();
+        assert!(!tracker.has_main_surface_enter());
+        assert_eq!(
+            tracker.resolve().active_output.as_deref(),
+            Some("DP-2"),
+            "temporary 0-FPS unmap must remember last entered output in Auto mode"
+        );
     }
 
     #[test]
