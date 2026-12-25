@@ -16,16 +16,32 @@ _Avoid_: X11 fallback, XWayland mode, degraded mode
 An on-demand `--panel` child instance of the single binary running an `iced` utility window (Settings and Visit management) over a local Unix socket, exiting cleanly when closed so zero UI memory stays resident.
 _Avoid_: Side menu, popover, webview settings
 
+**CatPose**:
+The deterministic, renderer-agnostic animation posture (deformable spine curve, spring-driven head/ear/eye/paw/tail state, and micro-expressions) produced by the pet state machine and consumed identically by both 2D and 3D renderers.
+_Avoid_: Frame state, render params, animation struct
+
+**Analytic Hit-Mask**:
+The compact Wayland `wl_surface.set_input_region` click-through mask rasterized on CPU directly from **CatPose** geometry rather than reading back rendered pixels, working identically across `wl_shm` and GPU surfaces.
+_Avoid_: Alpha readback, pixel mask, bounding box hit test
+
 **PetRenderer**:
-The rendering trait separating pet visual drawing and pixel-alpha hit-mask generation from Wayland presentation, implemented by `tiny-skia` 2D in Phase 1 and extensible to `wgpu` 3D in Phase 2.
-_Avoid_: Canvas engine, WebGL backend
+The presentation-capable rendering boundary that draws a **CatPose** directly onto an **Overlay Surface**—via `tiny-skia` `wl_shm` in 2D or direct `glow` + `wayland-egl` OpenGL ES 3.0 in 3D—while click-through stays decoupled in the **Analytic Hit-Mask**.
+_Avoid_: Canvas engine, WebGL backend, pixel-buffer renderer
 
 **Grab Coordinate Mode**:
 How a Wayland compositor reports `wl_pointer.motion` coordinates during an implicit button-1 drag on an **Overlay Surface**—either `FixedGrabOrigin` (Niri/Smithay, relative to drag-start margin) or `LiveSurfaceOrigin` (wlroots, relative to live margin).
 _Avoid_: Drag hack, margin offset mode
 
+**Output Affinity**:
+The user's optional persistent monitor binding (`displayId`) for an **Overlay Surface**—auto-following the focused output when unset, temporarily falling back on disconnect without overwriting the saved binding, and returning automatically on reconnect.
+_Avoid_: Monitor lock, screen index, display pin
+
+**Compositor Awareness**:
+Optional compositor-specific IPC integration (starting with Niri `$NIRI_SOCKET` `event-stream`) that detects fullscreen windows, overview mode, and user-configured hidden apps to temporarily unmap the **Overlay Surface** at 0 FPS and restore it cleanly afterward.
+_Avoid_: Window sniffer, game mode hack, active-window poller
+
 **Drop-In Profile**:
-Lossless sharing of `~/.config/kuro-cat-pet/settings.json` and `.client-uid` with official KuroCat via `#[serde(flatten)]` preservation of unknown fields, without touching Phase 2 data files.
+Lossless sharing of `~/.config/kuro-cat-pet/settings.json`, `.client-uid`, and (`v0.2.0`+) `wardrobe.json` with official KuroCat via `#[serde(flatten)]` preservation of unknown fields, without touching unimplemented mini-game data files.
 _Avoid_: Separate profile, config migration
 
 **Guest Typing Feedback**:
