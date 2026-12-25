@@ -10,15 +10,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, PendingFriendRequest,
-    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+    ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand,
+    PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
+    VisitStatusSummary,
 };
 use kurocat_core::profile::{
     atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
     is_valid_visit_uid, load_or_create_client_uid_in, load_settings_or_default_in,
-    normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
-    normalize_sound_volume, normalize_visit_uid, normalize_visit_uid_input, save_settings_in,
-    ProfileSettings,
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
+    normalize_scale, normalize_sound_volume, normalize_visit_uid, normalize_visit_uid_input,
+    save_settings_in, ProfileSettings,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::{breed_palette, PawSide, PetExpression};
@@ -222,6 +223,8 @@ pub struct DaemonCore {
     pub guest: Option<GuestPetState>,
     pub overlay_mode: OverlayMode,
     pub grab_coordinate_mode: GrabCoordinateMode,
+    pub connected_outputs: Vec<ConnectedOutput>,
+    pub active_output: Option<String>,
     pub output_logical_size: Option<(u32, u32)>,
     pub input_status: InputAccessStatus,
     pub virtual_cursor: [f32; 2],
@@ -282,6 +285,8 @@ impl DaemonCore {
             guest: None,
             overlay_mode: OverlayMode::OverlaySurface,
             grab_coordinate_mode: GrabCoordinateMode::Unprobed,
+            connected_outputs: Vec::new(),
+            active_output: None,
             output_logical_size: None,
             input_status,
             virtual_cursor: [0.5, 0.5],
@@ -301,6 +306,8 @@ impl DaemonCore {
             overlay_mode: self.overlay_mode,
             grab_coordinate_mode: self.grab_coordinate_mode,
             global_input_active: self.input_status.is_active(),
+            connected_outputs: self.connected_outputs.clone(),
+            active_output: self.active_output.clone(),
             status_notice: status_notice_for_input(&self.input_status),
             visit: self.visit.clone(),
         }
@@ -592,6 +599,16 @@ impl DaemonCore {
             }
             WaylandEvent::OutputLogicalSizeChanged { width, height } => {
                 self.output_logical_size = Some((width, height));
+            }
+            WaylandEvent::OutputsChanged {
+                outputs,
+                active_output,
+            } => {
+                if self.connected_outputs != outputs || self.active_output != active_output {
+                    self.connected_outputs = outputs;
+                    self.active_output = active_output;
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
             }
             WaylandEvent::SurfaceMoved {
                 surface: SurfaceId::Main,
@@ -939,6 +956,12 @@ impl DaemonCore {
                     }
                 }
 
+                if prev.display_id != self.settings.display_id {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                        display_id: self.settings.display_id.clone(),
+                    }));
+                }
+
                 if prev.always_on_top != self.settings.always_on_top
                     || prev.yield_on_fullscreen != self.settings.yield_on_fullscreen
                 {
@@ -1008,6 +1031,17 @@ impl DaemonCore {
                 }
                 effects.push(DaemonEffect::SaveSettings);
                 effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::SetOutputAffinity { display_id } => {
+                let normalized = normalize_display_id(display_id.as_deref());
+                if self.settings.display_id != normalized {
+                    self.settings.display_id = normalized.clone();
+                    effects.push(DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                        display_id: normalized,
+                    }));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
             }
             PanelCommand::SetBreed { breed } => {
                 let clean = breed.trim();
@@ -2147,6 +2181,8 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     let mut core = DaemonCore::new(settings, client_uid, initial_input_status);
     core.overlay_mode = shell.overlay_mode();
     core.grab_coordinate_mode = shell.grab_coordinate_mode();
+    core.connected_outputs = shell.connected_outputs();
+    core.active_output = shell.active_output();
     core.output_logical_size = shell.output_logical_size();
 
     let mut ipc_server = PanelIpcServer::bind_at(&socket_path, core.snapshot())?;
@@ -2743,5 +2779,115 @@ mod tests {
         );
         assert_eq!(core.visit.friends.len(), 1);
         assert!(core.visit.pending_friend_requests.is_empty());
+    }
+
+    #[test]
+    fn output_affinity_orchestrates_pin_hot_unplug_fallback_reconnect_and_auto_losslessly() {
+        use kurocat_core::ipc::ConnectedOutput;
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        let edp1 = ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Internal 14\"".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.6667,
+        };
+        let dp2 = ConnectedOutput {
+            name: "DP-2".to_string(),
+            description: Some("External 27\"".to_string()),
+            logical_width: 2560,
+            logical_height: 1440,
+            scale: 1.5,
+        };
+
+        // 1. Wayland advertises two connected outputs with eDP-1 initially active
+        let init_fx = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert_eq!(init_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert_eq!(core.snapshot().connected_outputs.len(), 2);
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("eDP-1"));
+        assert!(!core.snapshot().is_saved_output_offline());
+
+        // 2. Pin Output Affinity to DP-2 -> emits ShellCommand::SetOutputAffinity + SaveSettings + BroadcastSnapshot
+        let pin_fx = core.on_panel_command(PanelCommand::SetOutputAffinity {
+            display_id: Some("  DP-2  ".to_string()),
+        });
+        assert_eq!(core.settings.display_id.as_deref(), Some("DP-2"));
+        assert!(
+            pin_fx.contains(&DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                display_id: Some("DP-2".to_string()),
+            }))
+        );
+        assert!(pin_fx.contains(&DaemonEffect::SaveSettings));
+        assert!(pin_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // Verify disk round-trip writes `"displayId": "DP-2"` and preserves unknown extra fields
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save pinned settings");
+        let on_disk = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert_eq!(on_disk.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(
+            on_disk.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
+        );
+
+        let _ = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("DP-2".to_string()),
+        });
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("DP-2"));
+        assert!(!core.snapshot().is_saved_output_offline());
+
+        // 3. Hot-unplug DP-2 -> falls back to eDP-1 WITHOUT overwriting saved displayId!
+        let unplug_fx = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone()],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert_eq!(unplug_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert!(
+            !unplug_fx.contains(&DaemonEffect::SaveSettings),
+            "hot-unplug must not overwrite saved displayId on disk"
+        );
+        assert_eq!(core.settings.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("eDP-1"));
+        assert!(core.snapshot().is_saved_output_offline());
+
+        // 4. Reconnect DP-2 -> active_output migrates back to DP-2 and clears offline indicator
+        let reconnect_fx = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("DP-2".to_string()),
+        });
+        assert_eq!(reconnect_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert_eq!(core.settings.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("DP-2"));
+        assert!(!core.snapshot().is_saved_output_offline());
+
+        // 5. Selecting Auto clears displayId and tells WaylandShell to follow focused output
+        let auto_fx = core.on_panel_command(PanelCommand::SetOutputAffinity { display_id: None });
+        assert_eq!(core.settings.display_id, None);
+        assert!(
+            auto_fx.contains(&DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                display_id: None,
+            }))
+        );
+        assert!(auto_fx.contains(&DaemonEffect::SaveSettings));
+
+        // 6. UpdateSettings changing display_id also emits ShellCommand::SetOutputAffinity
+        let mut updated_settings = core.settings.clone();
+        updated_settings.display_id = Some("eDP-1".to_string());
+        let upd_fx = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(updated_settings),
+        });
+        assert_eq!(core.settings.display_id.as_deref(), Some("eDP-1"));
+        assert!(
+            upd_fx.contains(&DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                display_id: Some("eDP-1".to_string()),
+            }))
+        );
     }
 }

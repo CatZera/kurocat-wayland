@@ -11,7 +11,9 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 
 use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand};
-use kurocat_core::profile::{normalize_menu_height, normalize_menu_width, ProfileSettings};
+use kurocat_core::profile::{
+    normalize_display_id, normalize_menu_height, normalize_menu_width, ProfileSettings,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -238,6 +240,9 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
                 snapshot.settings.menu_height = normalize_menu_height(*height);
             }
             snapshot.settings.menu_pinned = *pinned;
+        }
+        PanelToDaemon::Command(PanelCommand::SetOutputAffinity { display_id }) => {
+            snapshot.settings.display_id = normalize_display_id(display_id.as_deref());
         }
         PanelToDaemon::Command(PanelCommand::UpdateSettings { settings }) => {
             snapshot.settings = (**settings).clone().normalized();

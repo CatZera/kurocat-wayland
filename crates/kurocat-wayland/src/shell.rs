@@ -12,7 +12,10 @@ use calloop::{
     ping::{self, Ping},
     EventLoop, LoopHandle,
 };
-use kurocat_core::{GrabCoordinateMode, GuestDockMode, OverlayMode, PetState, ProfileSettings};
+use kurocat_core::{
+    normalize_display_id, ConnectedOutput, GrabCoordinateMode, GuestDockMode, OverlayMode,
+    PetState, ProfileSettings,
+};
 use kurocat_render::{
     HitZone, InlineChatCompose, LogicalRect, PetRenderer, PresentError, PresentGeometry,
     PresentSurfaceId, RenderScene, SurfacePresenter, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
@@ -82,8 +85,12 @@ use wayland_protocols::wp::{
 use crate::geometry::{
     clamp_layer_margins, default_bottom_right_logical, effective_input_region,
     fractional_physical_size, guest_dock_position, layer_for_pet, layers_for_visit_stack,
-    output_logical_size_from_mode, scale_factor_from_120, scaled_logical_size,
-    should_recover_origin, LayerDragSession, SurfaceId, SurfaceLayer, FRACTIONAL_SCALE_DENOMINATOR,
+    scale_factor_from_120, scaled_logical_size, should_recover_origin, LayerDragSession, SurfaceId,
+    SurfaceLayer, FRACTIONAL_SCALE_DENOMINATOR,
+};
+use crate::output::{
+    derive_output_logical_size_and_scale, should_rebind_layer_surface, OutputAffinityTracker,
+    OutputBinding, TrackedOutput,
 };
 use crate::text_input::{InlineChatAction, InlineChatController, WaylandTextInput};
 
@@ -125,6 +132,8 @@ pub struct WaylandShellConfig {
     pub logical_height: u32,
     /// Optional persisted logical `(x, y)` margins (`None` or `(0, 0)` recovers to bottom-right).
     pub initial_position: Option<(i32, i32)>,
+    /// Optional `ProfileSettings::display_id` for `Output Affinity` (`None` = auto-follow focused output).
+    pub display_id: Option<String>,
     /// Right and bottom logical padding used when placing at bottom-right by default.
     pub default_bottom_right_padding: (i32, i32),
     /// `ProfileSettings::always_on_top`.
@@ -145,6 +154,7 @@ impl Default for WaylandShellConfig {
             logical_width: DEFAULT_LOGICAL_WIDTH,
             logical_height: DEFAULT_LOGICAL_HEIGHT,
             initial_position: None,
+            display_id: None,
             default_bottom_right_padding: DEFAULT_BOTTOM_RIGHT_PADDING,
             always_on_top: true,
             yield_on_fullscreen: false,
@@ -171,6 +181,7 @@ impl WaylandShellConfig {
             logical_width: lw,
             logical_height: lh,
             initial_position,
+            display_id: normalize_display_id(settings.display_id.as_deref()),
             default_bottom_right_padding: DEFAULT_BOTTOM_RIGHT_PADDING,
             always_on_top: settings.always_on_top,
             yield_on_fullscreen: settings.yield_on_fullscreen,
@@ -212,6 +223,9 @@ pub enum ShellCommand {
         dock_mode: Option<GuestDockMode>,
         main_priority_on_top: bool,
     },
+    /// Update `Output Affinity` monitor binding (`None` = `Auto` follow focused output),
+    /// remapping `Overlay Surface`s onto the resolved `wl_output` when changed.
+    SetOutputAffinity { display_id: Option<String> },
     /// Move a surface to logical `(x, y)` margins (clamped to active output bounds).
     SetPosition { surface: SurfaceId, x: i32, y: i32 },
     /// Resize a surface's logical `(width, height)`.
@@ -239,6 +253,11 @@ pub enum WaylandEvent {
     GrabCoordinateModeDetected { mode: GrabCoordinateMode },
     /// Active Wayland output logical dimensions became known or changed.
     OutputLogicalSizeChanged { width: u32, height: u32 },
+    /// Connected `wl_output` list or active output hosting `Main` changed.
+    OutputsChanged {
+        outputs: Vec<ConnectedOutput>,
+        active_output: Option<String>,
+    },
     /// Left-click (< 6px tap) on `surface`, classified via `PetRenderer::hit_test`.
     SurfaceClicked { surface: SurfaceId, zone: HitZone },
     /// Surface logical position changed (on drag release or automatic origin recovery).
@@ -551,6 +570,7 @@ impl WaylandSurfacePresentTarget for ShmWaylandSurfaceAdapter<'_> {
 #[derive(Debug)]
 struct MappedSurface {
     role: SurfaceRole,
+    output_binding: Option<OutputBinding>,
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     /// Preferred fractional scale numerator (`scale * 120`), if received from compositor.
@@ -598,8 +618,10 @@ struct SurfaceEntry {
     scene: RenderScene,
     logical_width: u32,
     logical_height: u32,
+    desired_position: (i32, i32),
     position: (i32, i32),
     needs_origin_recovery: bool,
+    awaiting_first_enter_recovery: bool,
     needs_remap: bool,
     layer: SurfaceLayer,
     visible: bool,
@@ -629,6 +651,40 @@ fn try_ack_drag_sequence(pending_ack_min_seq: &mut Option<u64>, ack_seq: u64) ->
         true
     } else {
         false
+    }
+}
+
+fn resolve_main_position_for_output(
+    main: &mut SurfaceEntry,
+    output_size: (u32, u32),
+    default_padding: (i32, i32),
+    waiting_for_auto_enter: bool,
+) -> ((i32, i32), bool) {
+    let (mon_w, mon_h) = output_size;
+    if main.needs_origin_recovery || (main.awaiting_first_enter_recovery && !waiting_for_auto_enter)
+    {
+        main.needs_origin_recovery = false;
+        main.awaiting_first_enter_recovery = waiting_for_auto_enter;
+        let recovered = default_bottom_right_logical(
+            main.logical_width,
+            main.logical_height,
+            mon_w,
+            mon_h,
+            default_padding.0,
+            default_padding.1,
+        );
+        main.desired_position = recovered;
+        (recovered, true)
+    } else {
+        let clamped = clamp_layer_margins(
+            f64::from(main.desired_position.0),
+            f64::from(main.desired_position.1),
+            f64::from(main.logical_width.max(1)),
+            f64::from(main.logical_height.max(1)),
+            f64::from(mon_w),
+            f64::from(mon_h),
+        );
+        (clamped, false)
     }
 }
 
@@ -688,6 +744,8 @@ struct ShellState {
 
     overlay_mode: OverlayMode,
     grab_coordinate_mode: GrabCoordinateMode,
+    output_affinity: OutputAffinityTracker,
+    last_emitted_outputs: Option<(Vec<ConnectedOutput>, Option<String>)>,
     output_logical_size: Option<(u32, u32)>,
     default_bottom_right_padding: (i32, i32),
     always_on_top: bool,
@@ -758,6 +816,14 @@ impl ShellState {
             .is_some_and(|d| d.surface == id && d.session.crossed_threshold())
     }
 
+    fn find_wl_output_by_global_id(&self, global_id: u32) -> Option<WlOutput> {
+        self.output_state.outputs().find(|out| {
+            self.output_state
+                .info(out)
+                .is_some_and(|info| info.id == global_id)
+        })
+    }
+
     /// Map a `SurfaceEntry` onto Wayland (`LayerSurface` in `OverlaySurface` mode or borderless
     /// `Window` in `GracefulFallback` mode) if `entry.visible` and not yet mapped.
     fn map_surface(&mut self, id: SurfaceId) {
@@ -778,12 +844,33 @@ impl ShellState {
             return;
         }
 
-        if self.overlay_mode == OverlayMode::OverlaySurface && self.output_logical_size.is_none() {
+        let resolved_affinity = self.output_affinity.resolve();
+        if self.overlay_mode == OverlayMode::OverlaySurface
+            && (self.output_logical_size.is_none() || resolved_affinity.desired_binding.is_none())
+        {
             if let Some(entry) = self.entry_mut(id) {
                 entry.needs_remap = true;
             }
             return;
         }
+
+        let target_layer_binding = if self.overlay_mode == OverlayMode::OverlaySurface {
+            resolved_affinity.desired_binding
+        } else {
+            None
+        };
+        let target_wl_output = match &target_layer_binding {
+            Some(OutputBinding::Pinned { global_id, .. }) => {
+                let Some(wl_out) = self.find_wl_output_by_global_id(*global_id) else {
+                    if let Some(entry) = self.entry_mut(id) {
+                        entry.needs_remap = true;
+                    }
+                    return;
+                };
+                Some(wl_out)
+            }
+            _ => None,
+        };
 
         let wl_surface = self.compositor.create_surface(&self.qh);
         let viewport = self
@@ -802,7 +889,7 @@ impl ShellState {
                 wl_surface,
                 layer.into(),
                 Some(id.namespace()),
-                None,
+                target_wl_output.as_ref(),
             );
             ls.set_anchor(Anchor::TOP | Anchor::LEFT);
             ls.set_exclusive_zone(-1);
@@ -835,6 +922,7 @@ impl ShellState {
             entry.needs_remap = false;
             entry.mapped = Some(MappedSurface {
                 role,
+                output_binding: target_layer_binding,
                 viewport,
                 fractional_scale,
                 preferred_scale_120: None,
@@ -867,6 +955,9 @@ impl ShellState {
     }
 
     fn unmap_surface(&mut self, id: SurfaceId) {
+        if id == SurfaceId::Main {
+            self.output_affinity.clear_main_surface_enter();
+        }
         if self.inline_chat.is_active_on(id) {
             self.set_inline_chat(id, false, true);
         }
@@ -963,88 +1054,159 @@ impl ShellState {
         }
     }
 
-    /// Refresh output logical dimensions from `OutputState` and recover `(0, 0)` origin or clamp margins.
-    fn refresh_output_bounds(&mut self, preferred_output: Option<&WlOutput>) {
-        let mut resolved: Option<(u32, u32)> = None;
+    /// Synchronize `OutputAffinityTracker` from `OutputState`, emit output list / active output
+    /// changes, unmap surfaces whose `OutputBinding` changed, clamp/recover margins, and remap.
+    fn sync_outputs_and_affinity(
+        &mut self,
+        excluding_destroyed: Option<&WlOutput>,
+        force_auto_remap: bool,
+    ) {
+        let tracked: Vec<TrackedOutput> = self
+            .output_state
+            .outputs()
+            .filter(|out| excluding_destroyed != Some(out))
+            .filter_map(|out| self.extract_tracked_output(&out))
+            .collect();
+        self.output_affinity.replace_outputs(tracked);
 
-        if let Some(out) = preferred_output {
-            resolved = self.extract_output_logical_size(out);
-        }
-        if resolved.is_none() {
-            for out in self.output_state.outputs() {
-                if let Some(dims) = self.extract_output_logical_size(&out) {
-                    resolved = Some(dims);
-                    break;
+        let desired_binding = self.output_affinity.resolve().desired_binding;
+        if self.overlay_mode == OverlayMode::OverlaySurface {
+            for id in [SurfaceId::VisitGuest, SurfaceId::Main] {
+                let should_rebind =
+                    self.entry(id)
+                        .and_then(|e| e.mapped.as_ref())
+                        .is_some_and(|mapped| {
+                            should_rebind_layer_surface(
+                                self.overlay_mode,
+                                mapped.output_binding.as_ref(),
+                                desired_binding.as_ref(),
+                                force_auto_remap,
+                            )
+                        });
+                if should_rebind {
+                    self.unmap_surface(id);
+                    if let Some(entry) = self.entry_mut(id) {
+                        if entry.visible {
+                            entry.needs_remap = true;
+                        }
+                    }
                 }
             }
         }
 
-        let Some((mon_w, mon_h)) = resolved else {
-            self.output_logical_size = None;
-            return;
-        };
-
-        if self.output_logical_size != Some((mon_w, mon_h)) {
-            self.output_logical_size = Some((mon_w, mon_h));
-            self.events
-                .push_back(WaylandEvent::OutputLogicalSizeChanged {
-                    width: mon_w,
-                    height: mon_h,
-                });
+        let resolved = self.output_affinity.resolve();
+        let next_outputs_snapshot = (
+            resolved.connected_outputs.clone(),
+            resolved.active_output.clone(),
+        );
+        if self.last_emitted_outputs.as_ref() != Some(&next_outputs_snapshot) {
+            self.last_emitted_outputs = Some(next_outputs_snapshot);
+            self.events.push_back(WaylandEvent::OutputsChanged {
+                outputs: resolved.connected_outputs,
+                active_output: resolved.active_output,
+            });
         }
 
-        // Recover `(0, 0)` / unset Main position to bottom-right or clamp existing position.
-        let new_main_pos = if self.main.needs_origin_recovery {
-            self.main.needs_origin_recovery = false;
-            default_bottom_right_logical(
-                self.main.logical_width,
-                self.main.logical_height,
-                mon_w,
-                mon_h,
-                self.default_bottom_right_padding.0,
-                self.default_bottom_right_padding.1,
-            )
+        if let Some((mon_w, mon_h)) = resolved.active_logical_size {
+            if self.output_logical_size != Some((mon_w, mon_h)) {
+                self.output_logical_size = Some((mon_w, mon_h));
+                self.events
+                    .push_back(WaylandEvent::OutputLogicalSizeChanged {
+                        width: mon_w,
+                        height: mon_h,
+                    });
+            }
         } else {
-            self.clamp_to_known_output(
-                self.main.position,
-                (self.main.logical_width, self.main.logical_height),
-            )
-        };
-
-        if new_main_pos != self.main.position {
-            self.apply_surface_position(SurfaceId::Main, new_main_pos, true);
+            self.output_logical_size = None;
         }
 
-        self.sync_docked_guest_position();
+        if let Some((mon_w, mon_h)) = resolved.active_logical_size {
+            let waiting_for_auto_enter = matches!(
+                resolved.desired_binding,
+                Some(OutputBinding::CompositorChosen { .. })
+            ) && !self.output_affinity.has_main_surface_enter();
+            let (new_main_pos, emit_moved) = resolve_main_position_for_output(
+                &mut self.main,
+                (mon_w, mon_h),
+                self.default_bottom_right_padding,
+                waiting_for_auto_enter,
+            );
+            if new_main_pos != self.main.position {
+                self.apply_live_surface_position(SurfaceId::Main, new_main_pos, emit_moved);
+            }
+            self.sync_docked_guest_position();
+        }
+
         self.remap_pending_surfaces();
     }
 
-    fn extract_output_logical_size(&self, output: &WlOutput) -> Option<(u32, u32)> {
+    fn extract_tracked_output(&self, output: &WlOutput) -> Option<TrackedOutput> {
         let info = self.output_state.info(output)?;
-        if let Some((lw, lh)) = info.logical_size {
-            if lw > 0 && lh > 0 {
-                return Some((lw as u32, lh as u32));
-            }
-        }
+        let name = info
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("output-{}", info.id));
+
+        let description = info
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let make = info.make.trim();
+                let model = info.model.trim();
+                match (make.is_empty(), model.is_empty()) {
+                    (true, true) => None,
+                    (false, true) => Some(make.to_string()),
+                    (true, false) => Some(model.to_string()),
+                    (false, false) => Some(format!("{make} {model}")),
+                }
+            });
 
         let rotated = matches!(
             info.transform,
             Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
         );
-        let mode = info
+        let mode_dims = info
             .modes
             .iter()
             .find(|m| m.current)
-            .or_else(|| info.modes.iter().find(|m| m.preferred))?;
-        output_logical_size_from_mode(
-            mode.dimensions.0,
-            mode.dimensions.1,
+            .or_else(|| info.modes.iter().find(|m| m.preferred))
+            .map(|m| m.dimensions);
+
+        let (logical_size, scale) = match derive_output_logical_size_and_scale(
+            info.logical_size,
+            mode_dims,
             info.scale_factor,
             rotated,
-        )
+        ) {
+            Some((dims, s)) => (Some(dims), s),
+            None => (None, f64::from(info.scale_factor.max(1))),
+        };
+
+        Some(TrackedOutput {
+            global_id: info.id,
+            name,
+            description,
+            logical_size,
+            scale,
+        })
     }
 
     fn apply_surface_position(&mut self, id: SurfaceId, pos: (i32, i32), emit_event: bool) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.desired_position = pos;
+            entry.needs_origin_recovery = false;
+            entry.awaiting_first_enter_recovery = false;
+        }
+        self.apply_live_surface_position(id, pos, emit_event);
+    }
+
+    fn apply_live_surface_position(&mut self, id: SurfaceId, pos: (i32, i32), emit_event: bool) {
         let clamped = {
             let Some(entry) = self.entry(id) else {
                 return;
@@ -1055,7 +1217,6 @@ impl ShellState {
         let Some(entry) = self.entry_mut(id) else {
             return;
         };
-        entry.needs_origin_recovery = false;
         let changed = entry.position != clamped;
         entry.position = clamped;
 
@@ -1092,11 +1253,13 @@ impl ShellState {
             (guest.logical_width, guest.logical_height),
             self.output_logical_size,
         ) else {
-            // In Free mode, still clamp to output bounds if output size is known.
-            let clamped = self
-                .clamp_to_known_output(guest.position, (guest.logical_width, guest.logical_height));
+            // In Free mode, still clamp live margin to output bounds without overwriting desired_position.
+            let clamped = self.clamp_to_known_output(
+                guest.desired_position,
+                (guest.logical_width, guest.logical_height),
+            );
             if clamped != guest.position {
-                self.apply_surface_position(SurfaceId::VisitGuest, clamped, true);
+                self.apply_live_surface_position(SurfaceId::VisitGuest, clamped, false);
             }
             return;
         };
@@ -1296,8 +1459,10 @@ impl ShellState {
                         scene: *scene,
                         logical_width: gw,
                         logical_height: gh,
+                        desired_position: clamped_pos,
                         position: clamped_pos,
                         needs_origin_recovery: false,
+                        awaiting_first_enter_recovery: false,
                         needs_remap: true,
                         layer: guest_layer,
                         visible: true,
@@ -1350,6 +1515,12 @@ impl ShellState {
                 self.refresh_layer_policy();
                 self.sync_docked_guest_position();
             }
+            ShellCommand::SetOutputAffinity { display_id } => {
+                if self.output_affinity.set_preferred_display_id(display_id) {
+                    let force_auto_remap = self.output_affinity.preferred_display_id().is_none();
+                    self.sync_outputs_and_affinity(None, force_auto_remap);
+                }
+            }
             ShellCommand::SetPosition { surface, x, y } => {
                 self.apply_surface_position(surface, (x, y), false);
             }
@@ -1397,7 +1568,7 @@ impl ShellState {
             if entry.logical_width == width && entry.logical_height == height {
                 return;
             }
-            self.clamp_to_known_output(entry.position, (width, height))
+            self.clamp_to_known_output(entry.desired_position, (width, height))
         };
 
         if let Some(entry) = self.entry_mut(id) {
@@ -1673,8 +1844,10 @@ impl ShellState {
     fn set_layer_drag_margin(&mut self, id: SurfaceId, target: (i32, i32), request_sync_ack: bool) {
         let mut committed_seq = None;
         if let Some(entry) = self.entry_mut(id) {
+            entry.desired_position = target;
             entry.position = target;
             entry.needs_origin_recovery = false;
+            entry.awaiting_first_enter_recovery = false;
             if let Some(mapped) = &mut entry.mapped {
                 if let SurfaceRole::Layer(ls) = &mapped.role {
                     mapped.tracking.commit_seq = mapped.tracking.commit_seq.saturating_add(1);
@@ -1801,19 +1974,30 @@ impl CompositorHandler for ShellState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         output: &WlOutput,
     ) {
-        self.refresh_output_bounds(Some(output));
+        if self.surface_id_for_wl(surface) == Some(SurfaceId::Main) {
+            if let Some(info) = self.output_state.info(output) {
+                self.output_affinity.on_main_surface_enter(info.id);
+            }
+            self.sync_outputs_and_affinity(None, false);
+        }
     }
 
     fn surface_leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
-        _output: &WlOutput,
+        surface: &WlSurface,
+        output: &WlOutput,
     ) {
+        if self.surface_id_for_wl(surface) == Some(SurfaceId::Main) {
+            if let Some(info) = self.output_state.info(output) {
+                self.output_affinity.on_main_surface_leave(info.id);
+            }
+            self.sync_outputs_and_affinity(None, false);
+        }
     }
 }
 
@@ -1822,16 +2006,16 @@ impl OutputHandler for ShellState {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        self.refresh_output_bounds(Some(&output));
+    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: WlOutput) {
+        self.sync_outputs_and_affinity(None, false);
     }
 
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        self.refresh_output_bounds(Some(&output));
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: WlOutput) {
+        self.sync_outputs_and_affinity(None, false);
     }
 
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: WlOutput) {
-        self.refresh_output_bounds(None);
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
+        self.sync_outputs_and_affinity(Some(&output), false);
     }
 }
 
@@ -2502,6 +2686,8 @@ impl WaylandShell {
             pointer_seat: None,
             overlay_mode,
             grab_coordinate_mode,
+            output_affinity: OutputAffinityTracker::new(config.display_id),
+            last_emitted_outputs: None,
             output_logical_size: None,
             default_bottom_right_padding: config.default_bottom_right_padding,
             always_on_top: config.always_on_top,
@@ -2513,8 +2699,10 @@ impl WaylandShell {
                 scene: config.initial_main_scene,
                 logical_width: config.logical_width.max(1),
                 logical_height: config.logical_height.max(1),
+                desired_position: initial_pos,
                 position: initial_pos,
                 needs_origin_recovery,
+                awaiting_first_enter_recovery: false,
                 needs_remap: true,
                 layer: initial_layer,
                 visible: true,
@@ -2545,11 +2733,11 @@ impl WaylandShell {
         // First roundtrip populates OutputState logical bounds and SeatState capabilities
         // BEFORE mapping Main so bottom-right placement applies on the very first commit!
         event_queue.roundtrip(&mut state)?;
-        state.refresh_output_bounds(None);
+        state.sync_outputs_and_affinity(None, false);
         if state.output_logical_size.is_none() {
             // Allow one extra roundtrip in case zxdg_output_v1 logical dimensions arrived late.
             event_queue.roundtrip(&mut state)?;
-            state.refresh_output_bounds(None);
+            state.sync_outputs_and_affinity(None, false);
         }
         for seat in state.seat_state.seats() {
             state.text_input.ensure_for_seat(&seat, &qh);
@@ -2615,6 +2803,24 @@ impl WaylandShell {
     #[inline]
     pub fn output_logical_size(&self) -> Option<(u32, u32)> {
         self.state.output_logical_size
+    }
+
+    /// Snapshot of currently connected Wayland `wl_output`s tracked for `Output Affinity`.
+    #[inline]
+    pub fn connected_outputs(&self) -> Vec<ConnectedOutput> {
+        self.state.output_affinity.resolve().connected_outputs
+    }
+
+    /// Connector name of the Wayland `wl_output` currently hosting the primary `Overlay Surface`.
+    #[inline]
+    pub fn active_output(&self) -> Option<String> {
+        self.state.output_affinity.resolve().active_output
+    }
+
+    /// Configured `Output Affinity` preference (`None` = `Auto`).
+    #[inline]
+    pub fn output_affinity(&self) -> Option<&str> {
+        self.state.output_affinity.preferred_display_id()
     }
 
     /// Returns `true` when the compositor advertised `zwp_text_input_manager_v3`.
@@ -2770,8 +2976,51 @@ mod tests {
 
         settings.x = Some(1280);
         settings.y = Some(720);
+        settings.display_id = Some("  DP-2  ".to_string());
         let cfg_saved = WaylandShellConfig::from_profile(&settings, scene);
         assert_eq!(cfg_saved.initial_position, Some((1280, 720)));
+        assert_eq!(cfg_saved.display_id.as_deref(), Some("DP-2"));
+    }
+
+    #[test]
+    fn output_switch_clamps_live_margin_non_destructively_and_restores_desired_position_on_reconnect(
+    ) {
+        let mut main = SurfaceEntry {
+            scene: RenderScene::main(PetState::new("black")),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (2197, 1046),
+            position: (2197, 1046),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: None,
+        };
+
+        // 1. Hot-unplug 2560x1440 external monitor -> temporarily falls back to 1440x900 internal display.
+        //    Live position clamps to (1377, 834) without overwriting desired_position or emitting SurfaceMoved.
+        let (fallback_pos, emit_on_fallback) = resolve_main_position_for_output(
+            &mut main,
+            (1440, 900),
+            DEFAULT_BOTTOM_RIGHT_PADDING,
+            false,
+        );
+        assert_eq!(fallback_pos, (1377, 834));
+        assert!(!emit_on_fallback);
+        assert_eq!(main.desired_position, (2197, 1046));
+
+        // 2. Reconnect 2560x1440 external monitor -> returns to exact saved desired_position (2197, 1046)!
+        let (restored_pos, emit_on_restore) = resolve_main_position_for_output(
+            &mut main,
+            (2560, 1440),
+            DEFAULT_BOTTOM_RIGHT_PADDING,
+            false,
+        );
+        assert_eq!(restored_pos, (2197, 1046));
+        assert!(!emit_on_restore);
     }
 
     #[test]
@@ -2810,8 +3059,10 @@ mod tests {
             scene: RenderScene::main(PetState::new("black")),
             logical_width: DEFAULT_LOGICAL_WIDTH,
             logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (1200, 650),
             position: (1200, 650),
             needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
             needs_remap: false,
             layer: SurfaceLayer::Overlay,
             visible: true,
@@ -2822,8 +3073,10 @@ mod tests {
             scene: RenderScene::guest(GuestPetState::new("KC-9P4Q2W8", "糯米", "ragdoll", true)),
             logical_width: DEFAULT_LOGICAL_WIDTH,
             logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (870, 650),
             position: (870, 650),
             needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
             needs_remap: false,
             layer: SurfaceLayer::Overlay,
             visible: true,

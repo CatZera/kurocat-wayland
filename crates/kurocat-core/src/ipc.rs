@@ -141,6 +141,22 @@ pub struct VisitStatusSummary {
     pub notice: Option<String>,
 }
 
+/// Metadata for a connected Wayland `wl_output` advertised to `DaemonCore` and the `Panel Process`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectedOutput {
+    /// Wayland connector identifier (e.g. `"eDP-1"`, `"DP-2"`), matching `ProfileSettings::display_id`.
+    pub name: String,
+    /// Optional human-readable monitor description / make & model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Logical width in compositor coordinates (`> 0`).
+    pub logical_width: u32,
+    /// Logical height in compositor coordinates (`> 0`).
+    pub logical_height: u32,
+    /// Effective output scale factor (e.g. `1.0`, `1.5`, `2.0`, `2.6667`).
+    pub scale: f64,
+}
+
 /// Full daemon state snapshot sent to the `Panel Process` on connect and state updates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
@@ -149,9 +165,32 @@ pub struct DaemonSnapshot {
     pub overlay_mode: OverlayMode,
     pub grab_coordinate_mode: GrabCoordinateMode,
     pub global_input_active: bool,
+    /// Connected Wayland `wl_output`s available for `Output Affinity` selection.
+    #[serde(default)]
+    pub connected_outputs: Vec<ConnectedOutput>,
+    /// Connector name of the `wl_output` currently hosting the primary `Overlay Surface`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_notice: Option<String>,
     pub visit: VisitStatusSummary,
+}
+
+impl DaemonSnapshot {
+    /// Returns `true` when `settings.display_id` is set to a connector name that is not currently
+    /// present in `connected_outputs` (indicating temporary hot-unplug fallback).
+    pub fn is_saved_output_offline(&self) -> bool {
+        let Some(saved) = self
+            .settings
+            .display_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        !self.connected_outputs.iter().any(|out| out.name == saved)
+    }
 }
 
 impl Default for DaemonSnapshot {
@@ -162,6 +201,8 @@ impl Default for DaemonSnapshot {
             overlay_mode: OverlayMode::OverlaySurface,
             grab_coordinate_mode: GrabCoordinateMode::Unprobed,
             global_input_active: false,
+            connected_outputs: Vec::new(),
+            active_output: None,
             status_notice: None,
             visit: VisitStatusSummary::default(),
         }
@@ -175,6 +216,10 @@ pub enum PanelCommand {
     GetSnapshot,
     UpdateSettings {
         settings: Box<ProfileSettings>,
+    },
+    SetOutputAffinity {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<String>,
     },
     SetBreed {
         breed: String,
@@ -268,6 +313,10 @@ mod tests {
     fn panel_commands_and_daemon_snapshot_round_trip_as_json() {
         let commands = vec![
             PanelCommand::GetSnapshot,
+            PanelCommand::SetOutputAffinity {
+                display_id: Some("DP-2".to_string()),
+            },
+            PanelCommand::SetOutputAffinity { display_id: None },
             PanelCommand::SetBreed {
                 breed: "ragdoll".to_string(),
             },
@@ -313,6 +362,23 @@ mod tests {
         let snapshot = DaemonSnapshot {
             overlay_mode: OverlayMode::GracefulFallback,
             grab_coordinate_mode: GrabCoordinateMode::CompositorToplevelMove,
+            connected_outputs: vec![
+                ConnectedOutput {
+                    name: "eDP-1".to_string(),
+                    description: Some("Built-in Display".to_string()),
+                    logical_width: 1440,
+                    logical_height: 900,
+                    scale: 2.6667,
+                },
+                ConnectedOutput {
+                    name: "DP-2".to_string(),
+                    description: None,
+                    logical_width: 2560,
+                    logical_height: 1440,
+                    scale: 1.0,
+                },
+            ],
+            active_output: Some("DP-2".to_string()),
             status_notice: Some("Running in xdg_toplevel Graceful Fallback".to_string()),
             visit: VisitStatusSummary {
                 my_uid: "KC-7K9M3P2".to_string(),
@@ -339,6 +405,15 @@ mod tests {
         let encoded = serde_json::to_string(&snapshot).expect("serialize snapshot");
         let decoded: DaemonSnapshot = serde_json::from_str(&encoded).expect("deserialize snapshot");
         assert_eq!(decoded, snapshot);
+        assert!(!decoded.is_saved_output_offline());
+
+        let mut pinned_online = decoded.clone();
+        pinned_online.settings.display_id = Some("DP-2".to_string());
+        assert!(!pinned_online.is_saved_output_offline());
+
+        let mut pinned_offline = pinned_online;
+        pinned_offline.settings.display_id = Some("HDMI-A-1".to_string());
+        assert!(pinned_offline.is_saved_output_offline());
     }
 
     #[test]
