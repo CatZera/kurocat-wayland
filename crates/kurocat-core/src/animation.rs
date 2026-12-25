@@ -56,12 +56,15 @@ impl PawSide {
     }
 }
 
-/// Interactive click reaction region on the pet.
+/// Interactive click/petting reaction region on the cat (5 distinct cat hit zones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClickTarget {
     Nose,
+    Chin,
     Tail,
+    Head,
+    Body,
 }
 
 /// Facial expression state triggered by hotkeys, reactions, or panel controls.

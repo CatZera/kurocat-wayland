@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_classifies_nose_tail_body_keyboard_nametag_and_empty_corners() {
+    fn hit_test_classifies_five_cat_zones_keyboard_nametag_and_tracks_deformed_pose() {
         let renderer = TinySkia2dRenderer::new();
         let pet = PetState::new("black");
         let scene = RenderScene::from(MainPetScene::new(pet).with_name_tag("小黑"));
@@ -272,23 +272,35 @@ mod tests {
             HitZone::None
         );
 
-        // Nose center (~164, 125) -> HitZone::Nose
+        // 1. Nose center (~164, 115..124) -> HitZone::Nose
         assert_eq!(
-            renderer.hit_test(&scene, 164.0, 125.0, lw, lh),
+            renderer.hit_test(&scene, 164.0, 116.0, lw, lh),
             HitZone::Nose
         );
 
-        // Forehead (~164, 96) and plump chest (~164, 180) -> HitZone::Body
+        // 2. Chin below mouth (~164, 134) -> HitZone::Chin
         assert_eq!(
-            renderer.hit_test(&scene, 164.0, 96.0, lw, lh),
-            HitZone::Body
+            renderer.hit_test(&scene, 164.0, 134.0, lw, lh),
+            HitZone::Chin
         );
+
+        // 3. Forehead (~164, 92) and ear (~132, 68) -> HitZone::Head
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 92.0, lw, lh),
+            HitZone::Head
+        );
+        assert_eq!(
+            renderer.hit_test(&scene, 132.0, 68.0, lw, lh),
+            HitZone::Head
+        );
+
+        // 4. Plump chest/torso (~164, 180) -> HitZone::Body
         assert_eq!(
             renderer.hit_test(&scene, 164.0, 180.0, lw, lh),
             HitZone::Body
         );
 
-        // Swaying tail tip/shaft on screen-right (~255, 150) -> HitZone::Tail
+        // 5. Swaying tail tip/shaft on screen-right (~255, 150) -> HitZone::Tail
         assert_eq!(
             renderer.hit_test(&scene, 255.0, 150.0, lw, lh),
             HitZone::Tail
@@ -309,6 +321,177 @@ mod tests {
             renderer.hit_test(&scene, 164.0, 293.0, lw, lh),
             HitZone::NameTag
         );
+
+        // Live deformed CatPose: leaning head right moves Nose center rightward!
+        let mut leaning = PetState::new("black");
+        leaning.set_cursor_target(1.0, 0.5);
+        for _ in 0..18 {
+            leaning.tick(1.0 / 30.0);
+        }
+        let leaning_scene = RenderScene::main(leaning);
+        assert_eq!(
+            renderer.hit_test(&leaning_scene, 177.0, 117.0, lw, lh),
+            HitZone::Nose
+        );
+    }
+
+    #[test]
+    fn renders_all_eight_breeds_and_collar_colors_across_fractional_scales_with_hit_mask_parity() {
+        let mut renderer = TinySkia2dRenderer::new();
+        let collar_options = ["none", "red", "blue", "pink", "green"];
+
+        for (idx, breed) in all_breeds().iter().enumerate() {
+            let mut settings = ProfileSettings {
+                cat_breed: breed.id.to_string(),
+                ..Default::default()
+            };
+            let chosen_collar = collar_options[idx % collar_options.len()];
+            settings
+                .extra
+                .insert("collarColor".to_string(), json!(chosen_collar));
+
+            let mut pet = PetState::from_profile(&settings);
+            pet.set_cursor_target(0.75, 0.30);
+            pet.tick(0.05);
+            let scene = RenderScene::main_with_profile(pet, &settings);
+
+            for (pw, ph, scale) in [(315, 330, 1.0_f32), (630, 660, 2.0), (840, 880, 2.6667)] {
+                let frame = renderer.render_frame(&scene, pw, ph, scale);
+                assert_transparent_corners_and_premultiplied(&frame.surface);
+                assert_compact_valid_hit_mask(&frame);
+
+                // Analytic Hit-Mask must cover >= 98.5% of rendered visible pixels
+                let (lw, lh) = (frame.logical_width, frame.logical_height);
+                let mut visible_px = 0_usize;
+                let mut covered_px = 0_usize;
+                for py in 0..ph {
+                    let ly = (((py as f32 + 0.5) / scale).floor() as i32).clamp(0, lh - 1);
+                    for px in 0..pw {
+                        if frame.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                            visible_px += 1;
+                            let lx = (((px as f32 + 0.5) / scale).floor() as i32).clamp(0, lw - 1);
+                            if frame.hit_mask.iter().any(|r| r.contains(lx, ly)) {
+                                covered_px += 1;
+                            }
+                        }
+                    }
+                }
+                let recall = (covered_px as f64) / (visible_px.max(1) as f64);
+                assert!(
+                    recall >= 0.985,
+                    "breed {} (collar={}) scale {} hit-mask recall {:.4} < 0.985",
+                    breed.id,
+                    chosen_collar,
+                    scale,
+                    recall
+                );
+            }
+        }
+
+        // Verify local collarColor in ProfileSettings.extra visibly alters neck pixels
+        let mut settings_none = ProfileSettings {
+            cat_breed: "white".to_string(),
+            ..Default::default()
+        };
+        settings_none
+            .extra
+            .insert("collarColor".to_string(), json!("none"));
+        let mut settings_red = settings_none.clone();
+        settings_red
+            .extra
+            .insert("collarColor".to_string(), json!("red"));
+
+        let f_none = renderer.render_frame(
+            &RenderScene::main_with_profile(PetState::from_profile(&settings_none), &settings_none),
+            315,
+            330,
+            1.0,
+        );
+        let f_red = renderer.render_frame(
+            &RenderScene::main_with_profile(PetState::from_profile(&settings_red), &settings_red),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(
+            f_none.surface.pixels, f_red.surface.pixels,
+            "expected collarColor='red' to render visible collar vs 'none'"
+        );
+
+        // Verify scruff-drag dangle + dizzy spiral eyes render cleanly with matching Analytic Hit-Mask
+        let mut dizzy_pet = PetState::new("ragdoll");
+        dizzy_pet.on_drag_start();
+        for dir in [1.0_f32, -1.0, 1.0, -1.0] {
+            for _ in 0..3 {
+                dizzy_pet.on_drag_move(dir * 1300.0, 0.0);
+                dizzy_pet.tick(0.03);
+            }
+        }
+        let dizzy_scene = RenderScene::main(dizzy_pet);
+        let dizzy_frame = renderer.render_frame(&dizzy_scene, 630, 660, 2.0);
+        assert_transparent_corners_and_premultiplied(&dizzy_frame.surface);
+        assert_compact_valid_hit_mask(&dizzy_frame);
+
+        // Verify all 5 hit-zone reactions and deep-sleep loaf visibly change pixels and maintain >= 98.5% hit-mask recall
+        let rest_pet = PetState::new("orange-tabby");
+        let rest_frame = renderer.render_frame(&RenderScene::main(rest_pet.clone()), 315, 330, 1.0);
+
+        let mut reaction_pets: Vec<(&str, PetState)> = Vec::new();
+        for (label, target) in [
+            ("nose", kurocat_core::ClickTarget::Nose),
+            ("chin", kurocat_core::ClickTarget::Chin),
+            ("tail", kurocat_core::ClickTarget::Tail),
+            ("head", kurocat_core::ClickTarget::Head),
+            ("body", kurocat_core::ClickTarget::Body),
+        ] {
+            let mut p = rest_pet.clone();
+            p.trigger_click_reaction(target);
+            p.tick(0.06);
+            reaction_pets.push((label, p));
+        }
+
+        let mut sleep_pet = rest_pet.clone();
+        for _ in 0..350 {
+            sleep_pet.tick(0.1);
+        }
+        reaction_pets.push(("sleep_loaf", sleep_pet));
+
+        let mut swing_pet = rest_pet;
+        swing_pet.on_drag_start();
+        for _ in 0..6 {
+            swing_pet.on_drag_move(1100.0, 0.0);
+            swing_pet.tick(0.03);
+        }
+        reaction_pets.push(("scruff_swing", swing_pet));
+
+        for (label, p) in reaction_pets {
+            let f = renderer.render_frame(&RenderScene::main(p), 315, 330, 1.0);
+            assert_ne!(
+                f.surface.pixels, rest_frame.surface.pixels,
+                "expected {label} pose to visibly differ from rest pose"
+            );
+            assert_transparent_corners_and_premultiplied(&f.surface);
+            assert_compact_valid_hit_mask(&f);
+
+            let mut visible = 0_usize;
+            let mut covered = 0_usize;
+            for py in 0..330 {
+                for px in 0..315 {
+                    if f.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                        visible += 1;
+                        if f.hit_mask.iter().any(|r| r.contains(px as i32, py as i32)) {
+                            covered += 1;
+                        }
+                    }
+                }
+            }
+            let recall = (covered as f64) / (visible.max(1) as f64);
+            assert!(
+                recall >= 0.985,
+                "pose {label} analytic hit-mask recall {:.4} < 0.985 ({covered}/{visible})",
+                recall
+            );
+        }
     }
 
     #[test]

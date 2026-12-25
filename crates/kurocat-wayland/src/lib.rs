@@ -13,7 +13,7 @@ pub use geometry::{
     default_bottom_right_logical, effective_input_region, fractional_physical_size,
     guest_dock_position, layer_for_pet, layers_for_visit_stack, output_logical_size_from_mode,
     scale_factor_from_120, scaled_logical_size, should_recover_origin, DragStepOutcome,
-    LayerDragSession, SurfaceId, SurfaceLayer, BESIDE_DOCK_GAP_LOGICAL_PX,
+    DragVelocityEstimator, LayerDragSession, SurfaceId, SurfaceLayer, BESIDE_DOCK_GAP_LOGICAL_PX,
     DRAG_THRESHOLD_LOGICAL_PX, EDGE_DOCK_PADDING_LOGICAL_PX, FRACTIONAL_SCALE_DENOMINATOR,
     MAIN_SURFACE_NAMESPACE, MIN_EDGE_PEEK_LOGICAL_PX, MIN_EDGE_PEEK_RATIO,
     VISIT_GUEST_SURFACE_NAMESPACE,

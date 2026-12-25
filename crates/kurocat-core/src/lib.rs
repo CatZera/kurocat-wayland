@@ -8,10 +8,13 @@ pub mod animation;
 pub mod breeds;
 pub mod ipc;
 pub mod profile;
+pub mod rig;
 pub mod state;
 
 pub use animation::{ClickTarget, PawSide, PetExpression, SpeechBubble};
-pub use breeds::{all_breeds, breed_palette, canonical_breed_id, BreedPalette, BreedPattern, Rgba};
+pub use breeds::{
+    all_breeds, breed_palette, canonical_breed_id, BreedPalette, BreedPattern, CollarColor, Rgba,
+};
 pub use ipc::{
     default_ipc_socket_path, ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode,
     PanelCommand, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
@@ -25,5 +28,9 @@ pub use profile::{
     normalize_opacity, normalize_scale, normalize_sound_volume, normalize_visit_uid,
     normalize_visit_uid_input, save_settings, save_settings_in, save_settings_to_path,
     settings_path_in, ProfileError, ProfileSettings,
+};
+pub use rig::{
+    CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D, BODY_SLICES,
+    CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y,
 };
 pub use state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
