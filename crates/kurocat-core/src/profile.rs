@@ -603,9 +603,10 @@ impl ProfileSettings {
         }
     }
 
-    /// Persist `hoverFadeMode` (`"on"` or `"off"`) in `self.extra`.
+    /// Persist `hoverFadeMode` (`"locked"` or `"off"`) in `self.extra` so official KuroCat
+    /// preserves the setting instead of resetting unrecognized values to `"off"`.
     pub fn set_hover_fade_enabled(&mut self, enabled: bool) {
-        let val = if enabled { "on" } else { "off" };
+        let val = if enabled { "locked" } else { "off" };
         self.extra.insert(
             EXTRA_KEY_HOVER_FADE_MODE.to_string(),
             serde_json::Value::String(val.to_string()),
@@ -1032,14 +1033,23 @@ pub fn autostart_desktop_path_in(config_home_dir: &Path) -> PathBuf {
         .join(AUTOSTART_DESKTOP_FILE_NAME)
 }
 
-fn format_desktop_exec_arg(exec_path: &Path) -> String {
+/// Strip any trailing Linux `/proc/self/exe` `" (deleted)"` suffix from an executable path
+/// (falling back to `"/usr/bin/kurocat-wayland"` if empty).
+pub fn sanitize_autostart_exec_path(exec_path: &Path) -> PathBuf {
     let raw = exec_path.to_string_lossy();
     let trimmed = raw.trim();
-    let clean = if trimmed.is_empty() {
-        "/usr/bin/kurocat-wayland"
+    let stripped = trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        PathBuf::from("/usr/bin/kurocat-wayland")
     } else {
-        trimmed
-    };
+        PathBuf::from(stripped)
+    }
+}
+
+fn format_desktop_exec_arg(exec_path: &Path) -> String {
+    let sanitized = sanitize_autostart_exec_path(exec_path);
+    let raw = sanitized.to_string_lossy();
+    let clean = raw.as_ref();
     let needs_quoting = clean.chars().any(|c| {
         c.is_whitespace()
             || matches!(
@@ -1669,10 +1679,28 @@ mod tests {
         loaded.set_autostart_enabled(true);
         save_settings_to_path(&settings_path, &loaded).expect("save enabled");
 
+        let saved_on: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            saved_on["hoverFadeMode"],
+            json!("locked"),
+            "set_hover_fade_enabled(true) must persist official KuroCat value \"locked\""
+        );
+
         let reloaded = load_settings_from_path(&settings_path).expect("reload enabled");
         assert!(reloaded.hover_fade_enabled());
         assert!(reloaded.autostart_enabled());
         assert_eq!(reloaded.extra.get("customFlag"), Some(&json!(42)));
+
+        for accepted in ["on", "fade", "ctrl", "locked"] {
+            let mut s = ProfileSettings::default();
+            s.extra
+                .insert(EXTRA_KEY_HOVER_FADE_MODE.to_string(), json!(accepted));
+            assert!(
+                s.hover_fade_enabled(),
+                "hover_fade_enabled() must accept {accepted:?}"
+            );
+        }
     }
 
     #[test]
@@ -1720,6 +1748,25 @@ mod tests {
             let name = entry.unwrap().file_name().into_string().unwrap();
             assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
         }
+
+        // Strip trailing Linux `/proc/self/exe` `" (deleted)"` suffix after in-place binary upgrade
+        let upgraded_exec = Path::new("/usr/bin/kurocat-wayland (deleted)");
+        sync_xdg_autostart_in(dir.path(), true, upgraded_exec).expect("create upgraded autostart");
+        let upgraded_content = fs::read_to_string(&created_path).unwrap();
+        assert!(
+            upgraded_content.contains("Exec=/usr/bin/kurocat-wayland\n"),
+            "expected stripped Exec=, got:\n{upgraded_content}"
+        );
+        assert!(!upgraded_content.contains("(deleted)"));
+
+        let upgraded_spaced = Path::new("/opt/kuro cat/kurocat-wayland (deleted)");
+        sync_xdg_autostart_in(dir.path(), true, upgraded_spaced)
+            .expect("create upgraded spaced autostart");
+        let upgraded_spaced_content = fs::read_to_string(&created_path).unwrap();
+        assert!(
+            upgraded_spaced_content.contains("Exec=\"/opt/kuro cat/kurocat-wayland\"\n"),
+            "expected stripped quoted Exec=, got:\n{upgraded_spaced_content}"
+        );
 
         // Disable removes com.kurocat.pet.desktop cleanly and is idempotent while leaving sibling intact
         sync_xdg_autostart_in(dir.path(), false, exec_with_space).expect("remove autostart");

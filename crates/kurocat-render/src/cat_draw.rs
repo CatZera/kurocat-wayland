@@ -473,6 +473,44 @@ fn default_name_tag_rect(center_x: f32, label: &str) -> DesignRect {
 }
 
 /// Hit-test a logical coordinate `(logical_x, logical_y)` within `(logical_w, logical_h)`
+/// against a borrowed [`MainPetScene`] with zero scene cloning.
+pub(crate) fn hit_test_main(
+    main: &MainPetScene,
+    logical_x: f32,
+    logical_y: f32,
+    logical_w: f32,
+    logical_h: f32,
+) -> HitZone {
+    hit_test_layout(
+        logical_x,
+        logical_y,
+        logical_w,
+        logical_h,
+        || SceneLayout::from_main(main),
+        |layout, dx, dy| point_in_main_forelimbs(main, layout, dx, dy),
+    )
+}
+
+/// Hit-test a logical coordinate `(logical_x, logical_y)` within `(logical_w, logical_h)`
+/// against a borrowed [`GuestPetScene`] with zero scene cloning.
+pub(crate) fn hit_test_guest(
+    guest: &GuestPetScene,
+    logical_x: f32,
+    logical_y: f32,
+    logical_w: f32,
+    logical_h: f32,
+) -> HitZone {
+    hit_test_layout(
+        logical_x,
+        logical_y,
+        logical_w,
+        logical_h,
+        || SceneLayout::from_guest(guest),
+        |layout, dx, dy| point_in_guest_forelimbs(guest, layout, dx, dy),
+    )
+}
+
+/// Hit-test a logical coordinate `(logical_x, logical_y)` within `(logical_w, logical_h)`
 /// against all 5 live deformed cat zones (`Nose`, `Chin`, `Tail`, `Head`, `Body`) + `Keyboard` + `NameTag`.
 pub(crate) fn hit_test_scene(
     scene: &RenderScene,
@@ -480,6 +518,22 @@ pub(crate) fn hit_test_scene(
     logical_y: f32,
     logical_w: f32,
     logical_h: f32,
+) -> HitZone {
+    match scene {
+        RenderScene::Main(main) => hit_test_main(main, logical_x, logical_y, logical_w, logical_h),
+        RenderScene::Guest(guest) => {
+            hit_test_guest(guest, logical_x, logical_y, logical_w, logical_h)
+        }
+    }
+}
+
+fn hit_test_layout(
+    logical_x: f32,
+    logical_y: f32,
+    logical_w: f32,
+    logical_h: f32,
+    build_layout: impl FnOnce() -> SceneLayout,
+    in_forelimbs: impl FnOnce(&SceneLayout, f32, f32) -> bool,
 ) -> HitZone {
     if !logical_x.is_finite()
         || !logical_y.is_finite()
@@ -502,7 +556,7 @@ pub(crate) fn hit_test_scene(
         logical_h.round().max(1.0) as u32,
     );
     let (dx, dy) = vp.logical_to_design(logical_x, logical_y);
-    let layout = SceneLayout::from_scene(scene);
+    let layout = build_layout();
 
     if let Some(tag_rect) = layout.name_tag_rect {
         if tag_rect.contains(dx, dy) {
@@ -555,7 +609,7 @@ pub(crate) fn hit_test_scene(
     }
 
     // 5. Continuous mochi torso, forelimbs & hind paws
-    if point_in_cat_torso(&layout, dx, dy) || point_in_scene_forelimbs(scene, &layout, dx, dy) {
+    if point_in_cat_torso(&layout, dx, dy) || in_forelimbs(&layout, dx, dy) {
         return HitZone::Body;
     }
 
@@ -639,38 +693,39 @@ fn point_in_cat_torso(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
     false
 }
 
-fn point_in_scene_forelimbs(scene: &RenderScene, layout: &SceneLayout, dx: f32, dy: f32) -> bool {
-    let (left_paw, right_paw) = match scene {
-        RenderScene::Main(main) => {
-            if let (Some(kb_rect), Some(mp_rect)) = (layout.keyboard_rect, layout.mouse_pad_rect) {
-                let ptr = compute_pointer_anchor(
-                    mp_rect,
-                    main.trackpad_enabled,
-                    main.pet.cursor_position,
-                );
-                let (rl, _, rr, _) = compute_main_forepaw_targets(kb_rect, ptr, &main.pet);
-                (
-                    layout.adjust_paw_for_pose(rl, -1.0),
-                    layout.adjust_paw_for_pose(rr, 1.0),
-                )
-            } else {
-                let (l_pt, _, r_pt, _) = compute_pure_main_forepaws(layout);
-                (l_pt, r_pt)
-            }
-        }
-        RenderScene::Guest(guest_scene) => {
-            let cx = layout.cat_cx;
-            let raw_y = if guest_scene.guest.prop == CompanionProp::Book {
-                224.0
-            } else {
-                219.0
-            };
-            (
-                layout.adjust_paw_for_pose((cx - 20.0, raw_y), -1.0),
-                layout.adjust_paw_for_pose((cx + 20.0, raw_y), 1.0),
-            )
-        }
+fn point_in_main_forelimbs(main: &MainPetScene, layout: &SceneLayout, dx: f32, dy: f32) -> bool {
+    let (left_paw, right_paw) = if let (Some(kb_rect), Some(mp_rect)) =
+        (layout.keyboard_rect, layout.mouse_pad_rect)
+    {
+        let ptr = compute_pointer_anchor(mp_rect, main.trackpad_enabled, main.pet.cursor_position);
+        let (rl, _, rr, _) = compute_main_forepaw_targets(kb_rect, ptr, &main.pet);
+        (
+            layout.adjust_paw_for_pose(rl, -1.0),
+            layout.adjust_paw_for_pose(rr, 1.0),
+        )
+    } else {
+        let (l_pt, _, r_pt, _) = compute_pure_main_forepaws(layout);
+        (l_pt, r_pt)
     };
+
+    dist_sq_to_segment((dx, dy), layout.left_shoulder, left_paw) <= 11.5 * 11.5
+        || dist_sq_to_segment((dx, dy), layout.right_shoulder, right_paw) <= 11.5 * 11.5
+}
+
+fn point_in_guest_forelimbs(
+    guest_scene: &GuestPetScene,
+    layout: &SceneLayout,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    let cx = layout.cat_cx;
+    let raw_y = if guest_scene.guest.prop == CompanionProp::Book {
+        224.0
+    } else {
+        219.0
+    };
+    let left_paw = layout.adjust_paw_for_pose((cx - 20.0, raw_y), -1.0);
+    let right_paw = layout.adjust_paw_for_pose((cx + 20.0, raw_y), 1.0);
 
     dist_sq_to_segment((dx, dy), layout.left_shoulder, left_paw) <= 11.5 * 11.5
         || dist_sq_to_segment((dx, dy), layout.right_shoulder, right_paw) <= 11.5 * 11.5

@@ -29,12 +29,12 @@ pub use profile::{
     normalize_client_uid, normalize_display_id, normalize_menu_height, normalize_menu_width,
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
     normalize_visit_uid, normalize_visit_uid_input, parse_niri_hide_app_ids,
-    resolve_autostart_desktop_path_from_env, sanitize_cat_name_tag, save_settings,
-    save_settings_in, save_settings_to_path, settings_path_in, sync_xdg_autostart_at,
-    sync_xdg_autostart_in, ProfileError, ProfileSettings, AUTOSTART_DESKTOP_FILE_NAME,
-    EXTRA_KEY_AUTOSTART, EXTRA_KEY_CAT_NAME_TAGS, EXTRA_KEY_COLLAR_COLOR,
-    EXTRA_KEY_DESK_PERIPHERALS_HIDDEN, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_HOVER_FADE_MODE,
-    EXTRA_KEY_NIRI_HIDE_APP_IDS, MAX_CAT_NAME_TAG_CHARS,
+    resolve_autostart_desktop_path_from_env, sanitize_autostart_exec_path, sanitize_cat_name_tag,
+    save_settings, save_settings_in, save_settings_to_path, settings_path_in,
+    sync_xdg_autostart_at, sync_xdg_autostart_in, ProfileError, ProfileSettings,
+    AUTOSTART_DESKTOP_FILE_NAME, EXTRA_KEY_AUTOSTART, EXTRA_KEY_CAT_NAME_TAGS,
+    EXTRA_KEY_COLLAR_COLOR, EXTRA_KEY_DESK_PERIPHERALS_HIDDEN, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    EXTRA_KEY_HOVER_FADE_MODE, EXTRA_KEY_NIRI_HIDE_APP_IDS, MAX_CAT_NAME_TAG_CHARS,
 };
 pub use rig::{
     CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D, BODY_SLICES,

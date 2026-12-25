@@ -206,6 +206,7 @@ pub enum ShellCommand {
         logical_size: Option<(u32, u32)>,
         position: Option<(i32, i32)>,
         dock_mode: GuestDockMode,
+        visible: bool,
     },
     /// Detach and destroy the `VisitGuest` surface when visiting ends.
     DetachGuest,
@@ -465,9 +466,9 @@ fn coordinate_surface_present(
     Ok(true)
 }
 
-fn reap_unmapped_surfaces<S>(
+fn reap_unmapped_surfaces<S, R: PetRenderer + ?Sized>(
     unmapped: &mut Vec<S>,
-    renderer: &mut dyn PetRenderer,
+    renderer: &mut R,
     id_of: impl Fn(&S) -> PresentSurfaceId,
 ) {
     for surface in unmapped.drain(..) {
@@ -624,7 +625,7 @@ impl Drop for MappedSurface {
 
 /// Logical metadata and optional Wayland mapping for a managed surface (`Main` or `VisitGuest`).
 #[derive(Debug)]
-struct SurfaceEntry {
+struct SurfaceEntry<M = MappedSurface> {
     scene: RenderScene,
     logical_width: u32,
     logical_height: u32,
@@ -636,7 +637,7 @@ struct SurfaceEntry {
     layer: SurfaceLayer,
     visible: bool,
     last_hit_mask: Vec<LogicalRect>,
-    mapped: Option<MappedSurface>,
+    mapped: Option<M>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -701,11 +702,10 @@ fn resolve_main_position_for_output(
     }
 }
 
-fn record_layer_surface_closed(
+fn record_layer_surface_closed<M>(
     id: SurfaceId,
-    main: &mut SurfaceEntry,
-    guest: &mut Option<SurfaceEntry>,
-    should_exit: &mut bool,
+    main: &mut SurfaceEntry<M>,
+    guest: &mut Option<SurfaceEntry<M>>,
     events: &mut VecDeque<WaylandEvent>,
 ) {
     let entry = match id {
@@ -718,8 +718,176 @@ fn record_layer_surface_closed(
             entry.needs_remap = true;
         }
     }
-    let _ = should_exit;
     events.push_back(WaylandEvent::OverlaySurfaceClosed { surface: id });
+}
+
+fn record_pointer_hover_on(
+    hovered_surface: &mut Option<SurfaceId>,
+    surface_id: SurfaceId,
+    logical_pos: (f64, f64),
+    events: &mut VecDeque<WaylandEvent>,
+) {
+    if let Some(prev) = hovered_surface.replace(surface_id) {
+        if prev != surface_id {
+            events.push_back(WaylandEvent::PointerLeft { surface: prev });
+        }
+    }
+    events.push_back(WaylandEvent::PointerMoved {
+        surface: surface_id,
+        logical_x: logical_pos.0,
+        logical_y: logical_pos.1,
+    });
+}
+
+fn clear_pointer_hover_if_matches(
+    hovered_surface: &mut Option<SurfaceId>,
+    surface_id: SurfaceId,
+    events: &mut VecDeque<WaylandEvent>,
+) -> bool {
+    if *hovered_surface == Some(surface_id) {
+        *hovered_surface = None;
+        events.push_back(WaylandEvent::PointerLeft {
+            surface: surface_id,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn unmap_surface_slot<M>(
+    id: SurfaceId,
+    main: &mut SurfaceEntry<M>,
+    guest: &mut Option<SurfaceEntry<M>>,
+    unmapped_surfaces: &mut Vec<M>,
+    hovered_surface: &mut Option<SurfaceId>,
+    active_drag: &mut Option<ActiveDrag>,
+    events: &mut VecDeque<WaylandEvent>,
+) {
+    if active_drag.as_ref().is_some_and(|d| d.surface == id) {
+        if let Some(drag) = active_drag.take() {
+            if drag.emitted_drag_start {
+                events.push_back(WaylandEvent::SurfaceDragEnded { surface: id });
+            }
+        }
+    }
+    clear_pointer_hover_if_matches(hovered_surface, id, events);
+    let entry = match id {
+        SurfaceId::Main => Some(main),
+        SurfaceId::VisitGuest => guest.as_mut(),
+    };
+    if let Some(mapped) = entry.and_then(|e| e.mapped.take()) {
+        unmapped_surfaces.push(mapped);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shutdown_surface_slots<M, R: PetRenderer + ?Sized>(
+    main: &mut SurfaceEntry<M>,
+    guest: &mut Option<SurfaceEntry<M>>,
+    unmapped_surfaces: &mut Vec<M>,
+    hovered_surface: &mut Option<SurfaceId>,
+    active_drag: &mut Option<ActiveDrag>,
+    events: &mut VecDeque<WaylandEvent>,
+    renderer: &mut R,
+    id_of: impl Fn(&M) -> PresentSurfaceId,
+    flush: impl FnOnce(),
+) {
+    unmap_surface_slot(
+        SurfaceId::VisitGuest,
+        main,
+        guest,
+        unmapped_surfaces,
+        hovered_surface,
+        active_drag,
+        events,
+    );
+    unmap_surface_slot(
+        SurfaceId::Main,
+        main,
+        guest,
+        unmapped_surfaces,
+        hovered_surface,
+        active_drag,
+        events,
+    );
+    reap_unmapped_surfaces(unmapped_surfaces, renderer, id_of);
+    flush();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestMapAction {
+    Map,
+    Unmap,
+    StayUnmapped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestAttachOutcome {
+    scene_changed: bool,
+    resize_to: Option<(u32, u32)>,
+    update_position: bool,
+    map_action: GuestMapAction,
+}
+
+fn upsert_guest_entry<M>(
+    guest: &mut Option<SurfaceEntry<M>>,
+    scene: RenderScene,
+    logical_size: (u32, u32),
+    clamped_pos: (i32, i32),
+    guest_layer: SurfaceLayer,
+    visible: bool,
+) -> GuestAttachOutcome {
+    let (gw, gh) = logical_size;
+    if let Some(existing) = guest {
+        let size_changed = existing.logical_width != gw || existing.logical_height != gh;
+        let scene_changed = existing.scene != scene;
+        if scene_changed {
+            existing.scene = scene;
+        }
+        existing.visible = visible;
+        if !visible {
+            existing.needs_remap = false;
+        }
+        let map_action = if visible {
+            GuestMapAction::Map
+        } else if existing.mapped.is_some() {
+            GuestMapAction::Unmap
+        } else {
+            GuestMapAction::StayUnmapped
+        };
+        GuestAttachOutcome {
+            scene_changed,
+            resize_to: size_changed.then_some((gw, gh)),
+            update_position: true,
+            map_action,
+        }
+    } else {
+        *guest = Some(SurfaceEntry {
+            scene,
+            logical_width: gw,
+            logical_height: gh,
+            desired_position: clamped_pos,
+            position: clamped_pos,
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: visible,
+            layer: guest_layer,
+            visible,
+            last_hit_mask: Vec::new(),
+            mapped: None,
+        });
+        GuestAttachOutcome {
+            scene_changed: false,
+            resize_to: None,
+            update_position: false,
+            map_action: if visible {
+                GuestMapAction::Map
+            } else {
+                GuestMapAction::StayUnmapped
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -754,6 +922,7 @@ struct ShellState {
     modifiers: Modifiers,
     pointer: Option<WlPointer>,
     pointer_seat: Option<WlSeat>,
+    hovered_surface: Option<SurfaceId>,
 
     overlay_mode: OverlayMode,
     grab_coordinate_mode: GrabCoordinateMode,
@@ -974,22 +1143,45 @@ impl ShellState {
         if self.inline_chat.is_active_on(id) {
             self.set_inline_chat(id, false, true);
         }
-        if self.active_drag.as_ref().is_some_and(|d| d.surface == id) {
-            if let Some(drag) = self.active_drag.take() {
-                if drag.emitted_drag_start {
-                    self.events
-                        .push_back(WaylandEvent::SurfaceDragEnded { surface: id });
-                }
-            }
-        }
-        if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.take()) {
-            self.unmapped_surfaces.push(mapped);
-        }
+        unmap_surface_slot(
+            id,
+            &mut self.main,
+            &mut self.guest,
+            &mut self.unmapped_surfaces,
+            &mut self.hovered_surface,
+            &mut self.active_drag,
+            &mut self.events,
+        );
     }
 
     fn unmap_all_for_shutdown(&mut self) {
         self.unmap_surface(SurfaceId::VisitGuest);
         self.unmap_surface(SurfaceId::Main);
+    }
+
+    fn shutdown<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
+        self.should_exit = true;
+        self.pending_taps.clear();
+        self.output_affinity.clear_main_surface_enter();
+        for id in [SurfaceId::VisitGuest, SurfaceId::Main] {
+            if self.inline_chat.is_active_on(id) {
+                self.set_inline_chat(id, false, true);
+            }
+        }
+        let conn = self.conn.clone();
+        shutdown_surface_slots(
+            &mut self.main,
+            &mut self.guest,
+            &mut self.unmapped_surfaces,
+            &mut self.hovered_surface,
+            &mut self.active_drag,
+            &mut self.events,
+            renderer,
+            |m| m.tracking.present_id,
+            || {
+                let _ = conn.flush();
+            },
+        );
     }
 
     /// Update `wl_surface.set_input_region` only when the effective region actually changed.
@@ -1418,6 +1610,7 @@ impl ShellState {
                 logical_size,
                 position,
                 dock_mode,
+                visible,
             } => {
                 self.guest_dock_mode = dock_mode;
                 let (gw, gh) = logical_size
@@ -1457,37 +1650,29 @@ impl ShellState {
                     self.inline_chat.compose_for(SurfaceId::VisitGuest).cloned(),
                 );
 
-                if let Some(existing) = &mut self.guest {
-                    let size_changed =
-                        existing.logical_width != gw || existing.logical_height != gh;
-                    if existing.scene != *scene {
-                        existing.scene = *scene;
-                        if let Some(mapped) = &mut existing.mapped {
-                            mapped.tracking.needs_redraw = true;
-                        }
+                let outcome = upsert_guest_entry(
+                    &mut self.guest,
+                    *scene,
+                    (gw, gh),
+                    clamped_pos,
+                    guest_layer,
+                    visible,
+                );
+                if outcome.scene_changed {
+                    if let Some(mapped) = self.guest.as_mut().and_then(|g| g.mapped.as_mut()) {
+                        mapped.tracking.needs_redraw = true;
                     }
-                    existing.visible = true;
-                    if size_changed {
-                        self.resize_surface(SurfaceId::VisitGuest, gw, gh);
-                    }
+                }
+                if let Some((rw, rh)) = outcome.resize_to {
+                    self.resize_surface(SurfaceId::VisitGuest, rw, rh);
+                }
+                if outcome.update_position {
                     self.apply_surface_position(SurfaceId::VisitGuest, clamped_pos, false);
-                    self.map_surface(SurfaceId::VisitGuest);
-                } else {
-                    self.guest = Some(SurfaceEntry {
-                        scene: *scene,
-                        logical_width: gw,
-                        logical_height: gh,
-                        desired_position: clamped_pos,
-                        position: clamped_pos,
-                        needs_origin_recovery: false,
-                        awaiting_first_enter_recovery: false,
-                        needs_remap: true,
-                        layer: guest_layer,
-                        visible: true,
-                        last_hit_mask: Vec::new(),
-                        mapped: None,
-                    });
-                    self.map_surface(SurfaceId::VisitGuest);
+                }
+                match outcome.map_action {
+                    GuestMapAction::Map => self.map_surface(SurfaceId::VisitGuest),
+                    GuestMapAction::Unmap => self.unmap_surface(SurfaceId::VisitGuest),
+                    GuestMapAction::StayUnmapped => {}
                 }
                 self.refresh_layer_policy();
             }
@@ -2083,13 +2268,7 @@ impl LayerShellHandler for ShellState {
             id
         );
         self.unmap_surface(id);
-        record_layer_surface_closed(
-            id,
-            &mut self.main,
-            &mut self.guest,
-            &mut self.should_exit,
-            &mut self.events,
-        );
+        record_layer_surface_closed(id, &mut self.main, &mut self.guest, &mut self.events);
     }
 
     fn configure(
@@ -2233,6 +2412,11 @@ impl SeatHandler for ShellState {
             if let Some(drag_surface) = self.active_drag.as_ref().map(|d| d.surface) {
                 self.finish_or_cancel_active_drag(drag_surface);
             }
+            if let Some(hovered_id) = self.hovered_surface.take() {
+                self.events.push_back(WaylandEvent::PointerLeft {
+                    surface: hovered_id,
+                });
+            }
             if let Some(ptr) = self.pointer.take() {
                 ptr.release();
             }
@@ -2254,6 +2438,11 @@ impl SeatHandler for ShellState {
             }
         }
         if self.pointer_seat.as_ref() == Some(&seat) {
+            if let Some(hovered_id) = self.hovered_surface.take() {
+                self.events.push_back(WaylandEvent::PointerLeft {
+                    surface: hovered_id,
+                });
+            }
             if let Some(ptr) = self.pointer.take() {
                 ptr.release();
             }
@@ -2354,24 +2543,29 @@ impl PointerHandler for ShellState {
 
             match event.kind {
                 PointerEventKind::Enter { .. } => {
-                    self.events.push_back(WaylandEvent::PointerMoved {
-                        surface: surface_id,
-                        logical_x: event.position.0,
-                        logical_y: event.position.1,
-                    });
+                    record_pointer_hover_on(
+                        &mut self.hovered_surface,
+                        surface_id,
+                        event.position,
+                        &mut self.events,
+                    );
                 }
                 PointerEventKind::Leave { .. } => {
                     self.finish_or_cancel_active_drag(surface_id);
+                    if self.hovered_surface == Some(surface_id) {
+                        self.hovered_surface = None;
+                    }
                     self.events.push_back(WaylandEvent::PointerLeft {
                         surface: surface_id,
                     });
                 }
                 PointerEventKind::Motion { .. } => {
-                    self.events.push_back(WaylandEvent::PointerMoved {
-                        surface: surface_id,
-                        logical_x: event.position.0,
-                        logical_y: event.position.1,
-                    });
+                    record_pointer_hover_on(
+                        &mut self.hovered_surface,
+                        surface_id,
+                        event.position,
+                        &mut self.events,
+                    );
                     if self
                         .active_drag
                         .as_ref()
@@ -2723,6 +2917,7 @@ impl WaylandShell {
             modifiers: Modifiers::default(),
             pointer: None,
             pointer_seat: None,
+            hovered_surface: None,
             overlay_mode,
             grab_coordinate_mode,
             output_affinity: OutputAffinityTracker::new(config.display_id),
@@ -2954,8 +3149,17 @@ impl WaylandShell {
         Ok(self.state.events.drain(..).collect())
     }
 
+    /// Deterministically unmap all managed surfaces, release per-surface renderer resources
+    /// (`PetRenderer::release_surface`) strictly BEFORE dropping any `WlSurface` (ADR 0007),
+    /// and flush the Wayland socket.
+    pub fn shutdown<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
+        self.local_commands.clear();
+        self.state.shutdown(renderer);
+    }
+
     /// Drive `WaylandShell` continuously at `frame_interval` until `should_exit()` becomes `true`
-    /// or `on_tick(shell, elapsed_dt, events)` returns `false`.
+    /// or `on_tick(shell, elapsed_dt, events)` returns `false`, always running [`Self::shutdown`]
+    /// on exit so renderer resources release strictly before Wayland surfaces drop.
     pub fn run<F>(
         &mut self,
         renderer: &mut dyn PetRenderer,
@@ -2966,22 +3170,26 @@ impl WaylandShell {
         F: FnMut(&mut Self, Duration, Vec<WaylandEvent>) -> bool,
     {
         let mut last_tick = Instant::now();
-        let initial_events = self.step(renderer, Some(Duration::ZERO))?;
-        if !on_tick(self, Duration::ZERO, initial_events) {
-            return Ok(());
-        }
-
-        while !self.should_exit() {
-            let events = self.step(renderer, Some(frame_interval))?;
-            let now = Instant::now();
-            let dt = now.saturating_duration_since(last_tick);
-            last_tick = now;
-
-            if !on_tick(self, dt, events) {
-                break;
+        let res = (|| {
+            let initial_events = self.step(renderer, Some(Duration::ZERO))?;
+            if !on_tick(self, Duration::ZERO, initial_events) {
+                return Ok(());
             }
-        }
-        Ok(())
+
+            while !self.should_exit() {
+                let events = self.step(renderer, Some(frame_interval))?;
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last_tick);
+                last_tick = now;
+
+                if !on_tick(self, dt, events) {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.shutdown(renderer);
+        res
     }
 }
 
@@ -3094,7 +3302,7 @@ mod tests {
 
     #[test]
     fn layer_surface_closure_marks_needs_remap_without_exiting_or_dropping_guest() {
-        let mut main = SurfaceEntry {
+        let mut main: SurfaceEntry = SurfaceEntry {
             scene: RenderScene::main(PetState::new("black")),
             logical_width: DEFAULT_LOGICAL_WIDTH,
             logical_height: DEFAULT_LOGICAL_HEIGHT,
@@ -3122,29 +3330,17 @@ mod tests {
             last_hit_mask: Vec::new(),
             mapped: None,
         });
-        let mut should_exit = false;
+        let should_exit = false;
         let mut events = VecDeque::new();
 
         // Closing Main Overlay Surface (e.g. DPMS sleep / lid close / monitor unplug)
-        record_layer_surface_closed(
-            SurfaceId::Main,
-            &mut main,
-            &mut guest,
-            &mut should_exit,
-            &mut events,
-        );
+        record_layer_surface_closed(SurfaceId::Main, &mut main, &mut guest, &mut events);
         assert!(main.needs_remap);
         assert!(!should_exit, "layer-surface closure must not kill daemon");
         assert!(guest.is_some(), "active VisitGuest must stay attached");
 
         // Closing VisitGuest Overlay Surface during DPMS sleep also marks needs_remap without dropping guest
-        record_layer_surface_closed(
-            SurfaceId::VisitGuest,
-            &mut main,
-            &mut guest,
-            &mut should_exit,
-            &mut events,
-        );
+        record_layer_surface_closed(SurfaceId::VisitGuest, &mut main, &mut guest, &mut events);
         assert!(!should_exit);
         assert!(guest.as_ref().expect("guest preserved").needs_remap);
         assert_eq!(
@@ -3502,5 +3698,268 @@ mod tests {
                 "drop_wl_surface:7".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn shutdown_releases_active_and_queued_surfaces_strictly_before_wl_surface_drop_and_flushes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let shared_log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+        struct ShutdownMockRenderer {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl PetRenderer for ShutdownMockRenderer {
+            fn render_frame(
+                &mut self,
+                scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> kurocat_render::RenderedFrame {
+                let (lw, lh) =
+                    kurocat_render::logical_size_from_physical(physical_w, physical_h, scale);
+                kurocat_render::RenderedFrame {
+                    surface: kurocat_render::RenderSurface::new(physical_w, physical_h),
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                    hit_mask: self.hit_mask(scene, lw, lh),
+                }
+            }
+
+            fn release_surface(&mut self, surface_id: PresentSurfaceId) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("release_surface:{}", surface_id.0));
+            }
+        }
+
+        #[derive(Debug)]
+        struct DropRecordingSurface {
+            id: PresentSurfaceId,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for DropRecordingSurface {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("drop_wl_surface:{}", self.id.0));
+            }
+        }
+
+        let mut main = SurfaceEntry {
+            scene: RenderScene::main(PetState::new("black")),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (1200, 650),
+            position: (1200, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(DropRecordingSurface {
+                id: PresentSurfaceId(1),
+                log: Rc::clone(&shared_log),
+            }),
+        };
+        let mut guest = Some(SurfaceEntry {
+            scene: RenderScene::guest(GuestPetState::new("KC-9P4Q2W8", "糯米", "ragdoll", true)),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (870, 650),
+            position: (870, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(DropRecordingSurface {
+                id: PresentSurfaceId(2),
+                log: Rc::clone(&shared_log),
+            }),
+        });
+        let mut unmapped_surfaces = vec![DropRecordingSurface {
+            id: PresentSurfaceId(99),
+            log: Rc::clone(&shared_log),
+        }];
+        let mut hovered_surface = Some(SurfaceId::Main);
+        let mut active_drag = None;
+        let mut events = VecDeque::new();
+        let mut renderer = ShutdownMockRenderer {
+            log: Rc::clone(&shared_log),
+        };
+
+        shutdown_surface_slots(
+            &mut main,
+            &mut guest,
+            &mut unmapped_surfaces,
+            &mut hovered_surface,
+            &mut active_drag,
+            &mut events,
+            &mut renderer,
+            |s| s.id,
+            || {
+                shared_log
+                    .borrow_mut()
+                    .push("flush_wayland_socket".to_string());
+            },
+        );
+
+        assert!(main.mapped.is_none());
+        assert!(guest.as_ref().unwrap().mapped.is_none());
+        assert!(unmapped_surfaces.is_empty());
+        assert_eq!(hovered_surface, None);
+        assert_eq!(
+            *shared_log.borrow(),
+            vec![
+                "release_surface:99".to_string(),
+                "drop_wl_surface:99".to_string(),
+                "release_surface:2".to_string(),
+                "drop_wl_surface:2".to_string(),
+                "release_surface:1".to_string(),
+                "drop_wl_surface:1".to_string(),
+                "flush_wayland_socket".to_string(),
+            ]
+        );
+
+        // Idempotent second shutdown emits zero duplicate release_surface calls
+        shared_log.borrow_mut().clear();
+        shutdown_surface_slots(
+            &mut main,
+            &mut guest,
+            &mut unmapped_surfaces,
+            &mut hovered_surface,
+            &mut active_drag,
+            &mut events,
+            &mut renderer,
+            |s| s.id,
+            || {
+                shared_log
+                    .borrow_mut()
+                    .push("flush_wayland_socket".to_string());
+            },
+        );
+        assert_eq!(
+            *shared_log.borrow(),
+            vec!["flush_wayland_socket".to_string()]
+        );
+    }
+
+    #[test]
+    fn unmap_surface_emits_pointer_left_when_hovered_preventing_stuck_hover_fade_on_output_rebind()
+    {
+        let mut main: SurfaceEntry<()> = SurfaceEntry {
+            scene: RenderScene::main(PetState::new("black")),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (1200, 650),
+            position: (1200, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(()),
+        };
+        let mut guest: Option<SurfaceEntry<()>> = Some(SurfaceEntry {
+            scene: RenderScene::guest(GuestPetState::new("KC-9P4Q2W8", "糯米", "ragdoll", true)),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (870, 650),
+            position: (870, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(()),
+        });
+        let mut unmapped = Vec::new();
+        let mut hovered_surface = None;
+        let mut active_drag = None;
+        let mut events = VecDeque::new();
+
+        // 1. Pointer enters Main
+        record_pointer_hover_on(
+            &mut hovered_surface,
+            SurfaceId::Main,
+            (120.0, 140.0),
+            &mut events,
+        );
+        assert_eq!(hovered_surface, Some(SurfaceId::Main));
+        events.clear();
+
+        // 2. Unmapping unhovered VisitGuest does NOT emit PointerLeft
+        unmap_surface_slot(
+            SurfaceId::VisitGuest,
+            &mut main,
+            &mut guest,
+            &mut unmapped,
+            &mut hovered_surface,
+            &mut active_drag,
+            &mut events,
+        );
+        assert!(events.is_empty());
+        assert_eq!(hovered_surface, Some(SurfaceId::Main));
+
+        // 3. Output Affinity rebind / hot-unplug unmaps hovered Main -> MUST emit PointerLeft and clear hover!
+        unmap_surface_slot(
+            SurfaceId::Main,
+            &mut main,
+            &mut guest,
+            &mut unmapped,
+            &mut hovered_surface,
+            &mut active_drag,
+            &mut events,
+        );
+        assert_eq!(hovered_surface, None);
+        assert_eq!(
+            events.into_iter().collect::<Vec<_>>(),
+            vec![WaylandEvent::PointerLeft {
+                surface: SurfaceId::Main,
+            }]
+        );
+    }
+
+    #[test]
+    fn attach_guest_while_hidden_keeps_guest_unmapped_with_zero_transient_map_flicker() {
+        let mut guest: Option<SurfaceEntry<()>> = None;
+        let scene = RenderScene::guest(GuestPetState::new("KC-9P4Q2W8", "糯米", "ragdoll", true));
+
+        // 1. Attach while hidden (visible = false) -> creates unmapped entry, requests StayUnmapped
+        let outcome_hidden = upsert_guest_entry(
+            &mut guest,
+            scene.clone(),
+            (DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT),
+            (870, 650),
+            SurfaceLayer::Overlay,
+            false,
+        );
+        assert_eq!(outcome_hidden.map_action, GuestMapAction::StayUnmapped);
+        let entry = guest.as_ref().expect("guest attached");
+        assert!(!entry.visible);
+        assert!(!entry.needs_remap);
+        assert!(entry.mapped.is_none());
+
+        // 2. Re-attaching with visible = true promotes to visible and requests Map
+        let outcome_visible = upsert_guest_entry(
+            &mut guest,
+            scene,
+            (DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT),
+            (870, 650),
+            SurfaceLayer::Overlay,
+            true,
+        );
+        assert_eq!(outcome_visible.map_action, GuestMapAction::Map);
+        assert!(guest.as_ref().unwrap().visible);
     }
 }

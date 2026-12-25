@@ -610,6 +610,8 @@ pub struct CatRig {
     last_ear_perk_target: f32,
     last_head_tilt_target: f32,
     last_hunch_target: f32,
+    #[serde(default)]
+    paused: bool,
 
     // Continuous smoothed pupil dilation
     pub pupil_dilation: f32,
@@ -678,6 +680,7 @@ impl CatRig {
             last_ear_perk_target: 0.0,
             last_head_tilt_target: 0.0,
             last_hunch_target: 0.0,
+            paused: false,
 
             pupil_dilation: 1.0,
 
@@ -732,7 +735,16 @@ impl CatRig {
             && self.tail_recoil.is_settled(0.0, 0.02, 0.10)
     }
 
+    /// Synchronize `paused` flag so resting spring targets immediately reflect pause/unpause.
+    #[inline]
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
     fn desired_resting_targets(&self) -> (f32, f32, f32, f32) {
+        if self.paused {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
         let awake = 1.0 - self.sleep_amount;
         let gx = ((self.cursor_target[0] - 0.5) * 2.0).clamp(-1.0, 1.0) * awake;
         let gy = ((self.cursor_target[1] - 0.5) * 2.0).clamp(-1.0, 1.0) * awake;
@@ -950,6 +962,7 @@ impl CatRig {
     /// Advance all springs, reactions, shake-dizzy state, idle fidgets, and sleep transitions
     /// deterministically by `dt_secs` with zero wall-clock reads.
     pub fn tick(&mut self, dt_secs: f32, paused: bool, base_expression: PetExpression) {
+        self.paused = paused;
         let dt = sanitize_dt(dt_secs);
         if dt == 0.0 {
             return;
@@ -1011,11 +1024,7 @@ impl CatRig {
         let want_sleep = !self.is_dragging
             && !dizzy_active
             && (self.idle_secs >= SLEEP_ONSET_SECS || base_expression == PetExpression::Sleepy);
-        let sleep_target = if want_sleep && self.idle_secs >= SLEEP_ONSET_SECS {
-            1.0
-        } else {
-            0.0
-        };
+        let sleep_target = if want_sleep { 1.0 } else { 0.0 };
         let sleep_rate = if sleep_target > self.sleep_amount {
             1.6
         } else {
@@ -1105,7 +1114,6 @@ impl CatRig {
 
         let mut fidget_tilt = 0.0_f32;
         let mut fidget_perk = 0.0_f32;
-        let mut yawn_amt = 0.0_f32;
         if let Some(f) = self.fidget {
             let u = f.progress();
             let bell = (u * PI).sin();
@@ -1119,7 +1127,6 @@ impl CatRig {
                     fidget_perk = 0.22 * bell;
                 }
                 IdleFidgetKind::Yawn => {
-                    yawn_amt = bell;
                     fidget_perk = -0.26 * bell;
                 }
             }
@@ -1182,7 +1189,6 @@ impl CatRig {
             1.0 + self.typing_energy * 0.08
         };
         self.pupil_dilation += (desired_pupil - self.pupil_dilation) * (1.0 - (-11.0 * dt).exp());
-        let _ = yawn_amt;
     }
 
     /// Snapshot the live renderer-agnostic [`CatPose`] for `base_expression`.
@@ -1600,5 +1606,46 @@ mod tests {
         rig_a.on_key_down(PawSide::Right);
         rig_a.tick(1.0 / 30.0, false, PetExpression::Neutral);
         assert_eq!(rig_a.pacing_tier(), FpsPacingTier::Active);
+    }
+
+    #[test]
+    fn paused_cat_rig_with_off_center_cursor_settles_to_idle_immediately_after_onset() {
+        let mut rig = CatRig::new();
+        // Move cursor far off-center before pausing
+        rig.set_cursor_target(0.95, 0.15);
+        for _ in 0..15 {
+            rig.tick(1.0 / 30.0, false, PetExpression::Neutral);
+        }
+        assert!(rig.pose(PetExpression::Neutral).eye_gaze[0] > 0.5);
+
+        // Pause live input: gaze/turn/lean smoothly return to 0.0 and must settle to Idle (15Hz)
+        // right after IDLE_PACING_ONSET_SECS (2.4s) instead of pinning Active (30Hz) for 26s!
+        for _ in 0..90 {
+            rig.tick(1.0 / 30.0, true, PetExpression::Neutral);
+        }
+        assert!(
+            rig.idle_secs >= IDLE_PACING_ONSET_SECS && rig.idle_secs < 4.0,
+            "unexpected idle_secs: {}",
+            rig.idle_secs
+        );
+        let paused_pose = rig.pose(PetExpression::Neutral);
+        assert!(paused_pose.eye_gaze[0].abs() < 0.02);
+        assert!(paused_pose.eye_gaze[1].abs() < 0.02);
+        assert_eq!(
+            rig.pacing_tier(),
+            FpsPacingTier::Idle,
+            "paused cat with off-center cursor must settle to Idle (15Hz), not stay pinned at Active (30Hz)"
+        );
+
+        // Explicit PetExpression::Sleepy smoothly curls into sleep loaf even before 26s idle
+        let mut sleepy_rig = CatRig::new();
+        for _ in 0..40 {
+            sleepy_rig.tick(0.1, false, PetExpression::Sleepy);
+        }
+        assert!(
+            sleepy_rig.pose(PetExpression::Sleepy).sleep_amount > 0.95,
+            "explicit Sleepy expression should enter sleep loaf, got {}",
+            sleepy_rig.pose(PetExpression::Sleepy).sleep_amount
+        );
     }
 }

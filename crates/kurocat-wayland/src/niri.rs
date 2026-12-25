@@ -128,7 +128,6 @@ struct NiriWindow {
     is_fullscreen: Option<bool>,
     tile_size: Option<(f64, f64)>,
     window_size: Option<(i32, i32)>,
-    window_offset_in_tile: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,7 +135,6 @@ struct ParsedWindowLayout {
     is_fullscreen: Option<bool>,
     tile_size: Option<(f64, f64)>,
     window_size: Option<(i32, i32)>,
-    window_offset_in_tile: Option<(f64, f64)>,
 }
 
 fn parse_f64_pair(val: Option<&Value>) -> Option<(f64, f64)> {
@@ -175,7 +173,6 @@ fn parse_window_layout(val: &Value) -> Option<ParsedWindowLayout> {
         is_fullscreen: obj.get("is_fullscreen").and_then(Value::as_bool),
         tile_size: parse_f64_pair(obj.get("tile_size")),
         window_size: parse_i32_pair(obj.get("window_size")),
-        window_offset_in_tile: parse_f64_pair(obj.get("window_offset_in_tile")),
     })
 }
 
@@ -239,7 +236,6 @@ fn parse_window(val: &Value) -> Option<NiriWindow> {
         is_fullscreen,
         tile_size: layout.and_then(|l| l.tile_size),
         window_size: layout.and_then(|l| l.window_size),
-        window_offset_in_tile: layout.and_then(|l| l.window_offset_in_tile),
     })
 }
 
@@ -542,7 +538,6 @@ impl NiriStateTracker {
                     }
                     win.tile_size = layout.tile_size;
                     win.window_size = layout.window_size;
-                    win.window_offset_in_tile = layout.window_offset_in_tile;
                 }
             }
             return true;

@@ -142,6 +142,7 @@ impl PetState {
     /// Pause or resume live global key/mouse animation capture.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.rig.set_paused(paused);
         if paused {
             self.pressed_keys.clear();
             self.key_bubbles.clear();
@@ -359,9 +360,6 @@ impl PetState {
         decay_timer(&mut self.right_paw_timer_secs, dt);
         decay_timer(&mut self.nose_click_timer_secs, dt);
         decay_timer(&mut self.tail_click_timer_secs, dt);
-        if self.nose_click_timer_secs == 0.0 && self.tail_click_timer_secs == 0.0 {
-            self.last_click_target = None;
-        }
 
         if let Some(mut rem) = self.expression_timer_secs {
             decay_timer(&mut rem, dt);
@@ -398,6 +396,18 @@ impl PetState {
         };
         self.tail_sway_phase = advance_phase(self.tail_sway_phase, tail_hz, dt);
         self.rig.tick(dt, self.paused, self.expression);
+
+        if self.nose_click_timer_secs == 0.0
+            && self.tail_click_timer_secs == 0.0
+            && self.rig.boop_timer_secs == 0.0
+            && self.rig.chin_timer_secs == 0.0
+            && self.rig.tail_yowl_timer_secs == 0.0
+            && self.rig.head_pet_timer_secs == 0.0
+            && self.rig.ear_twitch_left == 0.0
+            && self.rig.ear_twitch_right == 0.0
+        {
+            self.last_click_target = None;
+        }
     }
 }
 
@@ -707,14 +717,16 @@ impl GuestPetState {
             }
         }
 
-        self.blink_phase = advance_phase(self.blink_phase, 1.0 / BLINK_PERIOD_SECS, dt);
-        self.tail_sway_phase = advance_phase(self.tail_sway_phase, TAIL_SWAY_HZ, dt);
         let expr = if self.chat_bubble.is_some() {
             PetExpression::Happy
         } else {
             PetExpression::Neutral
         };
         self.rig.tick(dt, false, expr);
+        if self.rig.pacing_tier() != FpsPacingTier::DeepSleepStatic {
+            self.blink_phase = advance_phase(self.blink_phase, 1.0 / BLINK_PERIOD_SECS, dt);
+            self.tail_sway_phase = advance_phase(self.tail_sway_phase, TAIL_SWAY_HZ, dt);
+        }
 
         if self.rig.boop_timer_secs == 0.0
             && self.rig.chin_timer_secs == 0.0
@@ -734,12 +746,15 @@ impl GuestPetState {
         } else {
             PetExpression::Neutral
         };
+        let pacing = self.pacing_tier();
         let mut pose = self.rig.pose(expr);
-        pose.eyelid_closure = pose
-            .eyelid_closure
-            .max(blink_closure_from_phase(self.blink_phase));
-        pose.tail_sway = tail_sway_from_phase(self.tail_sway_phase);
-        pose.pacing = self.pacing_tier();
+        if self.rig.pacing_tier() != FpsPacingTier::DeepSleepStatic {
+            pose.eyelid_closure = pose
+                .eyelid_closure
+                .max(blink_closure_from_phase(self.blink_phase));
+            pose.tail_sway = tail_sway_from_phase(self.tail_sway_phase);
+        }
+        pose.pacing = pacing;
         pose
     }
 }
@@ -1022,5 +1037,55 @@ mod tests {
             guest.tick(0.05);
         }
         assert_eq!(guest.last_click_target, None);
+    }
+
+    #[test]
+    fn pet_state_keeps_last_click_target_alive_while_any_rig_reaction_is_active() {
+        let mut pet = PetState::new("black");
+
+        pet.trigger_chin_click();
+        pet.tick(0.10);
+        assert_eq!(pet.last_click_target, Some(ClickTarget::Chin));
+        for _ in 0..12 {
+            pet.tick(0.10);
+        }
+        assert_eq!(pet.last_click_target, None);
+
+        pet.trigger_head_click();
+        pet.tick(0.10);
+        assert_eq!(pet.last_click_target, Some(ClickTarget::Head));
+        for _ in 0..11 {
+            pet.tick(0.10);
+        }
+        assert_eq!(pet.last_click_target, None);
+
+        pet.trigger_body_click();
+        pet.tick(0.05);
+        assert_eq!(pet.last_click_target, Some(ClickTarget::Body));
+        for _ in 0..4 {
+            pet.tick(0.10);
+        }
+        assert_eq!(pet.last_click_target, None);
+    }
+
+    #[test]
+    fn guest_pet_state_pose_freezes_tail_sway_during_deep_sleep_static() {
+        let mut guest = GuestPetState::new("KC-7K9M3P2", "糯米团子", "ragdoll", true);
+        guest.tail_sway_phase = 0.25; // sin(TAU * 0.25) = 1.0 if unfrozen!
+        for _ in 0..340 {
+            guest.tick(0.25);
+        }
+        assert_eq!(guest.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        let pose1 = guest.pose();
+        assert_eq!(
+            pose1.tail_sway, 0.0,
+            "guest tail_sway must remain frozen at 0.0 during DeepSleepStatic"
+        );
+        guest.tick(0.13);
+        let pose2 = guest.pose();
+        assert_eq!(
+            pose1, pose2,
+            "guest CatPose must remain static across ticks in DeepSleepStatic"
+        );
     }
 }

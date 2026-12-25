@@ -19,8 +19,9 @@ use kurocat_core::profile::{
     generate_client_uid, is_valid_visit_uid, load_or_create_client_uid_in,
     load_settings_or_default_in, normalize_display_id, normalize_menu_height, normalize_menu_width,
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
-    normalize_visit_uid, normalize_visit_uid_input, save_settings_in, sync_xdg_autostart_at,
-    ProfileSettings, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_NIRI_HIDE_APP_IDS,
+    normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path, save_settings_in,
+    sync_xdg_autostart_at, ProfileSettings, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    EXTRA_KEY_NIRI_HIDE_APP_IDS,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::{
@@ -31,8 +32,8 @@ use kurocat_input::{
 };
 use kurocat_panel::{default_socket_path, DoorPolicy, IpcError, PanelIpcServer, PanelToDaemon};
 use kurocat_render::{
-    GuestPetScene, HitZone, MainPetScene, RenderScene, TinySkia2dRenderer, DEFAULT_LOGICAL_HEIGHT,
-    DEFAULT_LOGICAL_WIDTH,
+    GuestPetScene, HitZone, MainPetScene, PetRenderer, RenderScene, TinySkia2dRenderer,
+    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
 };
 use kurocat_visit::{
     sanitize_friend_uids, EndpointPolicy, VisitCatAppearance, VisitClientConfig, VisitClientHandle,
@@ -64,6 +65,28 @@ const HOVER_FADE_RATE: f32 = 14.0;
 
 /// Interval (seconds) between gentle procedural purr cues while the pet is dozing (`idlePurrEnabled`).
 const DOZE_PURR_INTERVAL_SECS: f32 = 6.5;
+
+/// Maximum animation `dt_secs` step per main-loop wakeup (`>= 0.25s` so 4 Hz `FpsPacingTier::Sleep`
+/// runs at true 1.0x real-time while bounding lag spikes).
+pub const MAX_MAIN_LOOP_DT_SECS: f32 = 0.30;
+
+/// Compute the simulation `dt_secs` passed to [`DaemonCore::on_tick`] for a main-loop wakeup.
+///
+/// Active/Idle/Sleep animation steps clamp at [`MAX_MAIN_LOOP_DT_SECS`] (`0.30s`) so 250ms 4 Hz
+/// sleep frames run at 1.0x real-time; `DeepSleepStatic` advances only non-rendering timers
+/// (such as periodic dozing purr) up to `DOZE_PURR_INTERVAL_SECS`.
+#[inline]
+pub fn compute_tick_dt_secs(elapsed: Duration, pacing: FpsPacingTier) -> f32 {
+    let raw = elapsed.as_secs_f32();
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    if pacing == FpsPacingTier::DeepSleepStatic {
+        raw.min(DOZE_PURR_INTERVAL_SECS)
+    } else {
+        raw.min(MAX_MAIN_LOOP_DT_SECS)
+    }
+}
 
 /// `ProfileSettings.extra` keys storing local Visit metadata while preserving unknown fields.
 pub const EXTRA_KEY_VISIT_NICK: &str = "visitNick";
@@ -854,7 +877,7 @@ impl DaemonCore {
         higher_pacing_tier(host_tier, guest.pacing_tier())
     }
 
-    /// Recommended Wayland poll / tick interval (`None` when frozen in `DeepSleepStatic`
+    /// Recommended Wayland render frame interval (`None` when frozen in `DeepSleepStatic`
     /// or suspended at 0 FPS while hidden manually or by `Compositor Awareness`).
     pub fn recommended_frame_interval(&self) -> Option<Duration> {
         if !self.effective_visible() {
@@ -863,7 +886,41 @@ impl DaemonCore {
         self.pacing_tier().frame_interval()
     }
 
-    /// Advance host and guest animation timelines by `dt_secs` (skipped at 0 FPS while hidden).
+    /// Recommended main-loop poll timeout combining `recommended_frame_interval()` with
+    /// `fallback_poll` and any active `DeepSleepStatic` dozing purr timer (0 Hz rendering).
+    pub fn recommended_poll_timeout(&self, fallback_poll: Duration) -> Option<Duration> {
+        if let Some(frame_iv) = self.recommended_frame_interval() {
+            return Some(frame_iv);
+        }
+        if self.effective_visible() && self.is_pet_dozing() && self.is_purr_audible() {
+            let purr_wait = Duration::from_secs_f32(
+                self.purr_doze_cooldown_secs
+                    .clamp(0.05, DOZE_PURR_INTERVAL_SECS),
+            );
+            return Some(fallback_poll.min(purr_wait));
+        }
+        Some(fallback_poll)
+    }
+
+    fn tick_doze_purr(&mut self, dt_secs: f32, effects: &mut Vec<DaemonEffect>) {
+        if dt_secs.is_finite()
+            && dt_secs > 0.0
+            && self.effective_visible()
+            && self.is_pet_dozing()
+            && self.is_purr_audible()
+        {
+            self.purr_doze_cooldown_secs = (self.purr_doze_cooldown_secs - dt_secs).max(0.0);
+            if self.purr_doze_cooldown_secs <= 0.0 {
+                effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                self.purr_doze_cooldown_secs = DOZE_PURR_INTERVAL_SECS;
+            }
+        } else {
+            self.purr_doze_cooldown_secs = 0.0;
+        }
+    }
+
+    /// Advance host and guest animation timelines by `dt_secs` (skipped at 0 FPS while hidden;
+    /// in `DeepSleepStatic`, advances only non-rendering dozing purr without waking 30Hz rendering).
     pub fn on_tick(&mut self, dt_secs: f32) -> Vec<DaemonEffect> {
         if dt_secs.is_finite() && dt_secs > 0.0 {
             self.key_pulse_cooldown_secs = (self.key_pulse_cooldown_secs - dt_secs).max(0.0);
@@ -871,6 +928,11 @@ impl DaemonCore {
         if !self.effective_visible() {
             self.purr_doze_cooldown_secs = 0.0;
             return Vec::new();
+        }
+        if self.pacing_tier() == FpsPacingTier::DeepSleepStatic {
+            let mut effects = Vec::new();
+            self.tick_doze_purr(dt_secs, &mut effects);
+            return effects;
         }
 
         self.main_hover_opacity_factor = step_hover_factor(
@@ -886,18 +948,7 @@ impl DaemonCore {
 
         let mut effects = Vec::with_capacity(3);
         self.pet.tick(dt_secs);
-
-        if dt_secs.is_finite() && dt_secs > 0.0 && self.pet_visible && self.is_pet_dozing() {
-            self.purr_doze_cooldown_secs = (self.purr_doze_cooldown_secs - dt_secs).max(0.0);
-            if self.purr_doze_cooldown_secs <= 0.0 {
-                if self.is_purr_audible() {
-                    effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
-                }
-                self.purr_doze_cooldown_secs = DOZE_PURR_INTERVAL_SECS;
-            }
-        } else {
-            self.purr_doze_cooldown_secs = 0.0;
-        }
+        self.tick_doze_purr(dt_secs, &mut effects);
 
         effects.push(self.update_main_scene_effect());
 
@@ -1119,9 +1170,7 @@ impl DaemonCore {
                         effects.push(fx);
                     }
                     if self.visit.phase == VisitSessionPhase::Visiting {
-                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
-                            kind: VisitPetKind::Chin,
-                        }));
+                        effects.push(DaemonEffect::visit(VisitCommand::SendBoop));
                     }
                 }
                 HitZone::Chin => {
@@ -1181,8 +1230,8 @@ impl DaemonCore {
                         effects.push(fx);
                     }
                     if self.visit.phase == VisitSessionPhase::Visiting {
-                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
-                            kind: VisitPetKind::Chin,
+                        effects.push(DaemonEffect::visit(VisitCommand::SendTail {
+                            escalated: false,
                         }));
                     }
                 }
@@ -2258,13 +2307,8 @@ impl DaemonCore {
                     logical_size: Some(logical_size),
                     position: None,
                     dock_mode: self.visit.dock_mode,
+                    visible: self.effective_visible(),
                 }));
-                if !self.effective_visible() {
-                    effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
-                        surface: SurfaceId::VisitGuest,
-                        visible: false,
-                    }));
-                }
                 effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
                     appearance: self.local_visit_appearance(),
                 }));
@@ -2383,8 +2427,22 @@ impl DaemonCore {
                     }
                 }
             }
-            VisitEvent::RemotePet { .. } | VisitEvent::RemotePat => {
-                self.pet.trigger_nose_click();
+            VisitEvent::RemotePet { kind } => {
+                match kind {
+                    VisitPetKind::Head => self.pet.trigger_head_click(),
+                    VisitPetKind::Chin => self.pet.trigger_chin_click(),
+                }
+                self.pet.set_timed_expression(PetExpression::Love, 1.4);
+                effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                if self.is_purr_audible() {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                }
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
+            }
+            VisitEvent::RemotePat => {
+                self.pet.trigger_head_click();
                 self.pet.set_timed_expression(PetExpression::Love, 1.4);
                 effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
                 if self.is_purr_audible() {
@@ -2752,14 +2810,75 @@ fn sync_default_xdg_autostart(enabled: bool) {
         tracing::warn!("cannot sync XDG autostart: neither XDG_CONFIG_HOME nor HOME is set");
         return;
     };
-    let exec_path =
+    let raw_exec =
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/kurocat-wayland"));
+    let exec_path = sanitize_autostart_exec_path(&raw_exec);
     if let Err(err) = sync_xdg_autostart_at(&desktop_path, enabled, &exec_path) {
         tracing::warn!(
             "failed syncing XDG autostart entry at {}: {err}",
             desktop_path.display()
         );
     }
+}
+
+trait DaemonShellDriver<R: PetRenderer> {
+    fn should_exit(&self) -> bool;
+    fn step(
+        &mut self,
+        renderer: &mut R,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<WaylandEvent>, WaylandError>;
+    fn shutdown(&mut self, renderer: &mut R);
+}
+
+impl<R: PetRenderer> DaemonShellDriver<R> for WaylandShell {
+    #[inline]
+    fn should_exit(&self) -> bool {
+        WaylandShell::should_exit(self)
+    }
+
+    #[inline]
+    fn step(
+        &mut self,
+        renderer: &mut R,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<WaylandEvent>, WaylandError> {
+        WaylandShell::step(self, renderer, timeout)
+    }
+
+    #[inline]
+    fn shutdown(&mut self, renderer: &mut R) {
+        WaylandShell::shutdown(self, renderer);
+    }
+}
+
+fn run_shell_loop_with_teardown<S, R, StepFn>(
+    shell: &mut S,
+    renderer: &mut R,
+    shutdown_requested: &AtomicBool,
+    mut on_events: StepFn,
+) -> Result<(), DaemonError>
+where
+    S: DaemonShellDriver<R>,
+    R: PetRenderer,
+    StepFn: FnMut(&mut S, Vec<WaylandEvent>, bool) -> Option<Duration>,
+{
+    let loop_result = (|| -> Result<(), DaemonError> {
+        let initial_wl_events = shell.step(renderer, Some(Duration::ZERO))?;
+        let mut next_timeout = on_events(shell, initial_wl_events, true);
+
+        while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
+            let wl_events = shell.step(renderer, next_timeout)?;
+            next_timeout = on_events(shell, wl_events, false);
+        }
+        Ok(())
+    })();
+
+    // ADR 0007 invariant: PetRenderer::release_surface() MUST run before WlSurface teardown
+    // across every exit path (SIGINT/SIGTERM, TrayAction::Quit, PanelCommand::QuitDaemon,
+    // SurfaceClosed, or compositor disconnect).
+    shell.shutdown(renderer);
+    loop_result
 }
 
 fn spawn_signal_watcher(
@@ -2836,11 +2955,12 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     let _rt_enter = rt.enter();
 
     // 1. Connect Wayland shell (`Overlay Surface` or automatic `xdg_toplevel` `Graceful Fallback`)
+    //    `renderer` is declared BEFORE `shell` so even stack-drop ordering outlives `WlSurface`.
+    let mut renderer = TinySkia2dRenderer::new();
     let boot_pet = PetState::from_profile(&settings);
     let initial_main_scene = RenderScene::main_with_profile(boot_pet, &settings);
     let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
     let mut shell = WaylandShell::connect(shell_cfg)?;
-    let mut renderer = TinySkia2dRenderer::new();
     let shell_waker = shell.waker();
 
     // 2. Start read-only `evdev` + `xkbcommon` global input listener (non-fatal on PermissionDenied)
@@ -2869,7 +2989,11 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     core.active_output = shell.active_output();
     core.output_logical_size = shell.output_logical_size();
 
-    let mut ipc_server = PanelIpcServer::bind_at(&socket_path, core.snapshot())?;
+    let ipc_waker = shell_waker.clone();
+    let mut ipc_server =
+        PanelIpcServer::bind_at_with_waker(&socket_path, core.snapshot(), move || {
+            ipc_waker.wake();
+        })?;
     let mut panel_mgr = PanelProcessManager::new(socket_path);
 
     // 4. Initialize lightweight procedural audio engine (`rodio`, silent fallback if no device)
@@ -3011,84 +3135,88 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         }
     };
 
-    // Initial non-blocking Wayland presentation pass
-    let initial_wl_events = shell.step(&mut renderer, Some(Duration::ZERO))?;
-    let mut boot_effects = Vec::new();
-    for ev in initial_wl_events {
-        boot_effects.extend(core.on_wayland_event(ev));
-    }
-    dispatch_effects(
-        boot_effects,
-        &mut core,
-        &mut shell,
-        &visit_handle,
-        &mut audio,
-        &evdev_handle,
-        &ipc_server,
-        &mut tray,
-        &mut panel_mgr,
-        &shutdown_requested,
-    );
-
     // Main event loop (dynamically paced by CatRig: 30Hz Active -> 15Hz Idle -> 4Hz Sleep -> static;
-    // suspended at 0 FPS while hidden by Compositor Awareness)
-    while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
-        let step_timeout = core
-            .recommended_frame_interval()
-            .or(Some(INPUT_STATUS_SYNC_INTERVAL));
-        let wl_events = shell.step(&mut renderer, step_timeout)?;
-        let now = Instant::now();
-        let dt_secs = now
-            .saturating_duration_since(last_tick)
-            .as_secs_f32()
-            .min(0.1);
-        last_tick = now;
+    // suspended at 0 FPS while hidden by Compositor Awareness).
+    // `run_shell_loop_with_teardown` guarantees `shell.shutdown(&mut renderer)` runs strictly BEFORE
+    // any `WlSurface` teardown on SIGINT/SIGTERM, TrayAction::Quit, PanelCommand::QuitDaemon, or compositor exit.
+    let loop_result = run_shell_loop_with_teardown(
+        &mut shell,
+        &mut renderer,
+        &shutdown_requested,
+        |shell, wl_events, is_initial| {
+            if is_initial {
+                let mut boot_effects = Vec::new();
+                for ev in wl_events {
+                    boot_effects.extend(core.on_wayland_event(ev));
+                }
+                dispatch_effects(
+                    boot_effects,
+                    &mut core,
+                    shell,
+                    &visit_handle,
+                    &mut audio,
+                    &evdev_handle,
+                    &ipc_server,
+                    &mut tray,
+                    &mut panel_mgr,
+                    &shutdown_requested,
+                );
+                return core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL);
+            }
 
-        panel_mgr.reap_if_exited();
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(last_tick);
+            last_tick = now;
 
-        let mut frame_effects = Vec::new();
+            panel_mgr.reap_if_exited();
 
-        for ev in wl_events {
-            frame_effects.extend(core.on_wayland_event(ev));
-        }
-        while let Ok(comp_state) = compositor_rx.try_recv() {
-            frame_effects.extend(core.on_compositor_event(comp_state));
-        }
-        while let Ok(in_ev) = input_rx.try_recv() {
-            frame_effects.extend(core.on_input_event(in_ev));
-        }
-        while let Ok(tray_act) = tray_rx.try_recv() {
-            frame_effects.extend(core.on_tray_action(tray_act));
-        }
-        while let Some(panel_msg) = ipc_server.try_recv_message() {
-            frame_effects.extend(core.on_panel_message(panel_msg));
-        }
-        while let Ok(v_ev) = visit_event_rx.try_recv() {
-            frame_effects.extend(core.on_visit_event(v_ev));
-        }
+            let mut frame_effects = Vec::new();
 
-        if now.saturating_duration_since(last_input_status_check) >= INPUT_STATUS_SYNC_INTERVAL {
-            last_input_status_check = now;
-            frame_effects.extend(core.sync_input_status(evdev_handle.status()));
-        }
+            for ev in wl_events {
+                frame_effects.extend(core.on_wayland_event(ev));
+            }
+            while let Ok(comp_state) = compositor_rx.try_recv() {
+                frame_effects.extend(core.on_compositor_event(comp_state));
+            }
+            while let Ok(in_ev) = input_rx.try_recv() {
+                frame_effects.extend(core.on_input_event(in_ev));
+            }
+            while let Ok(tray_act) = tray_rx.try_recv() {
+                frame_effects.extend(core.on_tray_action(tray_act));
+            }
+            while let Some(panel_msg) = ipc_server.try_recv_message() {
+                frame_effects.extend(core.on_panel_message(panel_msg));
+            }
+            while let Ok(v_ev) = visit_event_rx.try_recv() {
+                frame_effects.extend(core.on_visit_event(v_ev));
+            }
 
-        if dt_secs > 0.0 && core.pacing_tier() != FpsPacingTier::DeepSleepStatic {
-            frame_effects.extend(core.on_tick(dt_secs));
-        }
+            if now.saturating_duration_since(last_input_status_check) >= INPUT_STATUS_SYNC_INTERVAL
+            {
+                last_input_status_check = now;
+                frame_effects.extend(core.sync_input_status(evdev_handle.status()));
+            }
 
-        dispatch_effects(
-            frame_effects,
-            &mut core,
-            &mut shell,
-            &visit_handle,
-            &mut audio,
-            &evdev_handle,
-            &ipc_server,
-            &mut tray,
-            &mut panel_mgr,
-            &shutdown_requested,
-        );
-    }
+            let tick_dt = compute_tick_dt_secs(elapsed, core.pacing_tier());
+            if tick_dt > 0.0 {
+                frame_effects.extend(core.on_tick(tick_dt));
+            }
+
+            dispatch_effects(
+                frame_effects,
+                &mut core,
+                shell,
+                &visit_handle,
+                &mut audio,
+                &evdev_handle,
+                &ipc_server,
+                &mut tray,
+                &mut panel_mgr,
+                &shutdown_requested,
+            );
+            core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL)
+        },
+    );
 
     // Deterministic clean teardown:
     // 1. Close & reap `--panel` child process (zero zombies)
@@ -3107,7 +3235,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         let _ = rt.block_on(vh.shutdown());
     }
 
-    Ok(())
+    loop_result
 }
 
 #[cfg(test)]
@@ -3870,12 +3998,23 @@ mod tests {
             room,
             peer_appearance: None,
         });
-        assert!(join_while_hidden_fx.contains(&DaemonEffect::shell(
-            ShellCommand::SetSurfaceVisible {
-                surface: SurfaceId::VisitGuest,
-                visible: false,
-            }
-        )));
+        assert!(
+            join_while_hidden_fx.iter().any(|e| matches!(
+                e,
+                DaemonEffect::Shell(cmd)
+                    if matches!(cmd.as_ref(), ShellCommand::AttachGuest { visible: false, .. })
+            )),
+            "AttachGuest while hidden must pass visible: false directly"
+        );
+        assert!(
+            !join_while_hidden_fx.contains(&DaemonEffect::shell(
+                ShellCommand::SetSurfaceVisible {
+                    surface: SurfaceId::VisitGuest,
+                    visible: false,
+                }
+            )),
+            "AttachGuest with visible: false must not emit transient map + SetSurfaceVisible(false)"
+        );
         assert!(core.on_tick(0.033).is_empty());
 
         // 4. Clearing fullscreen restores BOTH Main and VisitGuest without losing saved (x, y) or displayId!
@@ -4147,10 +4286,13 @@ mod tests {
             surface: SurfaceId::Main,
         });
 
-        // 2. Enable hoverFadeMode -> persists "hoverFadeMode": "on" in extra
+        // 2. Enable hoverFadeMode -> persists official "hoverFadeMode": "locked" in extra
         let en_fx = core.on_panel_command(PanelCommand::SetHoverFadeMode { enabled: true });
         assert!(core.settings.hover_fade_enabled());
-        assert_eq!(core.settings.extra.get("hoverFadeMode"), Some(&json!("on")));
+        assert_eq!(
+            core.settings.extra.get("hoverFadeMode"),
+            Some(&json!("locked"))
+        );
         assert!(en_fx.contains(&DaemonEffect::SaveSettings));
         assert!(en_fx.contains(&DaemonEffect::BroadcastSnapshot));
 
@@ -4360,15 +4502,16 @@ mod tests {
             peer_appearance: None,
         });
 
-        // 1. Nose boop, Chin scratch, Tail poke, Head pet on VisitGuest trigger local guest pose reactions + SendPet
+        // 1. Nose boop -> SendBoop (v_boop), Chin scratch -> SendPet(Chin), Tail poke -> SendTail(escalated: false), Head pet -> SendPet(Head)
         let nose_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
             surface: SurfaceId::VisitGuest,
             zone: HitZone::Nose,
         });
         let _ = core.on_tick(0.05);
         assert!(core.guest.as_ref().unwrap().pose().boop_sneeze_amount > 0.6);
+        assert!(nose_fx.contains(&DaemonEffect::visit(VisitCommand::SendBoop)));
         assert!(
-            nose_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+            !nose_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
                 kind: VisitPetKind::Chin,
             }))
         );
@@ -4392,7 +4535,12 @@ mod tests {
         let _ = core.on_tick(0.05);
         assert!(core.guest.as_ref().unwrap().pose().tail_yowl_amount > 0.6);
         assert!(
-            tail_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+            tail_fx.contains(&DaemonEffect::visit(VisitCommand::SendTail {
+                escalated: false,
+            }))
+        );
+        assert!(
+            !tail_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
                 kind: VisitPetKind::Chin,
             }))
         );
@@ -4741,5 +4889,245 @@ mod tests {
         assert!(has_update_scene(&niri_unhide_fx));
         assert!(core.recommended_frame_interval().is_some());
         assert!(!core.on_tick(0.033).is_empty());
+    }
+
+    #[test]
+    fn inbound_remote_pet_head_and_chin_trigger_matching_reactions_instead_of_nose_boop() {
+        use kurocat_core::ClickTarget;
+
+        let mut core = sample_core_with_extra();
+        let _ = core.on_visit_event(VisitEvent::RemotePet {
+            kind: VisitPetKind::Head,
+        });
+        assert_eq!(core.pet.last_click_target, Some(ClickTarget::Head));
+        let _ = core.on_tick(0.08);
+        assert!(core.pet.pose().head_pet_amount > 0.6);
+        assert_eq!(core.pet.pose().boop_sneeze_amount, 0.0);
+
+        let mut core_chin = sample_core_with_extra();
+        let _ = core_chin.on_visit_event(VisitEvent::RemotePet {
+            kind: VisitPetKind::Chin,
+        });
+        assert_eq!(core_chin.pet.last_click_target, Some(ClickTarget::Chin));
+        let _ = core_chin.on_tick(0.08);
+        assert!(core_chin.pet.pose().chin_scratch_amount > 0.6);
+        assert_eq!(core_chin.pet.pose().boop_sneeze_amount, 0.0);
+    }
+
+    #[test]
+    fn sleep_4hz_dt_clamp_runs_at_realtime_and_deep_sleep_static_purrs_without_rendering() {
+        assert!(
+            (compute_tick_dt_secs(Duration::from_millis(250), FpsPacingTier::Sleep) - 0.25).abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_tick_dt_secs(Duration::from_millis(800), FpsPacingTier::Active)
+                - MAX_MAIN_LOOP_DT_SECS)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_tick_dt_secs(Duration::from_secs(2), FpsPacingTier::DeepSleepStatic) - 2.0)
+                .abs()
+                < 1e-5
+        );
+
+        let mut core = sample_core_with_extra();
+        let _ = core.on_panel_command(PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: true,
+            idle_purr_enabled: true,
+            sound_muted: false,
+            sound_volume: 0.8,
+        });
+
+        // Stepping at 4 Hz Sleep cadence (0.25s) reaches DeepSleepStatic at ~80s (328 steps = 82s), NOT 0.4x slow-mo!
+        for _ in 0..328 {
+            let dt = compute_tick_dt_secs(Duration::from_millis(250), core.pacing_tier());
+            let _ = core.on_tick(dt);
+        }
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        assert_eq!(core.recommended_frame_interval(), None);
+
+        // In DeepSleepStatic, periodic dozing purr still triggers cleanly every ~6.5s with ZERO UpdateScene renders!
+        let mut purr_count = 0_usize;
+        for _ in 0..10 {
+            let dt = compute_tick_dt_secs(Duration::from_secs(2), core.pacing_tier());
+            let fx = core.on_tick(dt);
+            assert!(
+                !fx.iter().any(|e| matches!(
+                    e,
+                    DaemonEffect::Shell(cmd) if matches!(cmd.as_ref(), ShellCommand::UpdateScene { .. })
+                )),
+                "DeepSleepStatic dozing purr must never wake 30Hz rendering or emit UpdateScene, got {fx:?}"
+            );
+            assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+            if fx.contains(&DaemonEffect::PlaySound(SoundCue::Purr)) {
+                purr_count += 1;
+            }
+        }
+        assert!(
+            (2..=4).contains(&purr_count),
+            "expected ~3 periodic purrs across 20s of DeepSleepStatic, got {purr_count}"
+        );
+
+        // Muting or hiding immediately stops DeepSleepStatic purring
+        let _ = core.on_panel_command(PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: true,
+            idle_purr_enabled: true,
+            sound_muted: true,
+            sound_volume: 0.8,
+        });
+        for _ in 0..5 {
+            assert!(core.on_tick(2.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn daemon_shell_loop_always_invokes_shutdown_before_surface_drop_on_every_exit_reason() {
+        use kurocat_render::{PetRenderer, PresentSurfaceId, RenderSurface, RenderedFrame};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct RecordingRenderer {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl PetRenderer for RecordingRenderer {
+            fn render_frame(
+                &mut self,
+                scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> RenderedFrame {
+                let (lw, lh) =
+                    kurocat_render::logical_size_from_physical(physical_w, physical_h, scale);
+                RenderedFrame {
+                    surface: RenderSurface::new(physical_w, physical_h),
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                    hit_mask: self.hit_mask(scene, lw, lh),
+                }
+            }
+
+            fn release_surface(&mut self, surface_id: PresentSurfaceId) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("release_surface:{}", surface_id.0));
+            }
+        }
+
+        struct FakeMappedWlSurface {
+            id: PresentSurfaceId,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for FakeMappedWlSurface {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("drop_wl_surface:{}", self.id.0));
+            }
+        }
+
+        struct FakeShell {
+            mapped: Option<FakeMappedWlSurface>,
+            exit_flag: bool,
+            fail_on_iter: bool,
+        }
+
+        impl DaemonShellDriver<RecordingRenderer> for FakeShell {
+            fn should_exit(&self) -> bool {
+                self.exit_flag
+            }
+
+            fn step(
+                &mut self,
+                _renderer: &mut RecordingRenderer,
+                timeout: Option<Duration>,
+            ) -> Result<Vec<WaylandEvent>, WaylandError> {
+                if timeout != Some(Duration::ZERO) && self.fail_on_iter {
+                    return Err(WaylandError::InsertWaylandSource(
+                        "compositor disconnected".to_string(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+
+            fn shutdown(&mut self, renderer: &mut RecordingRenderer) {
+                if let Some(surf) = self.mapped.take() {
+                    renderer.release_surface(surf.id);
+                    drop(surf);
+                }
+            }
+        }
+
+        // 1. SIGINT / SIGTERM / TrayAction::Quit / PanelCommand::QuitDaemon (`shutdown_requested = true`)
+        let log1 = Rc::new(RefCell::new(Vec::new()));
+        let mut renderer1 = RecordingRenderer {
+            log: Rc::clone(&log1),
+        };
+        let mut shell1 = FakeShell {
+            mapped: Some(FakeMappedWlSurface {
+                id: PresentSurfaceId(11),
+                log: Rc::clone(&log1),
+            }),
+            exit_flag: false,
+            fail_on_iter: false,
+        };
+        let shutdown_flag1 = AtomicBool::new(false);
+        run_shell_loop_with_teardown(
+            &mut shell1,
+            &mut renderer1,
+            &shutdown_flag1,
+            |_s, _events, is_initial| {
+                if !is_initial {
+                    shutdown_flag1.store(true, Ordering::SeqCst);
+                }
+                Some(Duration::from_millis(33))
+            },
+        )
+        .expect("clean quit exit");
+        drop(shell1);
+        assert_eq!(
+            *log1.borrow(),
+            vec![
+                "release_surface:11".to_string(),
+                "drop_wl_surface:11".to_string(),
+            ]
+        );
+
+        // 2. Compositor disconnect error during step -> STILL runs shutdown before returning Err!
+        let log2 = Rc::new(RefCell::new(Vec::new()));
+        let mut renderer2 = RecordingRenderer {
+            log: Rc::clone(&log2),
+        };
+        let mut shell2 = FakeShell {
+            mapped: Some(FakeMappedWlSurface {
+                id: PresentSurfaceId(22),
+                log: Rc::clone(&log2),
+            }),
+            exit_flag: false,
+            fail_on_iter: true,
+        };
+        let shutdown_flag2 = AtomicBool::new(false);
+        let res2 = run_shell_loop_with_teardown(
+            &mut shell2,
+            &mut renderer2,
+            &shutdown_flag2,
+            |_s, _events, _is_initial| Some(Duration::from_millis(33)),
+        );
+        assert!(res2.is_err());
+        drop(shell2);
+        assert_eq!(
+            *log2.borrow(),
+            vec![
+                "release_surface:22".to_string(),
+                "drop_wl_surface:22".to_string(),
+            ]
+        );
     }
 }

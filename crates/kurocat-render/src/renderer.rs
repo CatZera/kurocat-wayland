@@ -8,8 +8,8 @@ use kurocat_core::{CollarColor, GuestPetState, PetState, ProfileSettings};
 use thiserror::Error;
 
 use crate::cat_draw::{
-    guest_typing_badge_logical_rect, hit_test_scene, CANONICAL_LOGICAL_HEIGHT,
-    CANONICAL_LOGICAL_WIDTH,
+    guest_typing_badge_logical_rect, hit_test_guest, hit_test_main, hit_test_scene,
+    CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH,
 };
 use crate::hit_mask::compute_analytic_hit_mask;
 
@@ -456,13 +456,7 @@ impl MainPetScene {
         logical_w: f32,
         logical_h: f32,
     ) -> HitZone {
-        hit_test_scene(
-            &RenderScene::Main(self.clone()),
-            logical_x,
-            logical_y,
-            logical_w,
-            logical_h,
-        )
+        hit_test_main(self, logical_x, logical_y, logical_w, logical_h)
     }
 }
 
@@ -533,13 +527,7 @@ impl GuestPetScene {
         logical_w: f32,
         logical_h: f32,
     ) -> HitZone {
-        hit_test_scene(
-            &RenderScene::Guest(self.clone()),
-            logical_x,
-            logical_y,
-            logical_w,
-            logical_h,
-        )
+        hit_test_guest(self, logical_x, logical_y, logical_w, logical_h)
     }
 }
 
@@ -778,5 +766,41 @@ pub trait PetRenderer {
         logical_h: f32,
     ) -> HitZone {
         scene.hit_test(logical_x, logical_y, logical_w, logical_h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_main_and_guest_hit_test_match_render_scene_across_all_zones() {
+        let main = MainPetScene::new(PetState::new("ragdoll")).with_name_tag("小黑");
+        let main_wrapped = RenderScene::Main(main.clone());
+        let mut guest_state = GuestPetState::new("KC-7K9M3P2", "糯米", "calico", true);
+        guest_state.set_prop(kurocat_core::CompanionProp::Keyboard);
+        let guest = GuestPetScene::new(guest_state);
+        let guest_wrapped = RenderScene::Guest(guest.clone());
+
+        let mut saw_nose = false;
+        let mut saw_tail = false;
+        let mut saw_kb = false;
+        let mut saw_tag = false;
+        for y in (0..=330).step_by(10) {
+            for x in (0..=315).step_by(15) {
+                let fx = x as f32;
+                let fy = y as f32;
+                let mz = main.hit_test(fx, fy, 315.0, 330.0);
+                assert_eq!(mz, main_wrapped.hit_test(fx, fy, 315.0, 330.0));
+                saw_nose |= mz == HitZone::Nose;
+                saw_tail |= mz == HitZone::Tail;
+                saw_kb |= mz == HitZone::Keyboard;
+                saw_tag |= mz == HitZone::NameTag;
+
+                let gz = guest.hit_test(fx, fy, 315.0, 330.0);
+                assert_eq!(gz, guest_wrapped.hit_test(fx, fy, 315.0, 330.0));
+            }
+        }
+        assert!(saw_nose && saw_tail && saw_kb && saw_tag);
     }
 }

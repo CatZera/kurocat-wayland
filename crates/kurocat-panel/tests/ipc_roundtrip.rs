@@ -553,3 +553,56 @@ async fn unix_socket_ipc_round_trips_hover_fade_purr_autostart_expressions_nick_
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn bind_at_with_waker_wakes_sleeping_daemon_immediately_with_message_queued() {
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-waker.sock");
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    let mut server =
+        PanelIpcServer::bind_at_with_waker(&sock_path, DaemonSnapshot::default(), move || {
+            let _ = wake_tx.send(());
+        })
+        .expect("bind IPC server with waker");
+
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+    let _welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("welcome timeout")
+        .expect("welcome event");
+
+    // Connecting alone must not fire spurious message wakeups
+    assert!(wake_rx.try_recv().is_err());
+
+    let sent_at = Instant::now();
+    client
+        .send_command(PanelCommand::SetPetVisible { visible: false })
+        .expect("send hide command");
+
+    // Simulate a 0 Hz / hidden daemon blocked on a 2s poll timeout: waker must interrupt immediately!
+    tokio::task::spawn_blocking(move || {
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected immediate waker notification");
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        sent_at.elapsed() < Duration::from_millis(250),
+        "expected instantaneous IPC wakeup (<250ms), took {:?}",
+        sent_at.elapsed()
+    );
+    // Message must already be queued in inbound_rx when the waker fires
+    assert_eq!(
+        server.try_recv_message(),
+        Some(PanelToDaemon::Command(PanelCommand::SetPetVisible {
+            visible: false,
+        }))
+    );
+
+    server.shutdown();
+}

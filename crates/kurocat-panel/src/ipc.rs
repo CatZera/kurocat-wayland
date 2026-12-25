@@ -517,6 +517,8 @@ struct ReceivedPanelMessage {
     command: PanelCommand,
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Unix domain socket IPC server hosted by the resident `kurocat-wayland` daemon.
 ///
 /// Safely removes stale socket files on startup, restricts socket permissions to `0600`,
@@ -545,7 +547,31 @@ impl PanelIpcServer {
         socket_path: impl Into<PathBuf>,
         initial_snapshot: DaemonSnapshot,
     ) -> Result<Self, IpcError> {
-        let socket_path = socket_path.into();
+        Self::bind_at_inner(socket_path.into(), initial_snapshot, None)
+    }
+
+    /// Bind the IPC server at an explicit Unix domain `socket_path` with an immediate wakeup callback
+    /// fired right after each incoming [`PanelToDaemon`] message is queued into the server channel.
+    pub fn bind_at_with_waker<F>(
+        socket_path: impl Into<PathBuf>,
+        initial_snapshot: DaemonSnapshot,
+        on_wake: F,
+    ) -> Result<Self, IpcError>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        Self::bind_at_inner(
+            socket_path.into(),
+            initial_snapshot,
+            Some(Arc::new(on_wake)),
+        )
+    }
+
+    fn bind_at_inner(
+        socket_path: PathBuf,
+        initial_snapshot: DaemonSnapshot,
+        on_wake: Option<WakeCallback>,
+    ) -> Result<Self, IpcError> {
         prepare_socket_path(&socket_path)?;
 
         let std_listener = StdUnixListener::bind(&socket_path).map_err(|source| IpcError::Io {
@@ -592,6 +618,7 @@ impl PanelIpcServer {
                 snap_for_worker,
                 bcast_for_worker,
                 inbound_tx,
+                on_wake,
                 clients_for_worker,
                 shutdown_rx,
             )
@@ -704,6 +731,7 @@ async fn run_server_accept_loop(
     latest_snapshot: Arc<RwLock<DaemonSnapshot>>,
     outbound_tx: broadcast::Sender<DaemonToPanel>,
     inbound_tx: mpsc::UnboundedSender<ReceivedPanelMessage>,
+    on_wake: Option<WakeCallback>,
     connected_clients: Arc<AtomicUsize>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -725,11 +753,12 @@ async fn run_server_accept_loop(
                         let snap = Arc::clone(&latest_snapshot);
                         let bcast_rx = outbound_tx.subscribe();
                         let in_tx = inbound_tx.clone();
+                        let wake = on_wake.clone();
                         let counter = Arc::clone(&connected_clients);
                         let client_shutdown = shutdown_rx.clone();
 
                         client_tasks.push(tokio::spawn(async move {
-                            handle_server_client(stream, snap, bcast_rx, in_tx, client_shutdown).await;
+                            handle_server_client(stream, snap, bcast_rx, in_tx, wake, client_shutdown).await;
                             counter.fetch_sub(1, Ordering::AcqRel);
                         }));
                     }
@@ -752,6 +781,7 @@ async fn handle_server_client(
     latest_snapshot: Arc<RwLock<DaemonSnapshot>>,
     mut bcast_rx: broadcast::Receiver<DaemonToPanel>,
     inbound_tx: mpsc::UnboundedSender<ReceivedPanelMessage>,
+    on_wake: Option<WakeCallback>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -814,10 +844,14 @@ async fn handle_server_client(
                                     (cmd, reply)
                                 };
 
-                                let _ = inbound_tx.send(ReceivedPanelMessage {
-                                    raw,
-                                    command,
-                                });
+                                if inbound_tx
+                                    .send(ReceivedPanelMessage { raw, command })
+                                    .is_ok()
+                                {
+                                    if let Some(wake) = &on_wake {
+                                        wake();
+                                    }
+                                }
 
                                 if let Some(snap) = reply_snapshot {
                                     if write_json_line(&mut write_half, &DaemonToPanel::snapshot(snap))

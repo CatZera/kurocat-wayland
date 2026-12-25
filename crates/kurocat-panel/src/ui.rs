@@ -1619,6 +1619,14 @@ fn render_monitor_card(
     card_box(pal, col.into())
 }
 
+fn format_niri_app_count_badge(count: usize) -> String {
+    match count {
+        0 => "未配置 None".to_string(),
+        1 => "1 项 · 1 app".to_string(),
+        n => format!("{n} 项 · {n} apps"),
+    }
+}
+
 fn render_compositor_awareness_card(
     model: &PanelModel,
     pal: UiPalette,
@@ -1646,11 +1654,7 @@ fn render_compositor_awareness_card(
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let count_badge = if app_ids.is_empty() {
-        "未配置 None".to_string()
-    } else {
-        format!("{} 项 · {}", app_ids.len(), app_ids.len())
-    };
+    let count_badge = format_niri_app_count_badge(app_ids.len());
 
     let app_ids_input = text_input(
         "输入 app_id，逗号或换行分隔 (如 mpv, obs)…",
@@ -1984,5 +1988,18 @@ fn pin_button_style(pal: UiPalette, pinned: bool, status: button::Status) -> but
         }
     } else {
         secondary_button_style(pal, status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_niri_app_count_badge_with_singular_and_plural_units() {
+        assert_eq!(format_niri_app_count_badge(0), "未配置 None");
+        assert_eq!(format_niri_app_count_badge(1), "1 项 · 1 app");
+        assert_eq!(format_niri_app_count_badge(2), "2 项 · 2 apps");
+        assert_eq!(format_niri_app_count_badge(5), "5 项 · 5 apps");
     }
 }
