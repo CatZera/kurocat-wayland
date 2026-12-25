@@ -17,9 +17,10 @@ use kurocat_core::ipc::{
 use kurocat_core::profile::{
     atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
     is_valid_visit_uid, load_or_create_client_uid_in, load_settings_or_default_in,
-    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
-    normalize_scale, normalize_sound_volume, normalize_visit_uid, normalize_visit_uid_input,
-    save_settings_in, ProfileSettings,
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_niri_hide_app_ids,
+    normalize_opacity, normalize_scale, normalize_sound_volume, normalize_visit_uid,
+    normalize_visit_uid_input, save_settings_in, ProfileSettings, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    EXTRA_KEY_NIRI_HIDE_APP_IDS,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::{
@@ -39,9 +40,9 @@ use kurocat_visit::{
     VisitPetKind, VisitWireProp, DEFAULT_VISIT_WS_URL,
 };
 use kurocat_wayland::{
-    default_bottom_right_logical, scaled_logical_size, should_recover_origin, ShellCommand,
-    ShellWaker, SurfaceId, WaylandError, WaylandEvent, WaylandShell, WaylandShellConfig,
-    DEFAULT_BOTTOM_RIGHT_PADDING,
+    default_bottom_right_logical, scaled_logical_size, should_recover_origin,
+    spawn_niri_awareness_from_env, CompositorAwarenessState, ShellCommand, ShellWaker, SurfaceId,
+    WaylandError, WaylandEvent, WaylandShell, WaylandShellConfig, DEFAULT_BOTTOM_RIGHT_PADDING,
 };
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -244,6 +245,8 @@ pub struct DaemonCore {
     pub connected_outputs: Vec<ConnectedOutput>,
     pub active_output: Option<String>,
     pub output_logical_size: Option<(u32, u32)>,
+    pub compositor_state: CompositorAwarenessState,
+    compositor_hidden: bool,
     pub input_status: InputAccessStatus,
     pub virtual_cursor: [f32; 2],
     pub visit: VisitStatusSummary,
@@ -306,6 +309,8 @@ impl DaemonCore {
             connected_outputs: Vec::new(),
             active_output: None,
             output_logical_size: None,
+            compositor_state: CompositorAwarenessState::unavailable(),
+            compositor_hidden: false,
             input_status,
             virtual_cursor: [0.5, 0.5],
             visit,
@@ -326,6 +331,7 @@ impl DaemonCore {
             global_input_active: self.input_status.is_active(),
             connected_outputs: self.connected_outputs.clone(),
             active_output: self.active_output.clone(),
+            compositor_awareness_active: self.compositor_state.available,
             status_notice: status_notice_for_input(&self.input_status),
             visit: self.visit.clone(),
         }
@@ -372,6 +378,137 @@ impl DaemonCore {
         }
         self.input_status = next;
         vec![DaemonEffect::BroadcastSnapshot]
+    }
+
+    /// Returns `true` when pet surfaces are currently unmapped at 0 FPS by `Compositor Awareness`.
+    #[inline]
+    pub fn is_compositor_hidden(&self) -> bool {
+        self.compositor_hidden
+    }
+
+    /// Process a normalized [`CompositorAwarenessState`] snapshot (e.g. from `$NIRI_SOCKET`).
+    pub fn on_compositor_event(&mut self, state: CompositorAwarenessState) -> Vec<DaemonEffect> {
+        let prev_available = self.compositor_state.available;
+        if self.compositor_state == state {
+            return Vec::new();
+        }
+        self.compositor_state = state;
+        let mut effects = Vec::new();
+        self.sync_compositor_visibility(&mut effects);
+        if prev_available != self.compositor_state.available {
+            effects.push(DaemonEffect::BroadcastSnapshot);
+        }
+        effects
+    }
+
+    fn effective_active_output_name(&self) -> Option<&str> {
+        self.active_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.settings
+                    .display_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    fn should_hide_by_compositor(&self) -> bool {
+        if !self.compositor_state.available {
+            return false;
+        }
+
+        if self.settings.hide_on_niri_overview() && self.compositor_state.overview_open {
+            return true;
+        }
+
+        if self.settings.yield_on_fullscreen {
+            if let Some(active_out) = self.effective_active_output_name() {
+                if self
+                    .compositor_state
+                    .fullscreen_outputs
+                    .contains(active_out)
+                {
+                    return true;
+                }
+            } else if self.connected_outputs.len() <= 1
+                && !self.compositor_state.fullscreen_outputs.is_empty()
+            {
+                return true;
+            }
+        }
+
+        if self
+            .compositor_state
+            .focused_app_id
+            .as_deref()
+            .is_some_and(|app_id| self.settings.matches_niri_hide_app_id(app_id))
+        {
+            return true;
+        }
+
+        if let Some(active_out) = self.effective_active_output_name() {
+            if self
+                .compositor_state
+                .active_output_app_ids
+                .get(active_out)
+                .is_some_and(|ids| {
+                    ids.iter()
+                        .any(|app_id| self.settings.matches_niri_hide_app_id(app_id))
+                })
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn sync_compositor_visibility(&mut self, effects: &mut Vec<DaemonEffect>) {
+        let should_hide = self.should_hide_by_compositor();
+        if self.compositor_hidden == should_hide {
+            return;
+        }
+        self.compositor_hidden = should_hide;
+        tracing::debug!(
+            "Compositor Awareness visibility changed: visible={} (overview_open={}, fullscreen_outputs={:?}, focused_app_id={:?})",
+            !should_hide,
+            self.compositor_state.overview_open,
+            self.compositor_state.fullscreen_outputs,
+            self.compositor_state.focused_app_id
+        );
+
+        if should_hide {
+            effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }));
+            if self.guest.is_some() {
+                effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                    surface: SurfaceId::VisitGuest,
+                    visible: false,
+                }));
+            }
+        } else {
+            effects.push(self.update_main_scene_effect());
+            effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }));
+            if let Some(guest_ref) = &self.guest {
+                let guest_scene = self.build_guest_scene(guest_ref);
+                effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                    surface: SurfaceId::VisitGuest,
+                    scene: Box::new(guest_scene),
+                }));
+                effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                    surface: SurfaceId::VisitGuest,
+                    visible: true,
+                }));
+            }
+        }
     }
 
     fn friend_uids(&self) -> Vec<String> {
@@ -598,15 +735,22 @@ impl DaemonCore {
         higher_pacing_tier(host_tier, guest_tier)
     }
 
-    /// Recommended Wayland poll / tick interval (`None` when frozen in `DeepSleepStatic`).
+    /// Recommended Wayland poll / tick interval (`None` when frozen in `DeepSleepStatic`
+    /// or suspended at 0 FPS while hidden by `Compositor Awareness`).
     pub fn recommended_frame_interval(&self) -> Option<Duration> {
+        if self.is_compositor_hidden() {
+            return None;
+        }
         self.pacing_tier().frame_interval()
     }
 
-    /// Advance host and guest animation timelines by `dt_secs`.
+    /// Advance host and guest animation timelines by `dt_secs` (skipped at 0 FPS while hidden).
     pub fn on_tick(&mut self, dt_secs: f32) -> Vec<DaemonEffect> {
         if dt_secs.is_finite() && dt_secs > 0.0 {
             self.key_pulse_cooldown_secs = (self.key_pulse_cooldown_secs - dt_secs).max(0.0);
+        }
+        if self.compositor_hidden {
+            return Vec::new();
         }
 
         let mut effects = Vec::with_capacity(2);
@@ -656,6 +800,7 @@ impl DaemonCore {
                 if self.connected_outputs != outputs || self.active_output != active_output {
                     self.connected_outputs = outputs;
                     self.active_output = active_output;
+                    self.sync_compositor_visibility(&mut effects);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -944,14 +1089,16 @@ impl DaemonCore {
                             let zone = classify_visit_key_zone(trimmed, is_left_hand);
                             effects.push(DaemonEffect::visit(VisitCommand::SendKeyPulse { zone }));
                         }
-                        effects.push(self.update_main_scene_effect());
+                        if !self.compositor_hidden {
+                            effects.push(self.update_main_scene_effect());
+                        }
                     }
                 }
             }
             GlobalInputEvent::KeyUp { key_id } => {
                 let had = self.pet.pressed_keys.contains(key_id.trim());
                 self.pet.on_key_up(&key_id);
-                if had {
+                if had && !self.compositor_hidden {
                     effects.push(self.update_main_scene_effect());
                 }
             }
@@ -969,7 +1116,9 @@ impl DaemonCore {
             GlobalInputEvent::MouseButton { pressed: true, .. } => {
                 if !self.pet.paused {
                     self.pet.on_mouse_click();
-                    effects.push(self.update_main_scene_effect());
+                    if !self.compositor_hidden {
+                        effects.push(self.update_main_scene_effect());
+                    }
                 }
             }
             GlobalInputEvent::MouseButton { pressed: false, .. } => {}
@@ -1050,6 +1199,8 @@ impl DaemonCore {
                     EXTRA_KEY_VISIT_DOCK_MODE,
                     EXTRA_KEY_VISIT_PROP,
                     EXTRA_KEY_VISIT_TOKEN,
+                    EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+                    EXTRA_KEY_NIRI_HIDE_APP_IDS,
                 ] {
                     if !next.extra.contains_key(key) {
                         if let Some(existing) = self.settings.extra.get(key) {
@@ -1181,14 +1332,17 @@ impl DaemonCore {
                     }));
                 }
 
-                effects.push(self.update_main_scene_effect());
-                if let Some(guest_ref) = &self.guest {
-                    let guest_scene = self.build_guest_scene(guest_ref);
-                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                        surface: SurfaceId::VisitGuest,
-                        scene: Box::new(guest_scene),
-                    }));
+                if !self.compositor_hidden {
+                    effects.push(self.update_main_scene_effect());
+                    if let Some(guest_ref) = &self.guest {
+                        let guest_scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(guest_scene),
+                        }));
+                    }
                 }
+                self.sync_compositor_visibility(&mut effects);
                 effects.push(DaemonEffect::SaveSettings);
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
@@ -1199,6 +1353,22 @@ impl DaemonCore {
                     effects.push(DaemonEffect::shell(ShellCommand::SetOutputAffinity {
                         display_id: normalized,
                     }));
+                    self.sync_compositor_visibility(&mut effects);
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetNiriAwarenessConfig {
+                hide_on_overview,
+                hide_app_ids,
+            } => {
+                let normalized_ids = normalize_niri_hide_app_ids(hide_app_ids);
+                if self.settings.hide_on_niri_overview() != hide_on_overview
+                    || self.settings.niri_hide_app_ids() != normalized_ids
+                {
+                    self.settings.set_hide_on_niri_overview(hide_on_overview);
+                    self.settings.set_niri_hide_app_ids(normalized_ids);
+                    self.sync_compositor_visibility(&mut effects);
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
@@ -1786,6 +1956,12 @@ impl DaemonCore {
                     position: None,
                     dock_mode: self.visit.dock_mode,
                 }));
+                if self.compositor_hidden {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                        surface: SurfaceId::VisitGuest,
+                        visible: false,
+                    }));
+                }
                 effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
                     appearance: self.local_visit_appearance(),
                 }));
@@ -2400,7 +2576,15 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
             }
         };
 
-    // 7. Register SIGINT / SIGTERM clean shutdown signal watcher
+    // 7. Start optional Niri `$NIRI_SOCKET` Compositor Awareness listener (silent no-op elsewhere)
+    let (compositor_tx, compositor_rx) = mpsc::channel::<CompositorAwarenessState>();
+    let niri_waker = shell_waker.clone();
+    let niri_handle = spawn_niri_awareness_from_env(move |state| {
+        let _ = compositor_tx.send(state);
+        niri_waker.wake();
+    });
+
+    // 8. Register SIGINT / SIGTERM clean shutdown signal watcher
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     spawn_signal_watcher(
         &rt_handle,
@@ -2499,14 +2683,18 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         &shutdown_requested,
     );
 
-    // Main event loop (dynamically paced by CatRig: 30Hz Active -> 15Hz Idle -> 4Hz Sleep -> static)
+    // Main event loop (dynamically paced by CatRig: 30Hz Active -> 15Hz Idle -> 4Hz Sleep -> static;
+    // suspended at 0 FPS while hidden by Compositor Awareness)
     while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
         let step_timeout = core
             .recommended_frame_interval()
             .or(Some(INPUT_STATUS_SYNC_INTERVAL));
         let wl_events = shell.step(&mut renderer, step_timeout)?;
         let now = Instant::now();
-        let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
+        let dt_secs = now
+            .saturating_duration_since(last_tick)
+            .as_secs_f32()
+            .min(0.1);
         last_tick = now;
 
         panel_mgr.reap_if_exited();
@@ -2515,6 +2703,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
         for ev in wl_events {
             frame_effects.extend(core.on_wayland_event(ev));
+        }
+        while let Ok(comp_state) = compositor_rx.try_recv() {
+            frame_effects.extend(core.on_compositor_event(comp_state));
         }
         while let Ok(in_ev) = input_rx.try_recv() {
             frame_effects.extend(core.on_input_event(in_ev));
@@ -2557,7 +2748,10 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     panel_mgr.shutdown(&ipc_server);
     // 2. Close & unlink Unix domain socket IPC server
     ipc_server.shutdown();
-    // 3. Stop & join `evdev` global input thread
+    // 3. Stop & join optional Niri Compositor Awareness listener and `evdev` global input thread
+    if let Some(nh) = niri_handle {
+        nh.shutdown();
+    }
     evdev_handle.shutdown();
     // 4. Unregister D-Bus StatusNotifierItem tray
     tray.shutdown();
@@ -3173,6 +3367,304 @@ mod tests {
         assert_eq!(
             core.recommended_frame_interval(),
             Some(Duration::from_millis(33))
+        );
+    }
+
+    #[test]
+    fn compositor_awareness_hides_and_restores_at_0_fps_preserving_position_display_id_and_visit_guest(
+    ) {
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use std::collections::{BTreeMap, BTreeSet};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        core.settings.x = Some(720);
+        core.settings.y = Some(460);
+        core.settings.display_id = Some("eDP-1".to_string());
+        core.settings.yield_on_fullscreen = true;
+
+        let edp1 = ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Internal".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.6667,
+        };
+        let dp2 = ConnectedOutput {
+            name: "DP-2".to_string(),
+            description: Some("External".to_string()),
+            logical_width: 2560,
+            logical_height: 1440,
+            scale: 1.5,
+        };
+        let _ = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert!(!core.snapshot().compositor_awareness_active);
+
+        // 1. Niri socket connects (no hide conditions active) -> broadcasts compositor_awareness_active=true
+        let boot_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["foot".to_string()],
+            )]),
+        });
+        assert!(core.snapshot().compositor_awareness_active);
+        assert!(!core.is_compositor_hidden());
+        assert_eq!(boot_fx, vec![DaemonEffect::BroadcastSnapshot]);
+
+        // 2. Fullscreen on OTHER monitor (DP-2) does NOT hide pet pinned on eDP-1
+        let other_fs_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::from(["DP-2".to_string()]),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([
+                ("eDP-1".to_string(), vec!["foot".to_string()]),
+                ("DP-2".to_string(), vec!["mpv".to_string()]),
+            ]),
+        });
+        assert!(other_fs_fx.is_empty());
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            !core.on_tick(0.033).is_empty(),
+            "visible pet must tick normally"
+        );
+
+        // 2b. Fullscreen on active output when yield_on_fullscreen=false stays visible until yield_on_fullscreen is enabled
+        core.settings.yield_on_fullscreen = false;
+        let no_yield_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::from(["eDP-1".to_string()]),
+            focused_app_id: Some("mpv".to_string()),
+            active_output_app_ids: BTreeMap::from([("eDP-1".to_string(), vec!["mpv".to_string()])]),
+        });
+        assert!(no_yield_fx.is_empty());
+        assert!(!core.is_compositor_hidden());
+
+        // Enabling yield_on_fullscreen via UpdateSettings while eDP-1 is already fullscreen hides immediately!
+        let mut enable_yield = core.settings.clone();
+        enable_yield.yield_on_fullscreen = true;
+        let fs_hide_fx = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(enable_yield),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            fs_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // Zero render ticks (0 FPS) and suspended dynamic tick interval while hidden!
+        assert_eq!(
+            core.recommended_frame_interval(),
+            None,
+            "dynamic tick interval must suspend while hidden by Compositor Awareness"
+        );
+        let _ = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "k".to_string(),
+            is_left_hand: false,
+        });
+        let _ = core.on_input_event(GlobalInputEvent::KeyUp {
+            key_id: "k".to_string(),
+        });
+        assert_eq!(
+            core.recommended_frame_interval(),
+            None,
+            "dynamic tick interval must stay suspended while hidden even during global input"
+        );
+        assert!(
+            core.on_tick(0.033).is_empty(),
+            "daemon must skip all render ticks at 0 FPS while hidden"
+        );
+
+        // If a Visit guest joins while hidden, VisitGuest is ALSO immediately hidden at 0 FPS!
+        let room = VisitRoomInfo {
+            room_id: "room-niri".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let join_while_hidden_fx = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+        assert!(join_while_hidden_fx.contains(&DaemonEffect::shell(
+            ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: false,
+            }
+        )));
+        assert!(core.on_tick(0.033).is_empty());
+
+        // 4. Clearing fullscreen restores BOTH Main and VisitGuest without losing saved (x, y) or displayId!
+        let fs_restore_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["foot".to_string()],
+            )]),
+        });
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            fs_restore_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(
+            fs_restore_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: true,
+            }))
+        );
+        assert_eq!((core.settings.x, core.settings.y), (Some(720), Some(460)));
+        assert_eq!(core.settings.display_id.as_deref(), Some("eDP-1"));
+        assert_eq!(
+            core.recommended_frame_interval(),
+            Some(Duration::from_millis(33)),
+            "dynamic tick interval must restore cleanly on unhide"
+        );
+        assert!(
+            !core.on_tick(0.033).is_empty(),
+            "render ticks resume on restore"
+        );
+
+        // 5. Niri Overview open hides by default (hideOnNiriOverview=true), and toggling it off via PanelCommand restores immediately
+        let ov_hide_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: true,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: None,
+            active_output_app_ids: BTreeMap::new(),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            ov_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+        assert!(
+            ov_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: false,
+            }))
+        );
+
+        // Configure hideOnNiriOverview=false + niriHideAppIds=["Steam_App_730", "OBS"] via SetNiriAwarenessConfig
+        let cfg_fx = core.on_panel_command(PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: false,
+            hide_app_ids: vec!["Steam_App_730".to_string(), "OBS".to_string()],
+        });
+        assert!(
+            !core.is_compositor_hidden(),
+            "disabling hideOnNiriOverview while in Overview must restore immediately"
+        );
+        assert!(
+            cfg_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(cfg_fx.contains(&DaemonEffect::SaveSettings));
+
+        // 6. Case-insensitive niriHideAppIds match hides on focused window, and restores on focus switch
+        let app_hide_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("steam_app_730".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["steam_app_730".to_string()],
+            )]),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            app_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // 6b. Unfocused hidden app active on DP-2 hides pet only when pet is on DP-2, not when on eDP-1
+        let unfocused_dp2_obs = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([
+                ("eDP-1".to_string(), vec!["foot".to_string()]),
+                ("DP-2".to_string(), vec!["obs".to_string()]),
+            ]),
+        });
+        assert!(
+            !core.is_compositor_hidden(),
+            "OBS on DP-2 must not hide pet while pet is on eDP-1 and foot is focused"
+        );
+        assert!(unfocused_dp2_obs.contains(&DaemonEffect::shell(
+            ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }
+        )));
+
+        // Moving active_output to DP-2 hides pet because OBS is active on DP-2!
+        let move_to_dp2 = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1, dp2],
+            active_output: Some("DP-2".to_string()),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            move_to_dp2.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // 7. Non-Niri / socket disconnect (available=false) immediately restores visibility so pet is never stuck hidden
+        let disconnect_fx = core.on_compositor_event(CompositorAwarenessState::unavailable());
+        assert!(!core.snapshot().compositor_awareness_active);
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            disconnect_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(disconnect_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // 8. Verify settings.json lossless persistence (no Visit wire changes, extra fields preserved)
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save settings");
+        let reloaded = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert!(!reloaded.hide_on_niri_overview());
+        assert_eq!(reloaded.niri_hide_app_ids(), vec!["Steam_App_730", "OBS"]);
+        assert_eq!(
+            reloaded.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
         );
     }
 }

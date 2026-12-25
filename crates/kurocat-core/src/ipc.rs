@@ -171,6 +171,9 @@ pub struct DaemonSnapshot {
     /// Connector name of the `wl_output` currently hosting the primary `Overlay Surface`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_output: Option<String>,
+    /// `true` when optional compositor-specific IPC `Compositor Awareness` (e.g. Niri `$NIRI_SOCKET`) is active.
+    #[serde(default)]
+    pub compositor_awareness_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_notice: Option<String>,
     pub visit: VisitStatusSummary,
@@ -203,6 +206,7 @@ impl Default for DaemonSnapshot {
             global_input_active: false,
             connected_outputs: Vec::new(),
             active_output: None,
+            compositor_awareness_active: false,
             status_notice: None,
             visit: VisitStatusSummary::default(),
         }
@@ -220,6 +224,11 @@ pub enum PanelCommand {
     SetOutputAffinity {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_id: Option<String>,
+    },
+    SetNiriAwarenessConfig {
+        hide_on_overview: bool,
+        #[serde(default)]
+        hide_app_ids: Vec<String>,
     },
     SetBreed {
         breed: String,
@@ -317,6 +326,10 @@ mod tests {
                 display_id: Some("DP-2".to_string()),
             },
             PanelCommand::SetOutputAffinity { display_id: None },
+            PanelCommand::SetNiriAwarenessConfig {
+                hide_on_overview: false,
+                hide_app_ids: vec!["mpv".to_string(), "obs".to_string()],
+            },
             PanelCommand::SetBreed {
                 breed: "ragdoll".to_string(),
             },
@@ -379,6 +392,7 @@ mod tests {
                 },
             ],
             active_output: Some("DP-2".to_string()),
+            compositor_awareness_active: true,
             status_notice: Some("Running in xdg_toplevel Graceful Fallback".to_string()),
             visit: VisitStatusSummary {
                 my_uid: "KC-7K9M3P2".to_string(),

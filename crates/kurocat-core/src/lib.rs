@@ -25,9 +25,10 @@ pub use profile::{
     is_valid_visit_uid, load_or_create_client_uid, load_or_create_client_uid_in, load_settings,
     load_settings_from_path, load_settings_or_default, load_settings_or_default_in,
     normalize_client_uid, normalize_display_id, normalize_menu_height, normalize_menu_width,
-    normalize_opacity, normalize_scale, normalize_sound_volume, normalize_visit_uid,
-    normalize_visit_uid_input, save_settings, save_settings_in, save_settings_to_path,
-    settings_path_in, ProfileError, ProfileSettings,
+    normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
+    normalize_visit_uid, normalize_visit_uid_input, parse_niri_hide_app_ids, save_settings,
+    save_settings_in, save_settings_to_path, settings_path_in, ProfileError, ProfileSettings,
+    EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_NIRI_HIDE_APP_IDS,
 };
 pub use rig::{
     CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D, BODY_SLICES,

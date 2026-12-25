@@ -10,8 +10,8 @@ use kurocat_core::ipc::{
 };
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
-    normalize_scale, normalize_sound_volume, normalize_visit_uid, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN,
-    MENU_WIDTH_MAX, MENU_WIDTH_MIN,
+    normalize_scale, normalize_sound_volume, normalize_visit_uid, parse_niri_hide_app_ids,
+    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN,
 };
 use kurocat_core::state::GuestDockMode;
 
@@ -208,6 +208,9 @@ pub enum PanelMessage {
 
     // Settings tab controls
     SelectOutputAffinity(Option<String>),
+    ToggleHideOnNiriOverview(bool),
+    NiriHideAppIdsInputChanged(String),
+    SubmitNiriHideAppIds,
     SelectBreed(String),
     ScaleChanged(f32),
     OpacityChanged(f32),
@@ -280,6 +283,7 @@ pub struct PanelModel {
     pub has_focused: bool,
     pub uid_copied_feedback: bool,
     pub pause_hotkey_input: String,
+    pub niri_hide_app_ids_input: String,
     pub add_friend_uid_input: String,
     pub add_friend_note_input: String,
     pub add_friend_error: Option<String>,
@@ -299,6 +303,7 @@ impl PanelModel {
         let size = initial_panel_size(&snapshot);
         let door_policy = DoorPolicy::from_settings(&snapshot.settings);
         let pause_hotkey_input = snapshot.settings.pause_hotkey.clone();
+        let niri_hide_app_ids_input = snapshot.settings.niri_hide_app_ids().join(", ");
         Self {
             active_tab: PanelTab::Settings,
             theme_mode: PanelThemeMode::Dark,
@@ -310,6 +315,7 @@ impl PanelModel {
             has_focused: true,
             uid_copied_feedback: false,
             pause_hotkey_input,
+            niri_hide_app_ids_input,
             add_friend_uid_input: String::new(),
             add_friend_note_input: String::new(),
             add_friend_error: None,
@@ -338,6 +344,11 @@ impl PanelModel {
     /// Canonical active breed ID resolved against `kurocat_core::breeds`.
     pub fn active_breed_id(&self) -> &'static str {
         canonical_breed_id(&self.snapshot.settings.cat_breed)
+    }
+
+    /// Returns `true` when optional compositor-specific `Compositor Awareness` (e.g. Niri `$NIRI_SOCKET`) is active.
+    pub fn is_compositor_awareness_active(&self) -> bool {
+        self.snapshot.compositor_awareness_active
     }
 
     /// Returns `true` when an active Visit session with a guest/host peer is underway.
@@ -549,6 +560,40 @@ impl PanelModel {
                         &mut effects,
                         PanelToDaemon::Command(PanelCommand::SetOutputAffinity {
                             display_id: normalized,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleHideOnNiriOverview(enabled) => {
+                if self.snapshot.settings.hide_on_niri_overview() != enabled {
+                    let hide_app_ids = self.snapshot.settings.niri_hide_app_ids();
+                    self.snapshot.settings.set_hide_on_niri_overview(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetNiriAwarenessConfig {
+                            hide_on_overview: enabled,
+                            hide_app_ids,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::NiriHideAppIdsInputChanged(value) => {
+                self.niri_hide_app_ids_input = value;
+            }
+
+            PanelMessage::SubmitNiriHideAppIds => {
+                let parsed = parse_niri_hide_app_ids(&self.niri_hide_app_ids_input);
+                self.niri_hide_app_ids_input = parsed.join(", ");
+                if self.snapshot.settings.niri_hide_app_ids() != parsed {
+                    let hide_on_overview = self.snapshot.settings.hide_on_niri_overview();
+                    self.snapshot.settings.set_niri_hide_app_ids(parsed.clone());
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetNiriAwarenessConfig {
+                            hide_on_overview,
+                            hide_app_ids: parsed,
                         }),
                     );
                 }
@@ -923,6 +968,11 @@ impl PanelModel {
                 self.door_policy = DoorPolicy::from_settings(&incoming.settings);
                 if incoming.settings.pause_hotkey != self.snapshot.settings.pause_hotkey {
                     self.pause_hotkey_input = incoming.settings.pause_hotkey.clone();
+                }
+                if incoming.settings.niri_hide_app_ids()
+                    != self.snapshot.settings.niri_hide_app_ids()
+                {
+                    self.niri_hide_app_ids_input = incoming.settings.niri_hide_app_ids().join(", ");
                 }
                 if let (Some(w), Some(h)) =
                     (incoming.settings.menu_width, incoming.settings.menu_height)
@@ -1494,5 +1544,64 @@ mod tests {
         assert_eq!(format_output_scale(1.5), "1.5x");
         assert_eq!(format_output_scale(1.25), "1.25x");
         assert_eq!(format_output_scale(2.6667), "2.67x");
+    }
+
+    #[test]
+    fn niri_compositor_awareness_controls_toggle_overview_parse_comma_newline_app_ids_and_preserve_drafts(
+    ) {
+        let mut snap = DaemonSnapshot {
+            compositor_awareness_active: true,
+            ..Default::default()
+        };
+        snap.settings
+            .set_niri_hide_app_ids(vec!["foot".to_string()]);
+
+        let mut model = PanelModel::from_snapshot(snap);
+        assert!(model.is_compositor_awareness_active());
+        assert!(model.snapshot.settings.hide_on_niri_overview());
+        assert_eq!(model.niri_hide_app_ids_input, "foot");
+
+        // 1. Toggle Hide in Niri Overview -> emits SetNiriAwarenessConfig preserving saved hide_app_ids
+        let ov_fx = model.update(PanelMessage::ToggleHideOnNiriOverview(false));
+        assert!(!model.snapshot.settings.hide_on_niri_overview());
+        assert_eq!(
+            ov_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetNiriAwarenessConfig {
+                    hide_on_overview: false,
+                    hide_app_ids: vec!["foot".to_string()],
+                }
+            ))]
+        );
+
+        // 2. Typing comma- and newline-separated draft survives unrelated IpcSnapshotReceived updates
+        let _ = model.update(PanelMessage::NiriHideAppIdsInputChanged(
+            "  mpv, Steam_App_730\nOBS\r\nmpv  ".to_string(),
+        ));
+        let mut ping_snap = model.snapshot.clone();
+        ping_snap.visit.rtt_ms = Some(18);
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(ping_snap)));
+        assert!(model.niri_hide_app_ids_input.contains("Steam_App_730"));
+
+        // 3. Submitting normalizes, deduplicates case-insensitively, formats input, and sends IPC command
+        let submit_fx = model.update(PanelMessage::SubmitNiriHideAppIds);
+        assert_eq!(model.niri_hide_app_ids_input, "mpv, Steam_App_730, OBS");
+        assert_eq!(
+            model.snapshot.settings.niri_hide_app_ids(),
+            vec!["mpv", "Steam_App_730", "OBS"]
+        );
+        assert_eq!(
+            submit_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetNiriAwarenessConfig {
+                    hide_on_overview: false,
+                    hide_app_ids: vec![
+                        "mpv".to_string(),
+                        "Steam_App_730".to_string(),
+                        "OBS".to_string(),
+                    ],
+                }
+            ))]
+        );
     }
 }
