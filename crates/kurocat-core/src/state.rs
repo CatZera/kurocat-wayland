@@ -426,6 +426,16 @@ pub enum GuestDockMode {
 }
 
 impl GuestDockMode {
+    pub const ALL: [Self; 7] = [
+        Self::Beside,
+        Self::Free,
+        Self::Stack,
+        Self::StackHostTop,
+        Self::CoType,
+        Self::EdgeLeft,
+        Self::EdgeRight,
+    ];
+
     /// Parse an official KuroCat `VisitGuestDockMode` wire/config string.
     pub fn from_wire_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -467,6 +477,15 @@ pub enum CompanionProp {
 }
 
 impl CompanionProp {
+    pub const ALL: [Self; 6] = [
+        Self::Pure,
+        Self::Cushion,
+        Self::Keyboard,
+        Self::Book,
+        Self::Cafe,
+        Self::Scratcher,
+    ];
+
     /// Parse an official KuroCat `VisitGuestProp` wire string.
     pub fn from_wire_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -518,6 +537,9 @@ pub struct GuestPetState {
     /// Optional collar color shared via Visit `v_skin` or configured locally.
     #[serde(default)]
     pub collar_color: CollarColor,
+    /// Most recent interactive click target while a guest reaction is active.
+    #[serde(default)]
+    pub last_click_target: Option<ClickTarget>,
     /// Deterministic spring rig for guest reactions, breathing, and drag dangle.
     #[serde(default)]
     pub rig: CatRig,
@@ -551,6 +573,7 @@ impl GuestPetState {
             blink_phase: 0.0,
             tail_sway_phase: 0.0,
             collar_color: CollarColor::None,
+            last_click_target: None,
             rig: CatRig::new(),
         }
     }
@@ -621,6 +644,53 @@ impl GuestPetState {
         self.show_chat_bubble(text, DEFAULT_BUBBLE_DURATION_SECS);
     }
 
+    /// Trigger a local visual click/petting reaction on one of the 5 guest cat hit zones.
+    pub fn trigger_click_reaction(&mut self, target: ClickTarget) {
+        self.last_click_target = Some(target);
+        self.rig.trigger_hit_zone(target);
+    }
+
+    /// Convenience helper for guest nose-boop sneeze reaction.
+    pub fn trigger_nose_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Nose);
+    }
+
+    /// Convenience helper for guest chin-scratch hearts reaction.
+    pub fn trigger_chin_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Chin);
+    }
+
+    /// Convenience helper for guest tail-poke yowl reaction.
+    pub fn trigger_tail_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Tail);
+    }
+
+    /// Convenience helper for guest head-pet happy squint reaction.
+    pub fn trigger_head_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Head);
+    }
+
+    /// Convenience helper for guest body-tap bounce reaction.
+    pub fn trigger_body_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Body);
+    }
+
+    /// Recommended multi-tier FPS pacing tier for the visiting guest cat.
+    pub fn pacing_tier(&self) -> FpsPacingTier {
+        if self.is_typing_badge_visible() || self.active_pure_paw_tap().is_some() {
+            return FpsPacingTier::Active;
+        }
+        let base = self.rig.pacing_tier();
+        if self.chat_bubble.is_some() {
+            match base {
+                FpsPacingTier::Active => FpsPacingTier::Active,
+                _ => FpsPacingTier::Idle,
+            }
+        } else {
+            base
+        }
+    }
+
     /// Advance guest animation timelines deterministically by `dt_secs` with zero wall-clock reads.
     pub fn tick(&mut self, dt_secs: f32) {
         let dt = sanitize_dt(dt_secs);
@@ -645,6 +715,16 @@ impl GuestPetState {
             PetExpression::Neutral
         };
         self.rig.tick(dt, false, expr);
+
+        if self.rig.boop_timer_secs == 0.0
+            && self.rig.chin_timer_secs == 0.0
+            && self.rig.tail_yowl_timer_secs == 0.0
+            && self.rig.head_pet_timer_secs == 0.0
+            && self.rig.ear_twitch_left == 0.0
+            && self.rig.ear_twitch_right == 0.0
+        {
+            self.last_click_target = None;
+        }
     }
 
     /// Snapshot the live renderer-agnostic [`CatPose`] for the visiting friend's cat.
@@ -659,6 +739,7 @@ impl GuestPetState {
             .eyelid_closure
             .max(blink_closure_from_phase(self.blink_phase));
         pose.tail_sway = tail_sway_from_phase(self.tail_sway_phase);
+        pose.pacing = self.pacing_tier();
         pose
     }
 }
@@ -833,14 +914,7 @@ mod tests {
             assert_eq!(parsed, mode);
         }
 
-        for prop in [
-            CompanionProp::Pure,
-            CompanionProp::Cushion,
-            CompanionProp::Keyboard,
-            CompanionProp::Book,
-            CompanionProp::Cafe,
-            CompanionProp::Scratcher,
-        ] {
+        for prop in CompanionProp::ALL {
             assert_eq!(CompanionProp::from_wire_str(prop.as_wire_str()), prop);
             let json = serde_json::to_string(&prop).unwrap();
             let parsed: CompanionProp = serde_json::from_str(&json).unwrap();
@@ -901,5 +975,52 @@ mod tests {
         assert!(pet.key_bubbles.is_empty());
         pet.on_key_down("r", None);
         assert!(pet.key_bubbles.is_empty());
+    }
+
+    #[test]
+    fn guest_pet_local_hit_zone_reactions_drive_pose_and_keep_active_pacing_with_chat_bubble() {
+        let mut guest = GuestPetState::new("KC-7K9M3P2", "糯米团子", "ragdoll", true);
+        // Settle idle past IDLE_PACING_ONSET_SECS (2.4s) while showing a chat bubble
+        guest.show_chat_bubble("在吗喵~", 10.0);
+        for _ in 0..60 {
+            guest.tick(0.05);
+        }
+        assert_eq!(guest.pacing_tier(), FpsPacingTier::Idle);
+
+        // Nose boop triggers sneeze reaction and wakes pacing to Active even with chat bubble present
+        guest.trigger_nose_click();
+        assert_eq!(guest.last_click_target, Some(ClickTarget::Nose));
+        guest.tick(0.05);
+        assert!(guest.pose().boop_sneeze_amount > 0.6);
+        assert_eq!(guest.pacing_tier(), FpsPacingTier::Active);
+
+        // Chin scratch triggers floating-heart chin lift
+        guest.trigger_chin_click();
+        assert_eq!(guest.last_click_target, Some(ClickTarget::Chin));
+        guest.tick(0.08);
+        assert!(guest.pose().chin_scratch_amount > 0.6);
+
+        // Tail poke triggers startled yowl recoil
+        guest.trigger_tail_click();
+        assert_eq!(guest.last_click_target, Some(ClickTarget::Tail));
+        guest.tick(0.05);
+        assert!(guest.pose().tail_yowl_amount > 0.6);
+
+        // Head pet triggers happy head lean
+        guest.trigger_head_click();
+        assert_eq!(guest.last_click_target, Some(ClickTarget::Head));
+        guest.tick(0.08);
+        assert!(guest.pose().head_pet_amount > 0.6);
+
+        // Body tap triggers plump mochi squash
+        guest.trigger_body_click();
+        guest.tick(0.04);
+        assert!(guest.pose().squash > 0.08);
+
+        // Reactions decay cleanly back to None
+        for _ in 0..40 {
+            guest.tick(0.05);
+        }
+        assert_eq!(guest.last_click_target, None);
     }
 }

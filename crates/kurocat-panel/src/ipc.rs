@@ -271,6 +271,18 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         PanelToDaemon::Command(PanelCommand::SetClickThroughLocked { locked }) => {
             snapshot.settings.click_through_locked = *locked;
         }
+        PanelToDaemon::Command(PanelCommand::SetHoverFadeMode { enabled }) => {
+            snapshot.settings.set_hover_fade_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetAutostart { enabled }) => {
+            snapshot.settings.set_autostart_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetPetVisible { visible }) => {
+            snapshot.pet_visible = *visible;
+        }
+        PanelToDaemon::Command(PanelCommand::SetExpression { expression }) => {
+            snapshot.active_expression = *expression;
+        }
         PanelToDaemon::Command(PanelCommand::SetSoundConfig {
             sound_enabled,
             typing_sound_enabled,
@@ -289,6 +301,18 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         }
         PanelToDaemon::Command(PanelCommand::SetVisitGuestShowTyping { enabled }) => {
             snapshot.settings.visit_guest_show_typing = *enabled;
+        }
+        PanelToDaemon::Command(PanelCommand::VisitUpdateNick { nick }) => {
+            let clean: String = nick.trim().chars().take(16).collect();
+            if !clean.is_empty() {
+                snapshot.visit.my_nick = clean;
+            }
+        }
+        PanelToDaemon::Command(PanelCommand::VisitSetDockMode { mode }) => {
+            snapshot.visit.dock_mode = *mode;
+        }
+        PanelToDaemon::Command(PanelCommand::VisitSetProp { prop }) => {
+            snapshot.visit.my_prop = *prop;
         }
         PanelToDaemon::Command(PanelCommand::UpdateSettings { settings }) => {
             snapshot.settings = (**settings).clone().normalized();

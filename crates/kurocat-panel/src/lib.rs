@@ -24,6 +24,7 @@ pub use state::{
     clamp_panel_size, format_output_scale, initial_panel_size, normalize_friend_uid_input,
     BannerTone, MonitorOption, PanelEffect, PanelMessage, PanelModel, PanelTab, PanelThemeMode,
     StatusBanner, StatusBannerKind, COMPACT_LAYOUT_WIDTH_PX, DEFAULT_PANEL_HEIGHT,
-    DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS, PANEL_DOCK_MODES, RESIZE_PERSIST_THRESHOLD_PX,
+    DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS, MAX_VISIT_NICK_CHARS, PANEL_COMPANION_PROPS,
+    PANEL_DOCK_MODES, PANEL_EXPRESSIONS, RESIZE_PERSIST_THRESHOLD_PX,
 };
 pub use ui::{render_panel, run_panel_process, PanelError};

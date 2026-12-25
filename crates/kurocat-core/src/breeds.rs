@@ -293,6 +293,14 @@ pub fn canonical_breed_id(breed_id: &str) -> &'static str {
     breed_palette(breed_id).id
 }
 
+/// Return the next canonical `catBreed` ID in [`all_breeds()`] cycle order.
+pub fn next_breed_id(breed_id: &str) -> &'static str {
+    let cur = canonical_breed_id(breed_id);
+    let catalog = all_breeds();
+    let idx = catalog.iter().position(|b| b.id == cur).unwrap_or(0);
+    catalog[(idx + 1) % catalog.len()].id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,7 +13,8 @@ pub mod state;
 
 pub use animation::{ClickTarget, FloatingKeyBubble, PawSide, PetExpression, SpeechBubble};
 pub use breeds::{
-    all_breeds, breed_palette, canonical_breed_id, BreedPalette, BreedPattern, CollarColor, Rgba,
+    all_breeds, breed_palette, canonical_breed_id, next_breed_id, BreedPalette, BreedPattern,
+    CollarColor, Rgba,
 };
 pub use ipc::{
     default_ipc_socket_path, ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode,
@@ -21,15 +22,18 @@ pub use ipc::{
     VisitSessionPhase, VisitStatusSummary,
 };
 pub use profile::{
-    atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
-    is_valid_visit_uid, load_or_create_client_uid, load_or_create_client_uid_in, load_settings,
+    atomic_write_bytes, autostart_desktop_path_in, client_uid_path_in,
+    default_autostart_desktop_path, default_profile_dir, generate_client_uid, is_valid_visit_uid,
+    load_or_create_client_uid, load_or_create_client_uid_in, load_settings,
     load_settings_from_path, load_settings_or_default, load_settings_or_default_in,
     normalize_client_uid, normalize_display_id, normalize_menu_height, normalize_menu_width,
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
-    normalize_visit_uid, normalize_visit_uid_input, parse_niri_hide_app_ids, sanitize_cat_name_tag,
-    save_settings, save_settings_in, save_settings_to_path, settings_path_in, ProfileError,
-    ProfileSettings, EXTRA_KEY_CAT_NAME_TAGS, EXTRA_KEY_COLLAR_COLOR,
-    EXTRA_KEY_DESK_PERIPHERALS_HIDDEN, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    normalize_visit_uid, normalize_visit_uid_input, parse_niri_hide_app_ids,
+    resolve_autostart_desktop_path_from_env, sanitize_cat_name_tag, save_settings,
+    save_settings_in, save_settings_to_path, settings_path_in, sync_xdg_autostart_at,
+    sync_xdg_autostart_in, ProfileError, ProfileSettings, AUTOSTART_DESKTOP_FILE_NAME,
+    EXTRA_KEY_AUTOSTART, EXTRA_KEY_CAT_NAME_TAGS, EXTRA_KEY_COLLAR_COLOR,
+    EXTRA_KEY_DESK_PERIPHERALS_HIDDEN, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_HOVER_FADE_MODE,
     EXTRA_KEY_NIRI_HIDE_APP_IDS, MAX_CAT_NAME_TAG_CHARS,
 };
 pub use rig::{

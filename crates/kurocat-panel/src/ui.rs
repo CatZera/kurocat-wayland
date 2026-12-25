@@ -22,7 +22,7 @@ use kurocat_core::profile::{
     MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN,
     SCALE_MAX, SCALE_MIN, SOUND_VOLUME_MAX, SOUND_VOLUME_MIN,
 };
-use kurocat_core::state::GuestDockMode;
+use kurocat_core::state::{CompanionProp, GuestDockMode};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -32,7 +32,8 @@ use crate::ipc::{
 };
 use crate::state::{
     format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
-    PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_DOCK_MODES,
+    PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
+    PANEL_EXPRESSIONS,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -553,6 +554,35 @@ fn render_settings_tab(
     );
     sections.push(breed_card);
 
+    // 2b. Quick Facial Expressions Card
+    let active_expr = model.snapshot.active_expression;
+    let expr_chips: Vec<Element<'_, PanelMessage>> = PANEL_EXPRESSIONS
+        .into_iter()
+        .map(|expr| {
+            let selected = active_expr == expr;
+            let label = if compact {
+                expr.name_zh().to_string()
+            } else {
+                format!("{} · {}", expr.name_zh(), expr.name_en())
+            };
+            button(text(label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::SelectExpression(expr))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+    sections.push(card_box(
+        pal,
+        column![
+            section_heading("快捷表情 · Quick Expressions", pal),
+            row(expr_chips).spacing(6).wrap(),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into(),
+    ));
+
     // 3. Scale & Opacity Sliders + Position Reset Card
     let s = &model.snapshot.settings;
     let scale_val = (s.scale as f32).clamp(SCALE_MIN as f32, SCALE_MAX as f32);
@@ -686,6 +716,18 @@ fn render_settings_tab(
                 pal,
             ),
             setting_toggle_row(
+                "悬停半透明避让 · Hover Fade (~25%)",
+                s.hover_fade_enabled(),
+                PanelMessage::ToggleHoverFadeMode,
+                pal,
+            ),
+            setting_toggle_row(
+                "开机自动启动 · Launch at Login",
+                s.autostart_enabled(),
+                PanelMessage::ToggleAutostart,
+                pal,
+            ),
+            setting_toggle_row(
                 "暂停动画 · Pause Pet",
                 model.snapshot.paused,
                 PanelMessage::TogglePaused,
@@ -751,6 +793,12 @@ fn render_settings_tab(
                 "打字音效 · Typing Sound",
                 s.typing_sound_enabled,
                 PanelMessage::ToggleTypingSound,
+                pal,
+            ),
+            setting_toggle_row(
+                "抚摸与打盹呼噜声 · Purr Sound",
+                s.idle_purr_enabled,
+                PanelMessage::ToggleIdlePurr,
                 pal,
             ),
             setting_toggle_row(
@@ -857,6 +905,28 @@ fn render_visit_tab(
     .align_y(Alignment::Center)
     .wrap();
 
+    let nick_input = text_input("串门昵称 (最多 16 字)…", &model.visit_nick_input)
+        .on_input(PanelMessage::VisitNickInputChanged)
+        .on_submit(PanelMessage::SubmitVisitNick)
+        .size(13)
+        .padding([5, 8])
+        .width(Length::Fill);
+    let nick_save_label = if compact { "保存" } else { "保存 · Save" };
+    let nick_save_btn = button(text(nick_save_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::SubmitVisitNick)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+    let nick_row = column![
+        text("我的昵称 · Visit Nickname")
+            .size(12)
+            .color(pal.text_secondary),
+        row![nick_input, nick_save_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+
     let door_chips: Vec<Element<'_, PanelMessage>> = DoorPolicy::ALL
         .into_iter()
         .map(|policy| {
@@ -878,6 +948,7 @@ fn render_visit_tab(
         section_heading("联机串门 · Online Visit", pal),
         status_header,
         uid_row,
+        nick_row,
         rule::horizontal(1),
         text("门禁策略 · Door Policy")
             .size(12)
@@ -948,8 +1019,9 @@ fn render_visit_tab(
         sections.push(outgoing_card.into());
     }
 
-    // 3. Active Visit Banner + Dock Mode Selector (beside / free / stack / stack-host-top) + Leave
+    // 3. Active Visit Banner + All 7 Dock Modes + Companion Prop Picker + Leave
     sections.push(render_active_visit_card(model, pal));
+    sections.push(render_companion_prop_card(model, pal, compact));
 
     // 3b. Pending Incoming UID Friend Requests Banner (when present)
     if !v.pending_friend_requests.is_empty() {
@@ -1055,6 +1127,31 @@ fn render_visit_tab(
         .on_press(PanelMessage::SubmitChat)
         .style(move |_theme, status| primary_button_style(pal, status));
 
+    let inline_host_label = if compact {
+        "💬 桌宠原位输入"
+    } else {
+        "💬 在桌宠唤起内联输入 · Inline Chat on Pet"
+    };
+    let mut inline_actions = row![button(text(inline_host_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::OpenInlineChat { guest: false })
+        .style(move |_theme, status| secondary_button_style(pal, status)),]
+    .spacing(6);
+    if model.has_active_visit() {
+        let inline_guest_label = if compact {
+            "💬 访客原位输入"
+        } else {
+            "💬 在访客唤起 · Inline Chat on Guest"
+        };
+        inline_actions = inline_actions.push(
+            button(text(inline_guest_label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::OpenInlineChat { guest: true })
+                .style(move |_theme, status| secondary_button_style(pal, status)),
+        );
+    }
+    let inline_actions = inline_actions.wrap();
+
     let chat_card = card_box(
         pal,
         column![
@@ -1062,9 +1159,12 @@ fn render_visit_tab(
             row![chat_input, send_btn]
                 .spacing(6)
                 .align_y(Alignment::Center),
-            text("回车或点击发送桌宠聊天气泡 · Press Enter or Send")
-                .size(11)
-                .color(pal.text_secondary),
+            inline_actions,
+            text(
+                "💡 提示：直接点击主桌宠或到访好友的键盘 / 名牌，也可在对应猫咪原位唤起内联输入框（回车发送 / Esc 关闭） · Tip: Click the pet's or guest's keyboard/name tag to open inline chat directly on that surface."
+            )
+            .size(11)
+            .color(pal.text_secondary),
         ]
         .spacing(7)
         .width(Length::Fill)
@@ -1091,7 +1191,9 @@ fn render_active_visit_card<'a>(
                 GuestDockMode::Free => "自由 free",
                 GuestDockMode::Stack => "叠猫猫 stack",
                 GuestDockMode::StackHostTop => "主猫在上 stack-host-top",
-                _ => mode.as_wire_str(),
+                GuestDockMode::CoType => "共敲键盘 co-type",
+                GuestDockMode::EdgeLeft => "靠左边缘 edge-left",
+                GuestDockMode::EdgeRight => "靠右边缘 edge-right",
             };
             button(text(label).size(12))
                 .padding([5, 9])
@@ -1156,6 +1258,50 @@ fn render_active_visit_card<'a>(
             .into(),
         )
     }
+}
+
+fn render_companion_prop_card<'a>(
+    model: &'a PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let active_prop = model.snapshot.visit.my_prop;
+    let prop_chips: Vec<Element<'_, PanelMessage>> = PANEL_COMPANION_PROPS
+        .into_iter()
+        .map(|prop| {
+            let selected = active_prop == prop;
+            let label = match (prop, compact) {
+                (CompanionProp::Cushion, true) => "软垫",
+                (CompanionProp::Cushion, false) => "软垫 · Cushion",
+                (CompanionProp::Pure, true) => "纯猫",
+                (CompanionProp::Pure, false) => "纯猫无道具 · Pure",
+                (CompanionProp::Keyboard, true) => "键盘",
+                (CompanionProp::Keyboard, false) => "小键盘 · Keyboard",
+                (CompanionProp::Book, true) => "书本",
+                (CompanionProp::Book, false) => "阅读书本 · Book",
+                (CompanionProp::Cafe, true) => "咖啡",
+                (CompanionProp::Cafe, false) => "咖啡下午茶 · Cafe",
+                (CompanionProp::Scratcher, true) => "猫抓板",
+                (CompanionProp::Scratcher, false) => "猫抓板 · Scratcher",
+            };
+            button(text(label).size(12))
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectCompanionProp(prop))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    card_box(
+        pal,
+        column![
+            section_heading("串门伴手道具 · Companion Prop", pal),
+            row(prop_chips).spacing(6).wrap(),
+        ]
+        .spacing(7)
+        .width(Length::Fill)
+        .into(),
+    )
 }
 
 fn render_pending_friend_request_row<'a>(

@@ -1521,7 +1521,7 @@ fn draw_main_scene(
     }
 
     let opacity = if pet.opacity.is_finite() {
-        pet.opacity.clamp(0.2, 1.0)
+        pet.opacity.clamp(0.05, 1.0)
     } else {
         1.0
     };
@@ -1600,7 +1600,7 @@ fn draw_guest_scene(
     }
 
     let opacity = if guest_scene.opacity.is_finite() {
-        guest_scene.opacity.clamp(0.2, 1.0)
+        guest_scene.opacity.clamp(0.05, 1.0)
     } else {
         1.0
     };

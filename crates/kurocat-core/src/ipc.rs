@@ -157,11 +157,21 @@ pub struct ConnectedOutput {
     pub scale: f64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Full daemon state snapshot sent to the `Panel Process` on connect and state updates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
     pub settings: ProfileSettings,
     pub paused: bool,
+    /// Whether the desktop pet `Overlay Surface`s are currently visible (`true` by default).
+    #[serde(default = "default_true")]
+    pub pet_visible: bool,
+    /// Active persistent facial expression on the host pet (`Neutral` by default).
+    #[serde(default)]
+    pub active_expression: PetExpression,
     pub overlay_mode: OverlayMode,
     pub grab_coordinate_mode: GrabCoordinateMode,
     pub global_input_active: bool,
@@ -201,6 +211,8 @@ impl Default for DaemonSnapshot {
         Self {
             settings: ProfileSettings::default(),
             paused: false,
+            pet_visible: true,
+            active_expression: PetExpression::Neutral,
             overlay_mode: OverlayMode::OverlaySurface,
             grab_coordinate_mode: GrabCoordinateMode::Unprobed,
             global_input_active: false,
@@ -264,6 +276,19 @@ pub enum PanelCommand {
     },
     SetVisitGuestShowTyping {
         enabled: bool,
+    },
+    SetHoverFadeMode {
+        enabled: bool,
+    },
+    SetAutostart {
+        enabled: bool,
+    },
+    SetPetVisible {
+        visible: bool,
+    },
+    OpenInlineChat {
+        #[serde(default)]
+        guest: bool,
     },
     SetExpression {
         expression: PetExpression,
@@ -335,6 +360,10 @@ mod tests {
             },
             PanelCommand::SetScale { scale: 1.4 },
             PanelCommand::SetVisitGuestShowTyping { enabled: false },
+            PanelCommand::SetHoverFadeMode { enabled: true },
+            PanelCommand::SetAutostart { enabled: true },
+            PanelCommand::SetPetVisible { visible: false },
+            PanelCommand::OpenInlineChat { guest: true },
             PanelCommand::SetMenuGeometry {
                 width: Some(460.0),
                 height: Some(680.0),

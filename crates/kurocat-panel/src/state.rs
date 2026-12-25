@@ -4,6 +4,7 @@
 //! `menuPinned` focus-loss behavior, status banner synthesis, UID validation, and IPC
 //! command generation from `iced` windowing so every behavior is unit-tested headless.
 
+use kurocat_core::animation::PetExpression;
 use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
 use kurocat_core::ipc::{
     DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitSessionPhase,
@@ -13,7 +14,7 @@ use kurocat_core::profile::{
     normalize_scale, normalize_sound_volume, normalize_visit_uid, parse_niri_hide_app_ids,
     MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN,
 };
-use kurocat_core::state::GuestDockMode;
+use kurocat_core::state::{CompanionProp, GuestDockMode};
 
 use crate::ipc::{DoorPolicy, PanelToDaemon};
 
@@ -35,13 +36,18 @@ pub const MAX_CHAT_INPUT_CHARS: usize = 64;
 /// Maximum Unicode scalar count accepted for an outbound UID friend request note.
 pub const MAX_FRIEND_NOTE_CHARS: usize = 24;
 
-/// Selectable dock modes shown in the Active Visit banner (`beside`, `free`, `stack`, `stack-host-top`).
-pub const PANEL_DOCK_MODES: [GuestDockMode; 4] = [
-    GuestDockMode::Beside,
-    GuestDockMode::Free,
-    GuestDockMode::Stack,
-    GuestDockMode::StackHostTop,
-];
+/// Maximum Unicode scalar count accepted for the user's Visit nickname (`visitNick`).
+pub const MAX_VISIT_NICK_CHARS: usize = 16;
+
+/// All 7 selectable guest dock modes shown in the Visit tab (`beside`, `free`, `stack`,
+/// `stack-host-top`, `co-type`, `edge-left`, `edge-right`).
+pub const PANEL_DOCK_MODES: [GuestDockMode; 7] = GuestDockMode::ALL;
+
+/// Selectable companion props shown in the Visit tab (`pure`, `cushion`, `keyboard`, `book`, `cafe`, `scratcher`).
+pub const PANEL_COMPANION_PROPS: [CompanionProp; 6] = CompanionProp::ALL;
+
+/// Selectable quick facial expressions shown in the Settings tab.
+pub const PANEL_EXPRESSIONS: [PetExpression; 8] = PetExpression::ALL;
 
 /// Clamp raw logical `(width, height)` into `260..=720` x `360..=1100`.
 pub fn clamp_panel_size(width: f64, height: f64) -> (f64, f64) {
@@ -217,6 +223,8 @@ pub enum PanelMessage {
     ToggleAlwaysOnTop(bool),
     ToggleYieldOnFullscreen(bool),
     ToggleClickThroughLocked(bool),
+    ToggleHoverFadeMode(bool),
+    ToggleAutostart(bool),
     ToggleWhiteKeyboard(bool),
     ToggleTrackpadEnabled(bool),
     TogglePureDeskMode(bool),
@@ -226,8 +234,10 @@ pub enum PanelMessage {
     SubmitCatNameTag,
     ToggleSoundEnabled(bool),
     ToggleTypingSound(bool),
+    ToggleIdlePurr(bool),
     ToggleSoundMuted(bool),
     SoundVolumeChanged(f32),
+    SelectExpression(PetExpression),
     ToggleExpressionHotkeys(bool),
     PauseHotkeyInputChanged(String),
     SubmitPauseHotkey,
@@ -238,6 +248,8 @@ pub enum PanelMessage {
     // Visit tab controls
     ToggleVisitConnection,
     CopyOwnUid,
+    VisitNickInputChanged(String),
+    SubmitVisitNick,
     SelectDoorPolicy(DoorPolicy),
     FriendUidInputChanged(String),
     FriendNoteInputChanged(String),
@@ -253,9 +265,13 @@ pub enum PanelMessage {
     RemoveFriend(String),
     RefreshFriends,
     SelectDockMode(GuestDockMode),
+    SelectCompanionProp(CompanionProp),
     LeaveVisit,
     ChatInputChanged(String),
     SubmitChat,
+    OpenInlineChat {
+        guest: bool,
+    },
 
     // Window lifecycle events
     WindowOpened {
@@ -291,6 +307,7 @@ pub struct PanelModel {
     pub cat_name_tag_input: String,
     pub pause_hotkey_input: String,
     pub niri_hide_app_ids_input: String,
+    pub visit_nick_input: String,
     pub add_friend_uid_input: String,
     pub add_friend_note_input: String,
     pub add_friend_error: Option<String>,
@@ -314,6 +331,7 @@ impl PanelModel {
             .cat_name_tag_name(&snapshot.settings.cat_breed);
         let pause_hotkey_input = snapshot.settings.pause_hotkey.clone();
         let niri_hide_app_ids_input = snapshot.settings.niri_hide_app_ids().join(", ");
+        let visit_nick_input = snapshot.visit.my_nick.clone();
         Self {
             active_tab: PanelTab::Settings,
             theme_mode: PanelThemeMode::Dark,
@@ -327,6 +345,7 @@ impl PanelModel {
             cat_name_tag_input,
             pause_hotkey_input,
             niri_hide_app_ids_input,
+            visit_nick_input,
             add_friend_uid_input: String::new(),
             add_friend_note_input: String::new(),
             add_friend_error: None,
@@ -807,6 +826,83 @@ impl PanelModel {
                 self.emit_ipc(&mut effects, PanelToDaemon::ResetPosition);
             }
 
+            PanelMessage::ToggleHoverFadeMode(enabled) => {
+                if self.snapshot.settings.hover_fade_enabled() != enabled {
+                    self.snapshot.settings.set_hover_fade_enabled(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetHoverFadeMode { enabled }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleAutostart(enabled) => {
+                if self.snapshot.settings.autostart_enabled() != enabled {
+                    self.snapshot.settings.set_autostart_enabled(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetAutostart { enabled }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleIdlePurr(enabled) => {
+                if self.snapshot.settings.idle_purr_enabled != enabled {
+                    self.snapshot.settings.idle_purr_enabled = enabled;
+                    self.emit_sound_update(&mut effects);
+                }
+            }
+
+            PanelMessage::SelectExpression(expression) => {
+                self.snapshot.active_expression = expression;
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::SetExpression { expression }),
+                );
+            }
+
+            PanelMessage::VisitNickInputChanged(value) => {
+                self.visit_nick_input = value;
+            }
+
+            PanelMessage::SubmitVisitNick => {
+                let clean: String = self
+                    .visit_nick_input
+                    .trim()
+                    .chars()
+                    .take(MAX_VISIT_NICK_CHARS)
+                    .collect();
+                if clean.is_empty() {
+                    self.visit_nick_input = self.snapshot.visit.my_nick.clone();
+                } else {
+                    self.visit_nick_input = clean.clone();
+                    if self.snapshot.visit.my_nick != clean {
+                        self.snapshot.visit.my_nick = clean.clone();
+                        self.emit_ipc(
+                            &mut effects,
+                            PanelToDaemon::Command(PanelCommand::VisitUpdateNick { nick: clean }),
+                        );
+                    }
+                }
+            }
+
+            PanelMessage::SelectCompanionProp(prop) => {
+                if self.snapshot.visit.my_prop != prop {
+                    self.snapshot.visit.my_prop = prop;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::VisitSetProp { prop }),
+                    );
+                }
+            }
+
+            PanelMessage::OpenInlineChat { guest } => {
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::OpenInlineChat { guest }),
+                );
+            }
+
             PanelMessage::ToggleVisitConnection => {
                 let cmd = match self.snapshot.visit.connection {
                     VisitConnectionState::Offline => PanelCommand::VisitConnect,
@@ -1041,6 +1137,9 @@ impl PanelModel {
                     != self.snapshot.settings.niri_hide_app_ids()
                 {
                     self.niri_hide_app_ids_input = incoming.settings.niri_hide_app_ids().join(", ");
+                }
+                if incoming.visit.my_nick != self.snapshot.visit.my_nick {
+                    self.visit_nick_input = incoming.visit.my_nick.clone();
                 }
                 if let (Some(w), Some(h)) =
                     (incoming.settings.menu_width, incoming.settings.menu_height)
@@ -1757,6 +1856,151 @@ mod tests {
                         "OBS".to_string(),
                     ],
                 }
+            ))]
+        );
+    }
+
+    #[test]
+    fn panel_parity_wires_hover_fade_purr_autostart_expressions_nick_props_all_dock_modes_and_inline_chat(
+    ) {
+        let snap = DaemonSnapshot {
+            visit: VisitStatusSummary {
+                my_uid: "KC-7K9M3P2".to_string(),
+                my_nick: "小黑".to_string(),
+                connection: VisitConnectionState::Online,
+                phase: VisitSessionPhase::Visiting,
+                active_guest_uid: Some("KC-9P4Q2W8".to_string()),
+                active_guest_nick: Some("糯米".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut model = PanelModel::from_snapshot(snap);
+        assert_eq!(model.visit_nick_input, "小黑");
+        assert_eq!(PANEL_DOCK_MODES.len(), 7);
+        assert_eq!(PANEL_COMPANION_PROPS.len(), 6);
+        assert_eq!(PANEL_EXPRESSIONS.len(), 8);
+
+        // 1. hoverFadeMode toggle
+        let hf_fx = model.update(PanelMessage::ToggleHoverFadeMode(true));
+        assert!(model.snapshot.settings.hover_fade_enabled());
+        assert_eq!(
+            hf_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetHoverFadeMode { enabled: true }
+            ))]
+        );
+
+        // 2. idle_purr_enabled toggle
+        let purr_fx = model.update(PanelMessage::ToggleIdlePurr(true));
+        assert!(model.snapshot.settings.idle_purr_enabled);
+        assert_eq!(
+            purr_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetSoundConfig {
+                    sound_enabled: true,
+                    typing_sound_enabled: false,
+                    idle_purr_enabled: true,
+                    sound_muted: false,
+                    sound_volume: 1.0,
+                }
+            ))]
+        );
+
+        // 3. autostart toggle
+        let auto_fx = model.update(PanelMessage::ToggleAutostart(true));
+        assert!(model.snapshot.settings.autostart_enabled());
+        assert_eq!(
+            auto_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetAutostart { enabled: true }
+            ))]
+        );
+
+        // 4. Quick facial expression buttons
+        for expr in PANEL_EXPRESSIONS {
+            let fx = model.update(PanelMessage::SelectExpression(expr));
+            assert_eq!(model.snapshot.active_expression, expr);
+            assert_eq!(
+                fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::SetExpression { expression: expr }
+                ))]
+            );
+        }
+
+        // 5. Visit nickname editor (trims, bounds to 16 chars, ignores blank, preserves typing on snapshot)
+        let _ = model.update(PanelMessage::VisitNickInputChanged("   ".to_string()));
+        assert!(model.update(PanelMessage::SubmitVisitNick).is_empty());
+        assert_eq!(model.visit_nick_input, "小黑");
+
+        let _ = model.update(PanelMessage::VisitNickInputChanged(
+            "  糯米小团子一二三四五六七八九十甲乙丙  ".to_string(),
+        ));
+        let nick_fx = model.update(PanelMessage::SubmitVisitNick);
+        assert_eq!(model.visit_nick_input.chars().count(), 16);
+        assert_eq!(model.snapshot.visit.my_nick, model.visit_nick_input);
+        assert_eq!(
+            nick_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitUpdateNick {
+                    nick: model.visit_nick_input.clone(),
+                }
+            ))]
+        );
+
+        // In-progress nickname edit survives unrelated snapshot pushes, updates when server nick changes
+        let _ = model.update(PanelMessage::VisitNickInputChanged("正在改名".to_string()));
+        let same_nick_snap = model.snapshot.clone();
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(same_nick_snap)));
+        assert_eq!(model.visit_nick_input, "正在改名");
+
+        let mut moderated_snap = model.snapshot.clone();
+        moderated_snap.visit.my_nick = "小黑喵".to_string();
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(moderated_snap)));
+        assert_eq!(model.visit_nick_input, "小黑喵");
+
+        // 6. Companion prop picker across all 6 props
+        for prop in PANEL_COMPANION_PROPS {
+            if model.snapshot.visit.my_prop == prop {
+                continue;
+            }
+            let prop_fx = model.update(PanelMessage::SelectCompanionProp(prop));
+            assert_eq!(model.snapshot.visit.my_prop, prop);
+            assert_eq!(
+                prop_fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::VisitSetProp { prop }
+                ))]
+            );
+        }
+
+        // 7. All 7 GuestDockMode options (Beside, Free, Stack, StackHostTop, CoType, EdgeLeft, EdgeRight)
+        for mode in PANEL_DOCK_MODES {
+            if model.snapshot.visit.dock_mode == mode {
+                continue;
+            }
+            let dock_fx = model.update(PanelMessage::SelectDockMode(mode));
+            assert_eq!(model.snapshot.visit.dock_mode, mode);
+            assert_eq!(
+                dock_fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::VisitSetDockMode { mode }
+                ))]
+            );
+        }
+
+        // 8. Inline-chat discoverability actions for both host pet and visiting guest surface
+        assert_eq!(
+            model.update(PanelMessage::OpenInlineChat { guest: false }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::OpenInlineChat { guest: false }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::OpenInlineChat { guest: true }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::OpenInlineChat { guest: true }
             ))]
         );
     }

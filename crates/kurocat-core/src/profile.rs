@@ -32,6 +32,15 @@ pub const EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW: &str = "hideOnNiriOverview";
 /// Local-only `ProfileSettings.extra` key listing case-insensitive Wayland `app_id`s that hide the pet on Niri.
 pub const EXTRA_KEY_NIRI_HIDE_APP_IDS: &str = "niriHideAppIds";
 
+/// Official `settings.json` extra key controlling hover-fade dimming (`"off"` / `"on"`).
+pub const EXTRA_KEY_HOVER_FADE_MODE: &str = "hoverFadeMode";
+
+/// Official `settings.json` extra key controlling login autostart (`bool`).
+pub const EXTRA_KEY_AUTOSTART: &str = "autostart";
+
+/// Standard XDG autostart desktop entry filename inside `<XDG_CONFIG_HOME or ~/.config>/autostart/`.
+pub const AUTOSTART_DESKTOP_FILE_NAME: &str = "com.kurocat.pet.desktop";
+
 /// Phase 2 profile files that Phase 1 must never read, modify, or delete (ADR 0002).
 pub const UNTOUCHED_PHASE2_FILES: &[&str] = &[
     "wardrobe.json",
@@ -581,6 +590,47 @@ impl ProfileSettings {
             true
         }
     }
+
+    /// Returns `true` when `hoverFadeMode` in `self.extra` enables hover dimming (`"off"` by default).
+    pub fn hover_fade_enabled(&self) -> bool {
+        match self.extra.get(EXTRA_KEY_HOVER_FADE_MODE) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "on" | "fade" | "always" | "true" | "1" | "ctrl" | "locked"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Persist `hoverFadeMode` (`"on"` or `"off"`) in `self.extra`.
+    pub fn set_hover_fade_enabled(&mut self, enabled: bool) {
+        let val = if enabled { "on" } else { "off" };
+        self.extra.insert(
+            EXTRA_KEY_HOVER_FADE_MODE.to_string(),
+            serde_json::Value::String(val.to_string()),
+        );
+    }
+
+    /// Returns `true` when `autostart` in `self.extra` is enabled (`false` by default).
+    pub fn autostart_enabled(&self) -> bool {
+        match self.extra.get(EXTRA_KEY_AUTOSTART) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "on" | "yes"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Persist `autostart` (`bool`) in `self.extra`.
+    pub fn set_autostart_enabled(&mut self, enabled: bool) {
+        self.extra.insert(
+            EXTRA_KEY_AUTOSTART.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+    }
 }
 
 /// Sanitize optional `KUROCAT_DEV_PROFILE` suffix for isolated multi-instance testing.
@@ -948,6 +998,136 @@ pub fn load_or_create_client_uid_in(profile_dir: &Path) -> Result<String, Profil
 /// Read or create `~/.config/kuro-cat-pet/.client-uid`.
 pub fn load_or_create_client_uid() -> Result<String, ProfileError> {
     load_or_create_client_uid_in(&default_profile_dir())
+}
+
+/// Resolve `<XDG_CONFIG_HOME or HOME/.config>/autostart/com.kurocat.pet.desktop`
+/// without touching any path outside user config (`None` when neither env var is set).
+pub fn resolve_autostart_desktop_path_from_env(
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(autostart_desktop_path_in(Path::new(xdg)));
+    }
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(autostart_desktop_path_in(
+            &Path::new(home_dir).join(".config"),
+        ));
+    }
+    None
+}
+
+/// Resolve the default user XDG autostart desktop entry path from process environment.
+pub fn default_autostart_desktop_path() -> Option<PathBuf> {
+    resolve_autostart_desktop_path_from_env(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Return `<config_home_dir>/autostart/com.kurocat.pet.desktop`.
+pub fn autostart_desktop_path_in(config_home_dir: &Path) -> PathBuf {
+    config_home_dir
+        .join("autostart")
+        .join(AUTOSTART_DESKTOP_FILE_NAME)
+}
+
+fn format_desktop_exec_arg(exec_path: &Path) -> String {
+    let raw = exec_path.to_string_lossy();
+    let trimmed = raw.trim();
+    let clean = if trimmed.is_empty() {
+        "/usr/bin/kurocat-wayland"
+    } else {
+        trimmed
+    };
+    let needs_quoting = clean.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+    });
+    if !needs_quoting {
+        return clean.to_string();
+    }
+    let mut escaped = String::with_capacity(clean.len() + 4);
+    escaped.push('"');
+    for ch in clean.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn build_autostart_desktop_entry(exec_path: &Path) -> String {
+    let exec_field = format_desktop_exec_arg(exec_path);
+    format!(
+        "[Desktop Entry]\n\
+         Name=KuroCat Wayland\n\
+         Name[zh_CN]=KuroCat 小黑猫 (Wayland)\n\
+         Comment=Pure-Rust Wayland-native desktop cat typing & online visit companion\n\
+         Comment[zh_CN]=纯 Rust 原生 Wayland 桌面打字伴侣猫（兼容官方联机串门）\n\
+         Exec={exec_field}\n\
+         Icon=com.kurocat.pet\n\
+         Terminal=false\n\
+         Type=Application\n\
+         Categories=Utility;Amusement;\n\
+         StartupNotify=false\n\
+         StartupWMClass=org.kurocat.wayland\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// Atomically create or remove the XDG autostart desktop entry at an explicit `desktop_path`.
+pub fn sync_xdg_autostart_at(
+    desktop_path: &Path,
+    enabled: bool,
+    exec_path: &Path,
+) -> Result<(), ProfileError> {
+    if enabled {
+        let entry = build_autostart_desktop_entry(exec_path);
+        atomic_write_bytes(desktop_path, entry.as_bytes()).map_err(|source| ProfileError::Io {
+            path: desktop_path.to_path_buf(),
+            source,
+        })
+    } else {
+        match fs::remove_file(desktop_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ProfileError::Io {
+                path: desktop_path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+}
+
+/// Atomically create or remove `<config_home_dir>/autostart/com.kurocat.pet.desktop`.
+pub fn sync_xdg_autostart_in(
+    config_home_dir: &Path,
+    enabled: bool,
+    exec_path: &Path,
+) -> Result<PathBuf, ProfileError> {
+    let path = autostart_desktop_path_in(config_home_dir);
+    sync_xdg_autostart_at(&path, enabled, exec_path)?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -1453,5 +1633,99 @@ mod tests {
         assert_eq!(saved["catNameTags"]["calico"]["material"], json!("silver"));
         assert!(saved["catNameTags"].get("siamese").is_none());
         assert_eq!(saved["futureTopLevel"], json!({ "nested": [1, 2, 3] }));
+    }
+
+    #[test]
+    fn hover_fade_mode_and_autostart_round_trip_in_extra_losslessly() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        let defaults = ProfileSettings::default();
+        assert!(!defaults.hover_fade_enabled());
+        assert!(!defaults.autostart_enabled());
+
+        fs::write(
+            &settings_path,
+            r#"{"hoverFadeMode": "fade", "autostart": true, "customFlag": 42}"#,
+        )
+        .unwrap();
+        let mut loaded = load_settings_from_path(&settings_path).expect("load hover/autostart");
+        assert!(loaded.hover_fade_enabled());
+        assert!(loaded.autostart_enabled());
+
+        loaded.set_hover_fade_enabled(false);
+        loaded.set_autostart_enabled(false);
+        assert!(!loaded.hover_fade_enabled());
+        assert!(!loaded.autostart_enabled());
+        save_settings_to_path(&settings_path, &loaded).expect("save disabled");
+
+        let saved_off: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved_off["hoverFadeMode"], json!("off"));
+        assert_eq!(saved_off["autostart"], json!(false));
+        assert_eq!(saved_off["customFlag"], json!(42));
+
+        loaded.set_hover_fade_enabled(true);
+        loaded.set_autostart_enabled(true);
+        save_settings_to_path(&settings_path, &loaded).expect("save enabled");
+
+        let reloaded = load_settings_from_path(&settings_path).expect("reload enabled");
+        assert!(reloaded.hover_fade_enabled());
+        assert!(reloaded.autostart_enabled());
+        assert_eq!(reloaded.extra.get("customFlag"), Some(&json!(42)));
+    }
+
+    #[test]
+    fn xdg_autostart_creates_and_removes_desktop_entry_atomically_in_injected_config_dir() {
+        assert_eq!(
+            resolve_autostart_desktop_path_from_env(Some("/custom/xdg"), Some("/home/pigsy")),
+            Some(PathBuf::from(
+                "/custom/xdg/autostart/com.kurocat.pet.desktop"
+            ))
+        );
+        assert_eq!(
+            resolve_autostart_desktop_path_from_env(Some("   "), Some("/home/pigsy")),
+            Some(PathBuf::from(
+                "/home/pigsy/.config/autostart/com.kurocat.pet.desktop"
+            ))
+        );
+        assert_eq!(resolve_autostart_desktop_path_from_env(None, None), None);
+
+        let dir = tempdir().expect("temp xdg config dir");
+        let autostart_dir = dir.path().join("autostart");
+        fs::create_dir_all(&autostart_dir).unwrap();
+        let sibling_entry = autostart_dir.join("org.example.other.desktop");
+        fs::write(&sibling_entry, "[Desktop Entry]\nName=Other\n").unwrap();
+
+        let exec_with_space = Path::new("/opt/kuro cat/kurocat-wayland");
+        let created_path =
+            sync_xdg_autostart_in(dir.path(), true, exec_with_space).expect("create autostart");
+        assert_eq!(
+            created_path,
+            autostart_dir.join(AUTOSTART_DESKTOP_FILE_NAME)
+        );
+        assert!(created_path.exists(), "desktop entry should exist");
+
+        let content = fs::read_to_string(&created_path).unwrap();
+        assert!(content.contains("[Desktop Entry]"));
+        assert!(content.contains("Type=Application"));
+        assert!(content.contains("Exec=\"/opt/kuro cat/kurocat-wayland\""));
+        assert!(!content.contains("--panel"));
+        assert!(content.contains("X-GNOME-Autostart-enabled=true"));
+
+        for entry in fs::read_dir(&autostart_dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
+        }
+
+        // Disable removes com.kurocat.pet.desktop cleanly and is idempotent while leaving sibling intact
+        sync_xdg_autostart_in(dir.path(), false, exec_with_space).expect("remove autostart");
+        assert!(!created_path.exists());
+        sync_xdg_autostart_in(dir.path(), false, exec_with_space)
+            .expect("idempotent second remove");
+        assert!(
+            sibling_entry.exists(),
+            "unrelated user autostart entry must never be touched"
+        );
     }
 }
