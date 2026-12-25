@@ -21,7 +21,9 @@ use kurocat_core::profile::{
     ProfileSettings,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
-use kurocat_core::{breed_palette, PawSide, PetExpression};
+use kurocat_core::{
+    breed_palette, ClickTarget, CollarColor, FpsPacingTier, PawSide, PetExpression,
+};
 use kurocat_input::{
     spawn_evdev_listener_with_callback, EvdevListenerConfig, GlobalInputEvent, InputAccessStatus,
 };
@@ -45,10 +47,6 @@ use thiserror::Error;
 
 use crate::audio::{AudioConfig, AudioEngine, SoundCue};
 use crate::tray::{TrayAction, TrayController, TrayState};
-
-/// Frame tick interval (~30 Hz) when driving procedural animations; `WaylandShell` automatically
-/// skips rasterization whenever surfaces are clean or occluded (`wl_surface.frame` throttle).
-const DAEMON_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Interval between polls of `EvdevListenerHandle::status()` to reflect live hotplug/ACL grants.
 const INPUT_STATUS_SYNC_INTERVAL: Duration = Duration::from_secs(2);
@@ -108,6 +106,26 @@ pub fn door_policy_to_wire(policy: DoorPolicy) -> VisitDoorPolicy {
         DoorPolicy::Open => VisitDoorPolicy::All,
         DoorPolicy::Friends => VisitDoorPolicy::Friends,
         DoorPolicy::Closed => VisitDoorPolicy::Dnd,
+    }
+}
+
+#[inline]
+fn higher_pacing_tier(a: FpsPacingTier, b: FpsPacingTier) -> FpsPacingTier {
+    if a.target_fps() >= b.target_fps() {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn map_visit_collar(collar: VisitCollarColor) -> CollarColor {
+    match collar {
+        VisitCollarColor::None => CollarColor::None,
+        VisitCollarColor::Red => CollarColor::Red,
+        VisitCollarColor::Blue => CollarColor::Blue,
+        VisitCollarColor::Pink => CollarColor::Pink,
+        VisitCollarColor::Green => CollarColor::Green,
     }
 }
 
@@ -399,6 +417,15 @@ impl DaemonCore {
         })
     }
 
+    fn update_guest_scene_effect(&self) -> Option<DaemonEffect> {
+        self.guest.as_ref().map(|guest_ref| {
+            DaemonEffect::shell(ShellCommand::UpdateScene {
+                surface: SurfaceId::VisitGuest,
+                scene: Box::new(self.build_guest_scene(guest_ref)),
+            })
+        })
+    }
+
     fn sync_friends_to_extra(&mut self) {
         let serialized: Vec<Value> = self
             .visit
@@ -547,6 +574,28 @@ impl DaemonCore {
         effects
     }
 
+    /// Recommended multi-tier FPS pacing tier across host and attached guest pets.
+    pub fn pacing_tier(&self) -> FpsPacingTier {
+        let host_tier = self.pet.pacing_tier();
+        let Some(guest) = &self.guest else {
+            return host_tier;
+        };
+        let guest_tier = if guest.is_typing_badge_visible() || guest.active_pure_paw_tap().is_some()
+        {
+            FpsPacingTier::Active
+        } else if guest.chat_bubble.is_some() {
+            FpsPacingTier::Idle
+        } else {
+            guest.rig.pacing_tier()
+        };
+        higher_pacing_tier(host_tier, guest_tier)
+    }
+
+    /// Recommended Wayland poll / tick interval (`None` when frozen in `DeepSleepStatic`).
+    pub fn recommended_frame_interval(&self) -> Option<Duration> {
+        self.pacing_tier().frame_interval()
+    }
+
     /// Advance host and guest animation timelines by `dt_secs`.
     pub fn on_tick(&mut self, dt_secs: f32) -> Vec<DaemonEffect> {
         if dt_secs.is_finite() && dt_secs > 0.0 {
@@ -592,6 +641,58 @@ impl DaemonCore {
             }
             WaylandEvent::OutputLogicalSizeChanged { width, height } => {
                 self.output_logical_size = Some((width, height));
+            }
+            WaylandEvent::SurfaceDragStarted {
+                surface: SurfaceId::Main,
+            } => {
+                self.pet.on_drag_start();
+                effects.push(self.update_main_scene_effect());
+            }
+            WaylandEvent::SurfaceDragStarted {
+                surface: SurfaceId::VisitGuest,
+            } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.rig.on_drag_start();
+                }
+                if let Some(fx) = self.update_guest_scene_effect() {
+                    effects.push(fx);
+                }
+            }
+            WaylandEvent::SurfaceDragged {
+                surface: SurfaceId::Main,
+                vx,
+                vy,
+            } => {
+                self.pet.on_drag_move(vx, vy);
+                effects.push(self.update_main_scene_effect());
+            }
+            WaylandEvent::SurfaceDragged {
+                surface: SurfaceId::VisitGuest,
+                vx,
+                vy,
+            } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.rig.on_drag_move(vx, vy);
+                }
+                if let Some(fx) = self.update_guest_scene_effect() {
+                    effects.push(fx);
+                }
+            }
+            WaylandEvent::SurfaceDragEnded {
+                surface: SurfaceId::Main,
+            } => {
+                self.pet.on_drag_end();
+                effects.push(self.update_main_scene_effect());
+            }
+            WaylandEvent::SurfaceDragEnded {
+                surface: SurfaceId::VisitGuest,
+            } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.rig.on_drag_end();
+                }
+                if let Some(fx) = self.update_guest_scene_effect() {
+                    effects.push(fx);
+                }
             }
             WaylandEvent::SurfaceMoved {
                 surface: SurfaceId::Main,
@@ -639,19 +740,26 @@ impl DaemonCore {
             } => match zone {
                 HitZone::Nose => {
                     self.pet.trigger_nose_click();
-                    self.pet.set_timed_expression(PetExpression::Happy, 1.2);
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    effects.push(self.update_main_scene_effect());
+                }
+                HitZone::Chin => {
+                    self.pet.trigger_chin_click();
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
                     effects.push(self.update_main_scene_effect());
                 }
                 HitZone::Tail => {
                     self.pet.trigger_tail_click();
-                    self.pet.set_timed_expression(PetExpression::Surprised, 1.2);
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
                     effects.push(self.update_main_scene_effect());
                 }
+                HitZone::Head => {
+                    self.pet.trigger_head_click();
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    effects.push(self.update_main_scene_effect());
+                }
                 HitZone::Body => {
-                    self.pet.trigger_blink();
-                    self.pet.set_timed_expression(PetExpression::Happy, 1.0);
+                    self.pet.trigger_body_click();
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
                     effects.push(self.update_main_scene_effect());
                 }
@@ -668,15 +776,55 @@ impl DaemonCore {
                 zone,
             } => match zone {
                 HitZone::Nose => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.rig.trigger_hit_zone(ClickTarget::Nose);
+                    }
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
                     if self.visit.phase == VisitSessionPhase::Visiting {
                         effects.push(DaemonEffect::visit(VisitCommand::SendPet {
                             kind: VisitPetKind::Chin,
                         }));
                     }
                 }
-                HitZone::Body => {
+                HitZone::Chin => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.rig.trigger_hit_zone(ClickTarget::Chin);
+                    }
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                            kind: VisitPetKind::Chin,
+                        }));
+                    }
+                }
+                HitZone::Head => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.rig.trigger_hit_zone(ClickTarget::Head);
+                    }
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                            kind: VisitPetKind::Head,
+                        }));
+                    }
+                }
+                HitZone::Body => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.rig.trigger_hit_zone(ClickTarget::Body);
+                    }
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
                     if self.visit.phase == VisitSessionPhase::Visiting {
                         effects.push(DaemonEffect::visit(VisitCommand::SendPet {
                             kind: VisitPetKind::Head,
@@ -684,7 +832,13 @@ impl DaemonCore {
                     }
                 }
                 HitZone::Tail => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.rig.trigger_hit_zone(ClickTarget::Tail);
+                    }
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
                     if self.visit.phase == VisitSessionPhase::Visiting {
                         effects.push(DaemonEffect::visit(VisitCommand::SendPet {
                             kind: VisitPetKind::Chin,
@@ -795,7 +949,13 @@ impl DaemonCore {
                     self.pet.set_cursor_target(nx, ny);
                 }
             }
-            GlobalInputEvent::MouseButton { .. } => {}
+            GlobalInputEvent::MouseButton { pressed: true, .. } => {
+                if !self.pet.paused {
+                    self.pet.on_mouse_click();
+                    effects.push(self.update_main_scene_effect());
+                }
+            }
+            GlobalInputEvent::MouseButton { pressed: false, .. } => {}
         }
 
         effects
@@ -1566,6 +1726,9 @@ impl DaemonCore {
                     guest_breed,
                     self.settings.visit_guest_show_typing,
                 );
+                if let Some(app) = &peer_appearance {
+                    guest.collar_color = map_visit_collar(app.collar);
+                }
                 guest.dock_mode = self.visit.dock_mode;
                 guest.set_prop(self.visit.guest_prop);
 
@@ -1641,6 +1804,7 @@ impl DaemonCore {
             VisitEvent::RemoteSkin { appearance } => {
                 if let (Some(guest), Some(app)) = (&mut self.guest, appearance) {
                     guest.breed = app.skin.id;
+                    guest.collar_color = map_visit_collar(app.collar);
                     self.visit.active_guest_breed = Some(guest.breed.clone());
                 }
                 if let Some(guest_ref) = &self.guest {
@@ -2299,9 +2463,12 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         &shutdown_requested,
     );
 
-    // Main event loop
+    // Main event loop (dynamically paced by CatRig: 30Hz Active -> 15Hz Idle -> 4Hz Sleep -> static)
     while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
-        let wl_events = shell.step(&mut renderer, Some(DAEMON_FRAME_INTERVAL))?;
+        let step_timeout = core
+            .recommended_frame_interval()
+            .or(Some(INPUT_STATUS_SYNC_INTERVAL));
+        let wl_events = shell.step(&mut renderer, step_timeout)?;
         let now = Instant::now();
         let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
         last_tick = now;
@@ -2331,7 +2498,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
             frame_effects.extend(core.sync_input_status(evdev_handle.status()));
         }
 
-        if dt_secs > 0.0 {
+        if dt_secs > 0.0 && core.pacing_tier() != FpsPacingTier::DeepSleepStatic {
             frame_effects.extend(core.on_tick(dt_secs));
         }
 
@@ -2743,5 +2910,123 @@ mod tests {
         );
         assert_eq!(core.visit.friends.len(), 1);
         assert!(core.visit.pending_friend_requests.is_empty());
+    }
+
+    #[test]
+    fn daemon_wires_scruff_drag_shake_dizzy_five_hit_zones_mouse_clicks_and_dynamic_fps_pacing() {
+        use kurocat_input::MouseBtn;
+
+        let mut core = sample_core_with_extra();
+        assert_eq!(core.pacing_tier(), FpsPacingTier::Active);
+        assert_eq!(
+            core.recommended_frame_interval(),
+            Some(Duration::from_millis(33))
+        );
+
+        // 1. All 5 cat HitZones on Main trigger distinct CatPose reactions & audio cues
+        let nose_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Nose,
+        });
+        let _ = core.on_tick(0.05);
+        assert!(core.pet.pose().boop_sneeze_amount > 0.6);
+        assert!(nose_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        let chin_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Chin,
+        });
+        let _ = core.on_tick(0.08);
+        assert!(core.pet.pose().chin_scratch_amount > 0.6);
+        assert!(chin_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        let tail_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Tail,
+        });
+        let _ = core.on_tick(0.05);
+        assert!(core.pet.pose().tail_yowl_amount > 0.6);
+        assert!(tail_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetMeow)));
+
+        let head_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Head,
+        });
+        let _ = core.on_tick(0.08);
+        assert!(core.pet.pose().head_pet_amount > 0.6);
+        assert!(head_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        let body_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Body,
+        });
+        let _ = core.on_tick(0.04);
+        assert!(core.pet.pose().squash > 0.08);
+        assert!(body_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        // 2. Global mouse button click triggers mouse_click_impulse
+        let click_fx = core.on_input_event(GlobalInputEvent::MouseButton {
+            button: MouseBtn::Left,
+            pressed: true,
+        });
+        assert!(!click_fx.is_empty());
+        let _ = core.on_tick(0.02);
+        assert!(core.pet.pose().mouse_click_impulse > 0.5);
+
+        // 3. Wayland drag start -> rapid back-and-forth shake -> drag end triggers scruff, dizzy, and landing bounce
+        let _ = core.on_wayland_event(WaylandEvent::SurfaceDragStarted {
+            surface: SurfaceId::Main,
+        });
+        for dir in [1.0_f32, -1.0, 1.0, -1.0, 1.0] {
+            for _ in 0..3 {
+                let _ = core.on_wayland_event(WaylandEvent::SurfaceDragged {
+                    surface: SurfaceId::Main,
+                    vx: dir * 1300.0,
+                    vy: 0.0,
+                });
+                let _ = core.on_tick(0.03);
+            }
+        }
+        assert!(core.pet.pose().scruff_amount > 0.6);
+        assert!(core.pet.pose().dizzy_amount > 0.65);
+
+        let _ = core.on_wayland_event(WaylandEvent::SurfaceDragEnded {
+            surface: SurfaceId::Main,
+        });
+        let _ = core.on_tick(0.06);
+        assert!(!core.pet.rig.is_dragging);
+
+        // 4. Multi-tier FPS pacing steps down automatically over idle periods:
+        // Active (33ms) -> Idle (66ms) -> Sleep (250ms) -> DeepSleepStatic (None)
+        let mut saw_idle = false;
+        let mut saw_sleep = false;
+        for _ in 0..950 {
+            let _ = core.on_tick(0.1);
+            match core.recommended_frame_interval() {
+                Some(d) if d == Duration::from_millis(66) => saw_idle = true,
+                Some(d) if d == Duration::from_millis(250) => saw_sleep = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_idle,
+            "expected daemon pacing to step down to Idle (66ms)"
+        );
+        assert!(
+            saw_sleep,
+            "expected daemon pacing to step down to Sleep (250ms)"
+        );
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        assert_eq!(core.recommended_frame_interval(), None);
+
+        // Wakes immediately back to Active (33ms) on input
+        let _ = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "j".to_string(),
+            is_left_hand: false,
+        });
+        assert_eq!(
+            core.recommended_frame_interval(),
+            Some(Duration::from_millis(33))
+        );
     }
 }

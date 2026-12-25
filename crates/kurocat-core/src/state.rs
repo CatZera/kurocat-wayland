@@ -12,8 +12,9 @@ use crate::animation::{
     DEFAULT_BUBBLE_DURATION_SECS, GUEST_TYPING_BADGE_DURATION_SECS, PAW_STRIKE_DURATION_SECS,
     PURE_PAW_TAP_DURATION_SECS, TAIL_SWAY_HZ,
 };
-use crate::breeds::{breed_palette, BreedPalette, DEFAULT_BREED_ID};
+use crate::breeds::{breed_palette, BreedPalette, CollarColor, DEFAULT_BREED_ID};
 use crate::profile::{normalize_opacity, normalize_scale, ProfileSettings};
+use crate::rig::{CatPose, CatRig, FpsPacingTier};
 
 /// Domain state machine for the user's primary desktop pet `Overlay Surface`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +51,9 @@ pub struct PetState {
     pub expression: PetExpression,
     /// Optional countdown after which `expression` auto-reverts to `PetExpression::Neutral`.
     pub expression_timer_secs: Option<f32>,
+    /// Deterministic second-order spring rig producing [`CatPose`] (ADR 0008).
+    #[serde(default)]
+    pub rig: CatRig,
 }
 
 impl Default for PetState {
@@ -86,6 +90,7 @@ impl PetState {
             active_bubble: None,
             expression: PetExpression::Neutral,
             expression_timer_secs: None,
+            rig: CatRig::new(),
         }
     }
 
@@ -146,6 +151,7 @@ impl PetState {
             0.5
         };
         self.cursor_target = [cx, cy];
+        self.rig.set_cursor_target(cx, cy);
     }
 
     /// Record a key-down event and trigger a left or right paw strike (ignored while `paused` or on repeat).
@@ -164,6 +170,15 @@ impl PetState {
             PawSide::Left => self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
             PawSide::Right => self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
         }
+        self.rig.on_key_down(paw);
+    }
+
+    /// Record a global mouse/trackpad button click (ignored while `paused`).
+    pub fn on_mouse_click(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.rig.on_mouse_click();
     }
 
     /// Record a key-up event, removing `key_id` from `pressed_keys`.
@@ -175,25 +190,78 @@ impl PetState {
     pub fn trigger_blink(&mut self) {
         let window_ratio = (BLINK_WINDOW_SECS / BLINK_PERIOD_SECS).clamp(0.01, 0.5);
         self.blink_phase = 1.0 - window_ratio;
+        self.rig.trigger_blink();
     }
 
-    /// Trigger a click reaction on `ClickTarget::Nose` or `ClickTarget::Tail`.
+    /// Trigger a click/petting reaction on one of the 5 cat hit zones.
     pub fn trigger_click_reaction(&mut self, target: ClickTarget) {
         self.last_click_target = Some(target);
         match target {
             ClickTarget::Nose => self.nose_click_timer_secs = CLICK_REACTION_DURATION_SECS,
             ClickTarget::Tail => self.tail_click_timer_secs = CLICK_REACTION_DURATION_SECS,
+            ClickTarget::Chin | ClickTarget::Head | ClickTarget::Body => {}
         }
+        self.rig.trigger_hit_zone(target);
     }
 
-    /// Convenience helper for nose-boop reaction.
+    /// Convenience helper for nose-boop sneeze reaction.
     pub fn trigger_nose_click(&mut self) {
         self.trigger_click_reaction(ClickTarget::Nose);
     }
 
-    /// Convenience helper for tail-tap reaction.
+    /// Convenience helper for chin-scratch hearts reaction.
+    pub fn trigger_chin_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Chin);
+    }
+
+    /// Convenience helper for tail-poke yowl reaction.
     pub fn trigger_tail_click(&mut self) {
         self.trigger_click_reaction(ClickTarget::Tail);
+    }
+
+    /// Convenience helper for head-pet happy squint reaction.
+    pub fn trigger_head_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Head);
+    }
+
+    /// Convenience helper for body-tap bounce reaction.
+    pub fn trigger_body_click(&mut self) {
+        self.trigger_click_reaction(ClickTarget::Body);
+    }
+
+    /// Begin scruff-drag dangle when the `Overlay Surface` drag begins.
+    pub fn on_drag_start(&mut self) {
+        self.rig.on_drag_start();
+    }
+
+    /// Feed live `Overlay Surface` drag velocity `(vx_px_per_sec, vy_px_per_sec)`.
+    pub fn on_drag_move(&mut self, vx_px_per_sec: f32, vy_px_per_sec: f32) {
+        self.rig.on_drag_move(vx_px_per_sec, vy_px_per_sec);
+    }
+
+    /// Finish scruff-drag dangle and trigger a soft landing bounce.
+    pub fn on_drag_end(&mut self) {
+        self.rig.on_drag_end();
+    }
+
+    /// Snapshot the live renderer-agnostic [`CatPose`] produced by `self.rig`.
+    pub fn pose(&self) -> CatPose {
+        let mut pose = self.rig.pose(self.expression);
+        pose.pacing = self.pacing_tier();
+        pose
+    }
+
+    /// Recommended multi-tier FPS pacing hint (`Active` 30 Hz -> `Idle` 15 Hz -> `Sleep` 4 Hz / static).
+    pub fn pacing_tier(&self) -> FpsPacingTier {
+        let base = self.rig.pacing_tier();
+        if self.active_bubble.is_some() || self.expression_timer_secs.is_some() {
+            match base {
+                FpsPacingTier::Active => FpsPacingTier::Active,
+                _ => FpsPacingTier::Idle,
+            }
+        } else {
+            base
+        }
     }
 
     /// Combined remaining click reaction timer in seconds (`max(nose, tail)`).
@@ -236,6 +304,7 @@ impl PetState {
     /// Normalized eyelid closure (`0.0` wide open .. `1.0` closed).
     pub fn eye_closed_amount(&self) -> f32 {
         blink_closure_from_phase(self.blink_phase)
+            .max(self.rig.pose(self.expression).eyelid_closure)
     }
 
     /// Normalized sinusoidal tail sway offset (`-1.0..=1.0`).
@@ -290,6 +359,7 @@ impl PetState {
             TAIL_SWAY_HZ
         };
         self.tail_sway_phase = advance_phase(self.tail_sway_phase, tail_hz, dt);
+        self.rig.tick(dt, self.paused, self.expression);
     }
 }
 
@@ -407,6 +477,12 @@ pub struct GuestPetState {
     pub blink_phase: f32,
     /// Normalized tail sway timeline phase in `[0.0, 1.0)`.
     pub tail_sway_phase: f32,
+    /// Optional collar color shared via Visit `v_skin` or configured locally.
+    #[serde(default)]
+    pub collar_color: CollarColor,
+    /// Deterministic spring rig for guest reactions, breathing, and drag dangle.
+    #[serde(default)]
+    pub rig: CatRig,
 }
 
 impl GuestPetState {
@@ -436,6 +512,8 @@ impl GuestPetState {
             show_guest_typing,
             blink_phase: 0.0,
             tail_sway_phase: 0.0,
+            collar_color: CollarColor::None,
+            rig: CatRig::new(),
         }
     }
 
@@ -523,6 +601,27 @@ impl GuestPetState {
 
         self.blink_phase = advance_phase(self.blink_phase, 1.0 / BLINK_PERIOD_SECS, dt);
         self.tail_sway_phase = advance_phase(self.tail_sway_phase, TAIL_SWAY_HZ, dt);
+        let expr = if self.chat_bubble.is_some() {
+            PetExpression::Happy
+        } else {
+            PetExpression::Neutral
+        };
+        self.rig.tick(dt, false, expr);
+    }
+
+    /// Snapshot the live renderer-agnostic [`CatPose`] for the visiting friend's cat.
+    pub fn pose(&self) -> CatPose {
+        let expr = if self.chat_bubble.is_some() {
+            PetExpression::Happy
+        } else {
+            PetExpression::Neutral
+        };
+        let mut pose = self.rig.pose(expr);
+        pose.eyelid_closure = pose
+            .eyelid_closure
+            .max(blink_closure_from_phase(self.blink_phase));
+        pose.tail_sway = tail_sway_from_phase(self.tail_sway_phase);
+        pose
     }
 }
 
@@ -648,6 +747,35 @@ mod tests {
         guest.on_remote_key_pulse();
         assert!(!guest.is_typing_badge_visible());
         assert_eq!(guest.typing_badge_timer_secs, 0.0);
+    }
+
+    #[test]
+    fn pet_state_delegates_rig_pose_drag_hit_zones_and_pacing_cleanly() {
+        let mut pet = PetState::new("black");
+        assert_eq!(pet.pacing_tier(), FpsPacingTier::Active);
+
+        pet.trigger_chin_click();
+        pet.tick(0.1);
+        assert!(pet.pose().chin_scratch_amount > 0.5);
+
+        pet.on_drag_start();
+        for dir in [1.0_f32, -1.0, 1.0, -1.0] {
+            for _ in 0..3 {
+                pet.on_drag_move(dir * 1300.0, 0.0);
+                pet.tick(0.03);
+            }
+        }
+        assert!(pet.pose().scruff_amount > 0.5);
+        assert!(pet.pose().dizzy_amount > 0.5);
+        pet.on_drag_end();
+
+        // Advance 95s idle -> DeepSleepStatic unless bubble keeps it at Idle
+        for _ in 0..950 {
+            pet.tick(0.1);
+        }
+        assert_eq!(pet.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        pet.show_bubble("梦话喵~", 1.0);
+        assert_eq!(pet.pacing_tier(), FpsPacingTier::Idle);
     }
 
     #[test]

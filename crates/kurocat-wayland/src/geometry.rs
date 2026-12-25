@@ -641,6 +641,41 @@ impl LayerDragSession {
     }
 }
 
+/// Pure deterministic estimator computing smoothed logical `(vx, vy)` drag velocity (px/sec)
+/// from committed surface margin updates, independent of compositor `Grab Coordinate Mode`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragVelocityEstimator {
+    last_pos: (i32, i32),
+    vx: f32,
+    vy: f32,
+}
+
+impl DragVelocityEstimator {
+    /// Initialize velocity tracking from drag-start margin `start_pos`.
+    pub const fn new(start_pos: (i32, i32)) -> Self {
+        Self {
+            last_pos: start_pos,
+            vx: 0.0,
+            vy: 0.0,
+        }
+    }
+
+    /// Record a newly committed margin `new_pos` after `dt_secs` and return `(vx, vy)` in logical px/sec.
+    pub fn on_position(&mut self, new_pos: (i32, i32), dt_secs: f32) -> (f32, f32) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            self.last_pos = new_pos;
+            return (self.vx, self.vy);
+        }
+        let dt = dt_secs.clamp(0.004, 0.25);
+        let raw_vx = ((new_pos.0 - self.last_pos.0) as f32 / dt).clamp(-6000.0, 6000.0);
+        let raw_vy = ((new_pos.1 - self.last_pos.1) as f32 / dt).clamp(-6000.0, 6000.0);
+        self.last_pos = new_pos;
+        self.vx = self.vx * 0.25 + raw_vx * 0.75;
+        self.vy = self.vy * 0.25 + raw_vy * 0.75;
+        (self.vx, self.vy)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,6 +999,28 @@ mod tests {
             Some((1080, 1920))
         );
         assert_eq!(output_logical_size_from_mode(0, 1080, 1, false), None);
+    }
+
+    #[test]
+    fn drag_velocity_estimator_computes_logical_px_per_sec_and_handles_reversals() {
+        let mut est = DragVelocityEstimator::new((1000, 600));
+        // Move +30px right in 0.025s -> ~1200 px/s rightward
+        let (vx1, vy1) = est.on_position((1030, 600), 0.025);
+        assert!(vx1 > 700.0, "expected strong positive vx, got {vx1}");
+        assert_eq!(vy1, 0.0);
+
+        // Reverse -40px left in 0.025s -> strong negative vx
+        let (vx2, _) = est.on_position((990, 600), 0.025);
+        assert!(
+            vx2 < -500.0,
+            "expected strong negative vx on reversal, got {vx2}"
+        );
+
+        // Degenerate zero/NaN dt never produces NaN or infinity
+        let (vx3, vy3) = est.on_position((1010, 610), 0.0);
+        assert!(vx3.is_finite() && vy3.is_finite());
+        let (vx4, vy4) = est.on_position((1020, 620), f32::NAN);
+        assert!(vx4.is_finite() && vy4.is_finite());
     }
 
     #[test]

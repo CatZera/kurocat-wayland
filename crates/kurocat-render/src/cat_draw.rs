@@ -1,16 +1,13 @@
 //! Procedural 2D KuroCat, desk peripherals, companion props, bubbles, and `Guest Typing Feedback`
-//! rendered cleanly at arbitrary fractional scales with `tiny-skia`.
+//! driven by [`CatPose`] (ADR 0008) and rendered cleanly at arbitrary fractional scales with `tiny-skia`.
 
 use std::collections::BTreeSet;
 use std::f32::consts::{PI, TAU};
 
-use kurocat_core::animation::{
-    blink_closure_from_phase, tail_sway_from_phase, CLICK_REACTION_DURATION_SECS,
-    GUEST_TYPING_BADGE_DURATION_SECS, PAW_STRIKE_DURATION_SECS,
-};
+use kurocat_core::animation::GUEST_TYPING_BADGE_DURATION_SECS;
 use kurocat_core::{
-    BreedPalette, BreedPattern, CompanionProp, GuestPetState, PawSide, PetExpression, PetState,
-    Rgba, SpeechBubble,
+    BreedPalette, BreedPattern, CatPose, CollarColor, CompanionProp, GuestPetState, PawSide,
+    PetExpression, PetState, Rgba, SpeechBubble, CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y,
 };
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
@@ -158,13 +155,45 @@ pub(crate) fn guest_typing_badge_logical_rect(logical_w: f32, logical_h: f32) ->
     vp.design_rect_to_logical(TYPING_BADGE_DESIGN_RECT)
 }
 
-/// Shared geometric layout used identically by both `draw_scene` and `hit_test_scene`.
+#[derive(Debug, Clone, Copy)]
+struct EarGeom {
+    side_sign: f32,
+    base_outer: (f32, f32),
+    tip: (f32, f32),
+    base_inner: (f32, f32),
+    inner_outer: (f32, f32),
+    inner_tip: (f32, f32),
+    inner_base: (f32, f32),
+}
+
+impl EarGeom {
+    #[inline]
+    fn triangle(&self) -> [(f32, f32); 3] {
+        [self.base_outer, self.tip, self.base_inner]
+    }
+}
+
+/// Unified geometric pose layout shared identically by `draw_scene`, `hit_test_scene`,
+/// and `for_each_scene_analytic_primitive`.
 #[derive(Debug, Clone)]
 struct SceneLayout {
     cat_cx: f32,
-    head_cy: f32,
+    pose: CatPose,
+    palette: BreedPalette,
+    collar_color: CollarColor,
+    head_center: (f32, f32),
+    crown_pt: (f32, f32),
+    base_pt: (f32, f32),
+    left_pts: [(f32, f32); 11],
+    right_pts: [(f32, f32); 11],
+    ears: [EarGeom; 2],
+    hind_paws: [(f32, f32); 2],
+    left_shoulder: (f32, f32),
+    right_shoulder: (f32, f32),
     nose_center: (f32, f32),
-    nose_hit_radius: f32,
+    chin_center: (f32, f32),
+    head_zone_center: (f32, f32),
+    parallax: (f32, f32),
     tail_bezier: [(f32, f32); 4],
     keyboard_rect: Option<DesignRect>,
     mouse_pad_rect: Option<DesignRect>,
@@ -181,20 +210,11 @@ impl SceneLayout {
 
     fn from_main(main: &MainPetScene) -> Self {
         let pet = &main.pet;
+        let palette = pet.palette();
+        let pose = pet.pose();
         let cat_cx = 164.0;
-        let boop_u = (pet.nose_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
-        let boop_bounce = -2.8 * (boop_u * PI).sin();
-        let head_cy = 113.0 + boop_bounce;
-        let nose_center = (cat_cx, head_cy + 12.0);
-
-        let sway = pet.tail_sway_offset();
-        let wag_u = (pet.tail_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
-        let wag = (pet.tail_click_timer_secs * 26.0).sin() * wag_u;
-        let tail_bezier = compute_tail_bezier(cat_cx, sway, wag);
-
         let keyboard_rect = Some(DesignRect::new(84.0, 222.0, 164.0, 54.0));
         let mouse_pad_rect = Some(DesignRect::new(22.0, 226.0, 56.0, 50.0));
-
         let name_tag_rect = if main.inline_chat.is_none() {
             main.name_tag
                 .as_deref()
@@ -204,34 +224,27 @@ impl SceneLayout {
         } else {
             None
         };
-
-        Self {
+        Self::build(
             cat_cx,
-            head_cy,
-            nose_center,
-            nose_hit_radius: 12.5,
-            tail_bezier,
+            pose,
+            palette,
+            main.collar_color,
             keyboard_rect,
             mouse_pad_rect,
             name_tag_rect,
-        }
+        )
     }
 
     fn from_guest(guest_scene: &GuestPetScene) -> Self {
         let guest = &guest_scene.guest;
+        let palette = guest.palette();
+        let pose = guest.pose();
         let cat_cx = 157.5;
-        let head_cy = 113.0;
-        let nose_center = (cat_cx, head_cy + 12.0);
-
-        let sway = tail_sway_from_phase(guest.tail_sway_phase);
-        let tail_bezier = compute_tail_bezier(cat_cx, sway, 0.0);
-
         let keyboard_rect = if guest.prop == CompanionProp::Keyboard {
             Some(DesignRect::new(75.5, 222.0, 164.0, 54.0))
         } else {
             None
         };
-
         let name_tag_rect = if guest_scene.inline_chat.is_none() && guest_scene.show_name_tag {
             let trimmed = guest.nick.trim();
             if !trimmed.is_empty() {
@@ -242,32 +255,205 @@ impl SceneLayout {
         } else {
             None
         };
+        Self::build(
+            cat_cx,
+            pose,
+            palette,
+            guest.collar_color,
+            keyboard_rect,
+            None,
+            name_tag_rect,
+        )
+    }
+
+    fn build(
+        cat_cx: f32,
+        pose: CatPose,
+        palette: BreedPalette,
+        collar_color: CollarColor,
+        keyboard_rect: Option<DesignRect>,
+        mouse_pad_rect: Option<DesignRect>,
+        name_tag_rect: Option<DesignRect>,
+    ) -> Self {
+        let width_scale = match palette.id {
+            "gray" => 1.04,
+            "ragdoll" => 1.02,
+            _ => 1.0,
+        };
+        let silhouette = pose.silhouette_slices_in(
+            cat_cx,
+            CANONICAL_CAT_TOP_Y,
+            CANONICAL_CAT_HEIGHT,
+            width_scale,
+        );
+        let left_pts = silhouette.left_pts;
+        let right_pts = silhouette.right_pts;
+        let crown_pt = silhouette.crown_pt;
+        let base_pt = silhouette.base_pt;
+        let head_center =
+            pose.spine_point_in(0.24, cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
+
+        let parallax_x = pose.face_turn_x * 6.4;
+        let parallax_y = pose.face_turn_y * 2.8 - pose.chin_lift * 4.5;
+        let parallax = (parallax_x, parallax_y);
+
+        let nose_center = pose.rotate_around_head(head_center, parallax_x, 12.0 + parallax_y);
+        let chin_center =
+            pose.rotate_around_head(head_center, parallax_x * 0.72, 30.5 + parallax_y * 0.6);
+        let head_zone_center = pose.rotate_around_head(head_center, 0.0, -11.0);
+
+        let ears = [
+            compute_ear_geom(&pose, head_center, -1.0, width_scale),
+            compute_ear_geom(&pose, head_center, 1.0, width_scale),
+        ];
+
+        let sc = pose.scruff_amount.clamp(0.0, 1.0);
+        let foot_drop = sc * 9.0;
+        let foot_sway = sc * pose.scruff_swing * 10.5;
+        let hind_paws = [
+            (base_pt.0 - 34.0 + foot_sway, base_pt.1 - 5.0 + foot_drop),
+            (base_pt.0 + 34.0 + foot_sway, base_pt.1 - 5.0 + foot_drop),
+        ];
+
+        let shoulder_sp =
+            pose.spine_point_in(0.56, cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
+        let left_shoulder = (shoulder_sp.0 - 30.5, shoulder_sp.1);
+        let right_shoulder = (shoulder_sp.0 + 30.5, shoulder_sp.1);
+
+        let tail_bezier = pose.tail_bezier_in(cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
 
         Self {
             cat_cx,
-            head_cy,
+            pose,
+            palette,
+            collar_color,
+            head_center,
+            crown_pt,
+            base_pt,
+            left_pts,
+            right_pts,
+            ears,
+            hind_paws,
+            left_shoulder,
+            right_shoulder,
             nose_center,
-            nose_hit_radius: 12.5,
+            chin_center,
+            head_zone_center,
+            parallax,
             tail_bezier,
             keyboard_rect,
-            mouse_pad_rect: None,
+            mouse_pad_rect,
             name_tag_rect,
         }
     }
+
+    #[inline]
+    fn face_pt(&self, lx: f32, ly: f32) -> (f32, f32) {
+        self.pose
+            .rotate_around_head(self.head_center, lx + self.parallax.0, ly + self.parallax.1)
+    }
+
+    #[inline]
+    fn head_pt(&self, lx: f32, ly: f32) -> (f32, f32) {
+        self.pose.rotate_around_head(self.head_center, lx, ly)
+    }
+
+    /// Adaptively apply loaf tuck or scruff dangle to a desk/prop forepaw target.
+    fn adjust_paw_for_pose(&self, raw_target: (f32, f32), side_sign: f32) -> (f32, f32) {
+        let mut target = raw_target;
+
+        // Deep-sleep loaf tucks forepaws cozily near the lower chest
+        let sl = self.pose.sleep_amount.clamp(0.0, 1.0);
+        if sl > 0.01 {
+            let loaf_pt = (self.base_pt.0 + side_sign * 18.0, self.base_pt.1 - 7.0);
+            target = (
+                target.0 + (loaf_pt.0 - target.0) * sl,
+                target.1 + (loaf_pt.1 - target.1) * sl,
+            );
+        }
+
+        // Scruff-drag dangles forepaws limply beneath the chest with pendulum inertia
+        let dg = self.pose.paws_dangling.clamp(0.0, 1.0);
+        if dg > 0.01 {
+            let chest = self.pose.spine_point_in(
+                0.74,
+                self.cat_cx,
+                CANONICAL_CAT_TOP_Y,
+                CANONICAL_CAT_HEIGHT,
+            );
+            let sw = self.pose.scruff_swing.clamp(-1.8, 1.8);
+            let dangle_pt = (
+                chest.0 + side_sign * 19.5 + sw * 13.0,
+                chest.1 + 25.0 - side_sign * sw * 2.4,
+            );
+            target = (
+                target.0 + (dangle_pt.0 - target.0) * dg,
+                target.1 + (dangle_pt.1 - target.1) * dg,
+            );
+        }
+
+        target
+    }
 }
 
-fn compute_tail_bezier(cat_cx: f32, sway: f32, wag: f32) -> [(f32, f32); 4] {
-    let p0 = (cat_cx + 41.0, 204.0);
-    let p1 = (cat_cx + 76.0, 206.0 - 7.0 * sway);
-    let p2 = (
-        cat_cx + 102.0 + 7.0 * sway + 8.0 * wag,
-        171.0 + 13.0 * sway + 10.0 * wag,
+fn compute_ear_geom(
+    pose: &CatPose,
+    head_center: (f32, f32),
+    side_sign: f32,
+    width_scale: f32,
+) -> EarGeom {
+    // 2.5D head-turn parallax shifts ears slightly opposite to facial front
+    let ear_px = -pose.face_turn_x * 2.6;
+    let asym = (1.0 - side_sign * pose.face_turn_x * 0.07) * width_scale;
+
+    let perk = pose.ear_perk;
+    let airplane_drop = (-perk).max(0.0) * 8.5;
+    let airplane_spread = (-perk).max(0.0) * 5.2;
+    let perk_lift = perk.max(0.0) * 4.5;
+
+    let twitch = if side_sign < 0.0 {
+        pose.ear_twitch_left
+    } else {
+        pose.ear_twitch_right
+    };
+    let twitch_ang = side_sign * (twitch * PI).sin() * 0.24;
+
+    let bo_local = (side_sign * 41.0 * asym + ear_px, -9.5);
+    let bi_local = (side_sign * 11.0 * asym + ear_px, -27.5);
+    let pivot = (
+        (bo_local.0 + bi_local.0) * 0.5,
+        (bo_local.1 + bi_local.1) * 0.5,
     );
-    let p3 = (
-        cat_cx + 90.0 + 13.0 * sway + 11.0 * wag,
-        142.0 + 15.0 * sway - 7.0 * wag.abs(),
+
+    let rot_twitch = |pt: (f32, f32)| -> (f32, f32) {
+        let (s, c) = twitch_ang.sin_cos();
+        let rx = pt.0 - pivot.0;
+        let ry = pt.1 - pivot.1;
+        (pivot.0 + rx * c - ry * s, pivot.1 + rx * s + ry * c)
+    };
+
+    let tip_raw = (
+        side_sign * (33.5 * asym + airplane_spread) + ear_px,
+        -49.0 - perk_lift + airplane_drop,
     );
-    [p0, p1, p2, p3]
+    let tip_local = rot_twitch(tip_raw);
+
+    let io_local = (side_sign * 35.8 * asym + ear_px, -14.5);
+    let ib_local = (side_sign * 17.5 * asym + ear_px, -25.5);
+    let it_local = rot_twitch((
+        side_sign * (31.8 * asym + airplane_spread * 0.85) + ear_px,
+        -40.8 - perk_lift * 0.85 + airplane_drop * 0.85,
+    ));
+
+    EarGeom {
+        side_sign,
+        base_outer: pose.rotate_around_head(head_center, bo_local.0, bo_local.1),
+        tip: pose.rotate_around_head(head_center, tip_local.0, tip_local.1),
+        base_inner: pose.rotate_around_head(head_center, bi_local.0, bi_local.1),
+        inner_outer: pose.rotate_around_head(head_center, io_local.0, io_local.1),
+        inner_tip: pose.rotate_around_head(head_center, it_local.0, it_local.1),
+        inner_base: pose.rotate_around_head(head_center, ib_local.0, ib_local.1),
+    }
 }
 
 fn default_name_tag_rect(center_x: f32, label: &str) -> DesignRect {
@@ -280,7 +466,7 @@ fn default_name_tag_rect(center_x: f32, label: &str) -> DesignRect {
 }
 
 /// Hit-test a logical coordinate `(logical_x, logical_y)` within `(logical_w, logical_h)`
-/// using the exact canonical `SceneLayout` of `scene`.
+/// against all 5 live deformed cat zones (`Nose`, `Chin`, `Tail`, `Head`, `Body`) + `Keyboard` + `NameTag`.
 pub(crate) fn hit_test_scene(
     scene: &RenderScene,
     logical_x: f32,
@@ -317,13 +503,6 @@ pub(crate) fn hit_test_scene(
         }
     }
 
-    // Nose boop zone takes priority over head/body silhouette so nose clicks always trigger reactions.
-    let ndx = dx - layout.nose_center.0;
-    let ndy = dy - layout.nose_center.1;
-    if ndx * ndx + ndy * ndy <= layout.nose_hit_radius * layout.nose_hit_radius {
-        return HitZone::Nose;
-    }
-
     if let Some(kb) = layout.keyboard_rect {
         if kb.contains(dx, dy) {
             return HitZone::Keyboard;
@@ -335,15 +514,45 @@ pub(crate) fn hit_test_scene(
         }
     }
 
-    // Visible outer tail shaft & tip (outside main torso half-width) triggers tail reaction.
-    if dx > layout.cat_cx + 40.0 && distance_to_cubic_bezier(dx, dy, layout.tail_bezier) <= 13.0 {
+    // 1. Nose boop zone (rotated with head_tilt)
+    if point_in_rotated_ellipse(
+        (dx, dy),
+        layout.nose_center,
+        15.0,
+        11.8,
+        layout.pose.head_tilt,
+    ) {
+        return HitZone::Nose;
+    }
+
+    // 2. Chin scratch zone below mouth (rotated with head_tilt)
+    if point_in_rotated_ellipse(
+        (dx, dy),
+        layout.chin_center,
+        22.5,
+        10.5,
+        layout.pose.head_tilt,
+    ) {
+        return HitZone::Chin;
+    }
+
+    // 3. Visible outer tail shaft & tip
+    let hip_right_x = layout.right_pts[7].0 - 12.0;
+    if dx > hip_right_x && distance_to_cubic_bezier(dx, dy, layout.tail_bezier) <= 13.0 {
         return HitZone::Tail;
     }
 
-    if point_in_cat_body(dx, dy, layout.cat_cx, layout.head_cy) {
+    // 4. Head & ears zone (forehead, cheeks above jaw, and both live ear triangles)
+    if point_in_cat_head(&layout, dx, dy) {
+        return HitZone::Head;
+    }
+
+    // 5. Continuous mochi torso, forelimbs & hind paws
+    if point_in_cat_torso(&layout, dx, dy) || point_in_scene_forelimbs(scene, &layout, dx, dy) {
         return HitZone::Body;
     }
 
+    // Fallback inner tail check
     if distance_to_cubic_bezier(dx, dy, layout.tail_bezier) <= 13.0 {
         return HitZone::Tail;
     }
@@ -351,37 +560,111 @@ pub(crate) fn hit_test_scene(
     HitZone::None
 }
 
-fn point_in_cat_body(dx: f32, dy: f32, cx: f32, head_cy: f32) -> bool {
-    // Head ellipse
-    let hx = (dx - cx) / 48.0;
-    let hy = (dy - head_cy) / 38.0;
-    if hx * hx + hy * hy <= 1.0 {
+fn point_in_rotated_ellipse(
+    p: (f32, f32),
+    center: (f32, f32),
+    rx: f32,
+    ry: f32,
+    angle_rad: f32,
+) -> bool {
+    if rx <= 0.0 || ry <= 0.0 {
+        return false;
+    }
+    let (s, c) = (-angle_rad).sin_cos();
+    let ox = p.0 - center.0;
+    let oy = p.1 - center.1;
+    let lx = (ox * c - oy * s) / rx;
+    let ly = (ox * s + oy * c) / ry;
+    lx * lx + ly * ly <= 1.0
+}
+
+fn point_in_cat_head(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
+    if point_in_triangle((dx, dy), layout.ears[0].triangle())
+        || point_in_triangle((dx, dy), layout.ears[1].triangle())
+    {
         return true;
     }
-
-    // Left and right ear triangles
-    let left_ear = [
-        (cx - 44.0, head_cy - 14.0),
-        (cx - 35.0, head_cy - 51.0),
-        (cx - 10.0, head_cy - 31.0),
-    ];
-    let right_ear = [
-        (cx + 10.0, head_cy - 31.0),
-        (cx + 35.0, head_cy - 51.0),
-        (cx + 44.0, head_cy - 14.0),
-    ];
-    if point_in_triangle((dx, dy), left_ear) || point_in_triangle((dx, dy), right_ear) {
+    if point_in_rotated_ellipse(
+        (dx, dy),
+        layout.head_zone_center,
+        44.5,
+        26.5,
+        layout.pose.head_tilt,
+    ) {
         return true;
     }
+    point_in_rotated_ellipse(
+        (dx, dy),
+        layout.head_center,
+        45.5,
+        33.5,
+        layout.pose.head_tilt,
+    )
+}
 
-    // Plump seated torso
-    let tx = (dx - cx) / 55.0;
-    let ty = (dy - 183.0) / 45.0;
-    if tx * tx + ty * ty <= 1.0 {
-        return true;
+fn point_in_cat_torso(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
+    for &(fx, fy) in &layout.hind_paws {
+        let ux = (dx - fx) / 15.5;
+        let uy = (dy - fy) / 10.8;
+        if ux * ux + uy * uy <= 1.0 {
+            return true;
+        }
     }
 
+    // Check against the live deformed BODY_SLICES horizontal bands (from neck down to base)
+    for i in 0..10 {
+        let l0 = layout.left_pts[i];
+        let l1 = layout.left_pts[i + 1];
+        let r0 = layout.right_pts[i];
+        let r1 = layout.right_pts[i + 1];
+        let min_y = l0.1.min(r0.1) - 2.0;
+        let max_y = l1.1.max(r1.1) + 2.0;
+        if dy >= min_y && dy <= max_y {
+            let span = (max_y - min_y).max(1.0);
+            let u = ((dy - min_y) / span).clamp(0.0, 1.0);
+            let lx = l0.0 + (l1.0 - l0.0) * u - 1.5;
+            let rx = r0.0 + (r1.0 - r0.0) * u + 1.5;
+            if dx >= lx && dx <= rx {
+                return true;
+            }
+        }
+    }
     false
+}
+
+fn point_in_scene_forelimbs(scene: &RenderScene, layout: &SceneLayout, dx: f32, dy: f32) -> bool {
+    let (left_paw, right_paw) = match scene {
+        RenderScene::Main(main) => {
+            let kb_rect = layout
+                .keyboard_rect
+                .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
+            let mp_rect = layout
+                .mouse_pad_rect
+                .unwrap_or(DesignRect::new(22.0, 226.0, 56.0, 50.0));
+            let ptr =
+                compute_pointer_anchor(mp_rect, main.trackpad_enabled, main.pet.cursor_position);
+            let (rl, _, rr, _) = compute_main_forepaw_targets(kb_rect, ptr, &main.pet);
+            (
+                layout.adjust_paw_for_pose(rl, -1.0),
+                layout.adjust_paw_for_pose(rr, 1.0),
+            )
+        }
+        RenderScene::Guest(guest_scene) => {
+            let cx = layout.cat_cx;
+            let raw_y = if guest_scene.guest.prop == CompanionProp::Book {
+                224.0
+            } else {
+                219.0
+            };
+            (
+                layout.adjust_paw_for_pose((cx - 20.0, raw_y), -1.0),
+                layout.adjust_paw_for_pose((cx + 20.0, raw_y), 1.0),
+            )
+        }
+    };
+
+    dist_sq_to_segment((dx, dy), layout.left_shoulder, left_paw) <= 11.5 * 11.5
+        || dist_sq_to_segment((dx, dy), layout.right_shoulder, right_paw) <= 11.5 * 11.5
 }
 
 fn point_in_triangle(p: (f32, f32), tri: [(f32, f32); 3]) -> bool {
@@ -443,65 +726,101 @@ pub(crate) fn point_in_triangle_2d(p: (f32, f32), tri: [(f32, f32); 3]) -> bool 
 }
 
 /// Stream every active canonical-design (`315 x 330`) analytic geometry primitive for `scene`
-/// into `emit` with zero heap allocations.
+/// directly from the live deformed [`CatPose`] silhouette with zero heap allocations.
 pub(crate) fn for_each_scene_analytic_primitive(
     scene: &RenderScene,
     mut emit: impl FnMut(AnalyticPrimitive),
 ) {
     let layout = SceneLayout::from_scene(scene);
-    let cx = layout.cat_cx;
-    let head_cy = layout.head_cy;
+    let pose = &layout.pose;
 
-    // 1. Common seated cat silhouette: head, whiskers, ears, neck/collar, torso, hind paws, tail
+    // 1. Continuous deformed mochi head+torso slices (crown + 11 overlapping horizontal capsules + base)
     emit(AnalyticPrimitive::Ellipse {
-        cx,
-        cy: head_cy + 0.5,
-        rx: 49.0,
-        ry: 37.0,
+        cx: layout.crown_pt.0,
+        cy: layout.crown_pt.1 + 4.0,
+        rx: 27.0,
+        ry: 9.0,
     });
-    for sign in [-1.0_f32, 1.0] {
+    for i in 0..11 {
+        let lp = layout.left_pts[i];
+        let rp = layout.right_pts[i];
+        let dx = rp.0 - lp.0;
+        let dy = rp.1 - lp.1;
+        let len = dx.hypot(dy).max(1.0);
+        let inset = 7.0_f32.min(len * 0.35);
+        let ux = dx / len;
+        let uy = dy / len;
         emit(AnalyticPrimitive::Capsule {
-            a: (cx + sign * 35.0, head_cy + 11.0),
-            b: (cx + sign * 50.0, head_cy + 8.5),
-            radius: 1.5,
-        });
-        emit(AnalyticPrimitive::Capsule {
-            a: (cx + sign * 35.0, head_cy + 15.5),
-            b: (cx + sign * 49.5, head_cy + 17.5),
-            radius: 1.5,
-        });
-        emit(AnalyticPrimitive::Triangle {
-            pts: [
-                (cx + sign * 43.2, head_cy - 11.0),
-                (cx + sign * 34.5, head_cy - 51.2),
-                (cx + sign * 10.0, head_cy - 28.0),
-            ],
-        });
-        emit(AnalyticPrimitive::Capsule {
-            a: (cx + sign * 40.5, head_cy - 15.0),
-            b: (cx + sign * 35.0, head_cy - 45.5),
-            radius: 6.0,
-        });
-        emit(AnalyticPrimitive::Ellipse {
-            cx: cx + sign * 36.0,
-            cy: 219.0,
-            rx: 15.6,
-            ry: 10.9,
+            a: (lp.0 + ux * inset, lp.1 + uy * inset),
+            b: (rp.0 - ux * inset, rp.1 - uy * inset),
+            radius: 9.6,
         });
     }
     emit(AnalyticPrimitive::Ellipse {
-        cx,
-        cy: head_cy + 35.0,
-        rx: 32.5,
+        cx: layout.base_pt.0,
+        cy: layout.base_pt.1 - 2.0,
+        rx: 35.0,
         ry: 8.5,
     });
-    emit(AnalyticPrimitive::Ellipse {
-        cx,
-        cy: 184.0,
-        rx: 51.0,
-        ry: 41.5,
-    });
 
+    // 2. Live dynamic ears, cheek whiskers, and hind paws
+    for ear in &layout.ears {
+        emit(AnalyticPrimitive::Triangle {
+            pts: ear.triangle(),
+        });
+        emit(AnalyticPrimitive::Capsule {
+            a: ear.base_outer,
+            b: ear.tip,
+            radius: 4.0,
+        });
+        emit(AnalyticPrimitive::Capsule {
+            a: ear.tip,
+            b: ear.base_inner,
+            radius: 3.5,
+        });
+    }
+    for &sign in &[-1.0_f32, 1.0] {
+        let w1a = layout.face_pt(sign * 33.5, 11.0);
+        let w1b = layout.face_pt(sign * 48.5, 8.5);
+        let w2a = layout.face_pt(sign * 33.5, 15.5);
+        let w2b = layout.face_pt(sign * 48.0, 17.5);
+        emit(AnalyticPrimitive::Capsule {
+            a: w1a,
+            b: w1b,
+            radius: 1.8,
+        });
+        emit(AnalyticPrimitive::Capsule {
+            a: w2a,
+            b: w2b,
+            radius: 1.8,
+        });
+    }
+    for &(fx, fy) in &layout.hind_paws {
+        emit(AnalyticPrimitive::Ellipse {
+            cx: fx,
+            cy: fy,
+            rx: 15.8,
+            ry: 11.2,
+        });
+    }
+
+    // Optional collar bell
+    if layout.collar_color != CollarColor::None {
+        let neck = pose.spine_point_in(
+            0.39,
+            layout.cat_cx,
+            CANONICAL_CAT_TOP_Y,
+            CANONICAL_CAT_HEIGHT,
+        );
+        emit(AnalyticPrimitive::Ellipse {
+            cx: neck.0,
+            cy: neck.1 + 5.0,
+            rx: 7.0,
+            ry: 7.0,
+        });
+    }
+
+    // 3. Multi-mode cubic-Bezier tail
     const TAIL_CAPSULES: usize = 6;
     let mut prev_tail = layout.tail_bezier[0];
     for i in 1..=TAIL_CAPSULES {
@@ -509,42 +828,54 @@ pub(crate) fn for_each_scene_analytic_primitive(
         emit(AnalyticPrimitive::Capsule {
             a: prev_tail,
             b: cur_tail,
-            radius: 8.1,
+            radius: 8.3,
         });
         prev_tail = cur_tail;
     }
 
+    if pose.tail_yowl_amount > 0.08 {
+        let tip = layout.tail_bezier[3];
+        emit(AnalyticPrimitive::Ellipse {
+            cx: tip.0 + 9.0,
+            cy: tip.1 - 8.0,
+            rx: 11.0,
+            ry: 12.5,
+        });
+    }
+
+    // 4. Micro-expression FX overlays (sleepy zZ, dizzy stars, chin hearts, head-pet sparkles)
+    if pose.expression == PetExpression::Sleepy || pose.sleep_amount > 0.55 {
+        let z_anchor = layout.head_pt(42.0, -25.0);
+        emit(AnalyticPrimitive::RoundedRect {
+            rect: DesignRect::new(z_anchor.0 - 7.0, z_anchor.1 - 10.0, 20.0, 20.0),
+            radius: 3.0,
+        });
+    }
+    if pose.dizzy_amount > 0.08 {
+        let halo = layout.head_pt(0.0, -40.0);
+        emit(AnalyticPrimitive::Ellipse {
+            cx: halo.0,
+            cy: halo.1,
+            rx: 32.0,
+            ry: 10.5,
+        });
+    }
+    if pose.chin_scratch_amount > 0.10 || pose.head_pet_amount > 0.10 {
+        for &sign in &[-1.0_f32, 1.0] {
+            let hp = layout.head_pt(sign * 42.0, -18.0);
+            emit(AnalyticPrimitive::Ellipse {
+                cx: hp.0,
+                cy: hp.1,
+                rx: 8.5,
+                ry: 8.5,
+            });
+        }
+    }
+
+    // 5. Scene-specific desk peripherals, companion props, arms/paws, and UI overlays
     match scene {
         RenderScene::Main(main) => {
             let pet = &main.pet;
-            let tail_wag_u =
-                (pet.tail_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
-            if tail_wag_u > 0.08 {
-                let tip = layout.tail_bezier[3];
-                emit(AnalyticPrimitive::Ellipse {
-                    cx: tip.0 + 9.0,
-                    cy: tip.1 - 8.0,
-                    rx: 10.5,
-                    ry: 12.0,
-                });
-            }
-
-            let nose_boop_u =
-                (pet.nose_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
-            let effective_expr = if nose_boop_u > 0.15 {
-                PetExpression::Happy
-            } else if tail_wag_u > 0.2 && pet.expression == PetExpression::Neutral {
-                PetExpression::Surprised
-            } else {
-                pet.expression
-            };
-            if effective_expr == PetExpression::Sleepy {
-                emit(AnalyticPrimitive::RoundedRect {
-                    rect: DesignRect::new(cx + 37.0, head_cy - 32.0, 18.0, 17.0),
-                    radius: 3.0,
-                });
-            }
-
             let kb_rect = layout
                 .keyboard_rect
                 .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
@@ -573,13 +904,33 @@ pub(crate) fn for_each_scene_analytic_primitive(
 
             let pointer_anchor =
                 compute_pointer_anchor(mp_rect, main.trackpad_enabled, pet.cursor_position);
-            let (left_target, left_strike_u, right_target, right_strike_u) =
+            let (raw_left, left_strike_u, raw_right, right_strike_u) =
                 compute_main_forepaw_targets(kb_rect, pointer_anchor, pet);
-            emit_arm_and_paw_analytic(&mut emit, (cx - 34.0, 170.0), left_target, left_strike_u);
-            emit_arm_and_paw_analytic(&mut emit, (cx + 34.0, 170.0), right_target, right_strike_u);
+            let left_target = layout.adjust_paw_for_pose(raw_left, -1.0);
+            let right_target = layout.adjust_paw_for_pose(raw_right, 1.0);
+
+            emit_arm_and_paw_analytic(
+                &mut emit,
+                layout.left_shoulder,
+                left_target,
+                left_strike_u.max(pose.mouse_click_impulse),
+                -1.0,
+            );
+            emit_arm_and_paw_analytic(
+                &mut emit,
+                layout.right_shoulder,
+                right_target,
+                right_strike_u,
+                1.0,
+            );
 
             if let Some(bubble) = &pet.active_bubble {
-                emit_speech_bubble_analytic(&mut emit, bubble, cx, (head_cy - 44.0).max(56.0));
+                emit_speech_bubble_analytic(
+                    &mut emit,
+                    bubble,
+                    layout.head_center.0,
+                    (layout.crown_pt.1 - 12.0).max(56.0),
+                );
             }
 
             if main.inline_chat.is_some() {
@@ -590,8 +941,7 @@ pub(crate) fn for_each_scene_analytic_primitive(
         }
         RenderScene::Guest(guest_scene) => {
             let guest = &guest_scene.guest;
-            let left_shoulder = (cx - 33.0, 170.0);
-            let right_shoulder = (cx + 33.0, 170.0);
+            let cx = layout.cat_cx;
 
             match guest.prop {
                 CompanionProp::Pure => {
@@ -605,17 +955,21 @@ pub(crate) fn for_each_scene_analytic_primitive(
                     } else {
                         (0.0, 0.0, 0.0, 0.0)
                     };
+                    let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0 + left_dy), -1.0);
+                    let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0 + right_dy), 1.0);
                     emit_arm_and_paw_analytic(
                         &mut emit,
-                        left_shoulder,
-                        (cx - 19.0, 219.0 + left_dy),
+                        layout.left_shoulder,
+                        l_pt,
                         left_pulse,
+                        -1.0,
                     );
                     emit_arm_and_paw_analytic(
                         &mut emit,
-                        right_shoulder,
-                        (cx + 19.0, 219.0 + right_dy),
+                        layout.right_shoulder,
+                        r_pt,
                         right_pulse,
+                        1.0,
                     );
                 }
                 CompanionProp::Cushion => {
@@ -625,16 +979,20 @@ pub(crate) fn for_each_scene_analytic_primitive(
                         rx: 64.0,
                         ry: 19.5,
                     });
-                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 19.0, 219.0), 0.0);
-                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 19.0, 219.0), 0.0);
+                    let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0), -1.0);
+                    let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0), 1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Scratcher => {
                     emit(AnalyticPrimitive::RoundedRect {
                         rect: DesignRect::new(cx - 65.0, 213.0, 130.0, 28.0),
                         radius: 7.5,
                     });
-                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 19.0, 219.0), 0.0);
-                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 19.0, 219.0), 0.0);
+                    let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0), -1.0);
+                    let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0), 1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Keyboard => {
                     let kb_rect = layout
@@ -654,30 +1012,28 @@ pub(crate) fn for_each_scene_analytic_primitive(
                     } else {
                         0.0
                     };
-                    emit_arm_and_paw_analytic(
-                        &mut emit,
-                        left_shoulder,
-                        (cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)),
-                        0.0,
-                    );
-                    emit_arm_and_paw_analytic(
-                        &mut emit,
-                        right_shoulder,
-                        (cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)),
-                        0.0,
-                    );
+                    let l_pt = layout
+                        .adjust_paw_for_pose((cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)), -1.0);
+                    let r_pt = layout
+                        .adjust_paw_for_pose((cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)), 1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Book => {
                     emit(AnalyticPrimitive::RoundedRect {
                         rect: DesignRect::new(cx - 49.0, 221.0, 98.0, 38.0),
                         radius: 5.5,
                     });
-                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 24.0, 224.0), 0.0);
-                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 24.0, 224.0), 0.0);
+                    let l_pt = layout.adjust_paw_for_pose((cx - 24.0, 224.0), -1.0);
+                    let r_pt = layout.adjust_paw_for_pose((cx + 24.0, 224.0), 1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Cafe => {
-                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 22.0, 220.0), 0.0);
-                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 12.0, 220.0), 0.0);
+                    let l_pt = layout.adjust_paw_for_pose((cx - 22.0, 220.0), -1.0);
+                    let r_pt = layout.adjust_paw_for_pose((cx + 12.0, 220.0), 1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
+                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                     let mug_x = cx + 30.0;
                     let mug_y = 229.0;
                     emit(AnalyticPrimitive::Ellipse {
@@ -698,7 +1054,12 @@ pub(crate) fn for_each_scene_analytic_primitive(
             }
 
             if let Some(bubble) = &guest.chat_bubble {
-                emit_speech_bubble_analytic(&mut emit, bubble, cx, (head_cy - 44.0).max(56.0));
+                emit_speech_bubble_analytic(
+                    &mut emit,
+                    bubble,
+                    layout.head_center.0,
+                    (layout.crown_pt.1 - 12.0).max(56.0),
+                );
             }
 
             if guest_scene.inline_chat.is_some() {
@@ -731,8 +1092,9 @@ fn compute_main_forepaw_targets(
     pointer_anchor: (f32, f32),
     pet: &PetState,
 ) -> ((f32, f32), f32, (f32, f32), f32) {
-    let left_strike_u = (pet.left_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
-    let right_strike_u = (pet.right_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
+    let pose = pet.pose();
+    let left_strike_u = pose.left_paw_strike;
+    let right_strike_u = pose.right_paw_strike;
 
     let (first_left, first_any, last_right, last_any) =
         analytic_pressed_key_anchors(kb_rect, &pet.pressed_keys);
@@ -747,7 +1109,10 @@ fn compute_main_forepaw_targets(
             pointer_anchor.1 + (key_pt.1 - pointer_anchor.1) * blend,
         )
     } else {
-        pointer_anchor
+        (
+            pointer_anchor.0,
+            pointer_anchor.1 + pose.mouse_click_impulse * 1.6,
+        )
     };
 
     let right_idle = (kb_rect.x + kb_rect.w * 0.77, kb_rect.y + 4.0);
@@ -833,27 +1198,29 @@ fn emit_arm_and_paw_analytic(
     shoulder: (f32, f32),
     paw_pos: (f32, f32),
     strike_impulse: f32,
+    side_sign: f32,
 ) {
-    let ctrl_x = (shoulder.0 + paw_pos.0) * 0.5 + (paw_pos.0 - shoulder.0) * 0.16;
-    let ctrl_y = (shoulder.1 + paw_pos.1) * 0.5 - 6.0;
-    // Midpoint at t = 0.5 of quadratic Bezier (shoulder, ctrl, paw_pos)
+    let dx = paw_pos.0 - shoulder.0;
+    let dy = paw_pos.1 - shoulder.1;
+    let len = dx.hypot(dy).max(1.0);
+    let bow = (len * 0.06).min(6.0);
     let mid = (
-        0.25 * shoulder.0 + 0.5 * ctrl_x + 0.25 * paw_pos.0,
-        0.25 * shoulder.1 + 0.5 * ctrl_y + 0.25 * paw_pos.1,
+        (shoulder.0 + paw_pos.0) * 0.5 + side_sign * bow,
+        (shoulder.1 + paw_pos.1) * 0.5 - 2.5,
     );
     emit(AnalyticPrimitive::Capsule {
         a: shoulder,
         b: mid,
-        radius: 8.4,
+        radius: 12.2,
     });
     emit(AnalyticPrimitive::Capsule {
         a: mid,
         b: paw_pos,
-        radius: 8.4,
+        radius: 9.8,
     });
 
     if strike_impulse > 0.12 {
-        let ring_r = 12.9 + (1.0 - strike_impulse) * 7.5;
+        let ring_r = 13.0 + (1.0 - strike_impulse) * 7.5;
         emit(AnalyticPrimitive::Ellipse {
             cx: paw_pos.0,
             cy: paw_pos.1,
@@ -864,8 +1231,8 @@ fn emit_arm_and_paw_analytic(
         emit(AnalyticPrimitive::Ellipse {
             cx: paw_pos.0,
             cy: paw_pos.1,
-            rx: 12.0,
-            ry: 9.5,
+            rx: 12.5,
+            ry: 9.8,
         });
     }
 }
@@ -969,37 +1336,23 @@ fn draw_main_scene(
     vp: &ViewportTransform,
 ) {
     let pet = &main.pet;
-    let palette = pet.palette();
+    let palette = &layout.palette;
     let xf = vp.skia_transform();
 
-    // 1. Swaying tail behind torso (+ tail-poke reaction sparkles)
-    let tail_wag_u = (pet.tail_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
-    draw_tail(pixmap, &palette, layout.tail_bezier, tail_wag_u, xf);
-
-    // 2. Seated KuroCat body, ears, breed markings, collar & bell
-    draw_seated_cat_body(pixmap, &palette, layout.cat_cx, layout.head_cy, xf);
-
-    // 3. Expressive eyes, blush cheeks, nose (+ boop ripple), mouth & whiskers
-    let nose_boop_u = (pet.nose_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
-    let effective_expr = if nose_boop_u > 0.15 {
-        PetExpression::Happy
-    } else if tail_wag_u > 0.2 && pet.expression == PetExpression::Neutral {
-        PetExpression::Surprised
-    } else {
-        pet.expression
-    };
-    draw_cat_face(
+    // 1. Multi-mode cubic-Bezier tail behind torso
+    draw_tail(
         pixmap,
-        &palette,
-        layout.cat_cx,
-        layout.head_cy,
-        pet.eye_closed_amount(),
-        effective_expr,
-        pet.cursor_position,
-        nose_boop_u,
-        tail_wag_u,
+        palette,
+        layout.tail_bezier,
+        layout.pose.tail_yowl_amount,
         xf,
     );
+
+    // 2. Continuous mochi head+torso silhouette, dynamic ears, 8-breed coat markings & optional collarColor
+    draw_mochi_cat_body(pixmap, layout, xf);
+
+    // 3. Expressive goofy-cute face (2.5D parallax, gaze, dizzy spirals, 5-zone micro-expressions)
+    draw_cat_face(pixmap, layout, xf);
 
     // 4. Desk 65% compact keyboard + mouse/trackpad
     let kb_rect = layout
@@ -1007,7 +1360,7 @@ fn draw_main_scene(
         .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
     let pressed_slots = draw_compact_65_keyboard(
         pixmap,
-        &palette,
+        palette,
         kb_rect,
         main.white_keyboard,
         &pet.pressed_keys,
@@ -1020,52 +1373,43 @@ fn draw_main_scene(
         .unwrap_or(DesignRect::new(22.0, 226.0, 56.0, 50.0));
     let pointer_anchor = draw_mouse_or_trackpad(
         pixmap,
-        &palette,
+        palette,
         mp_rect,
         main.white_keyboard,
         main.trackpad_enabled,
         pet.cursor_position,
+        layout.pose.mouse_click_impulse,
         xf,
     );
 
-    // 5. Dynamic left & right forepaws (key strikes + smooth cursor tracking)
-    draw_main_forepaws(
-        pixmap,
-        &palette,
-        layout.cat_cx,
-        kb_rect,
-        pointer_anchor,
-        &pressed_slots,
-        pet,
-        xf,
-    );
+    // 5. Tapered plush forelimbs melting seamlessly from chest torso
+    draw_main_forepaws(pixmap, layout, kb_rect, pointer_anchor, &pressed_slots, xf);
 
-    // 6. Optional speech bubble above head
+    // 6. Optional speech bubble above crown
     if let Some(bubble) = &pet.active_bubble {
         draw_speech_bubble(
             pixmap,
             text_engine,
             bubble,
-            layout.cat_cx,
-            (layout.head_cy - 44.0).max(56.0),
-            &palette,
+            layout.head_center.0,
+            (layout.crown_pt.1 - 12.0).max(56.0),
+            palette,
             vp,
         );
     }
 
     // 7. Optional name tag or inline-chat composer bar
     if let Some(compose) = &main.inline_chat {
-        draw_inline_chat_overlay(pixmap, text_engine, compose, &palette, vp);
+        draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
     } else if let Some(label) = main
         .name_tag
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        draw_name_tag_pill(pixmap, text_engine, label, layout.cat_cx, &palette, vp);
+        draw_name_tag_pill(pixmap, text_engine, label, layout.cat_cx, palette, vp);
     }
 
-    // 8. Apply overall pet opacity uniformly across premultiplied pixels (zero internal overlap bleed)
     let opacity = if pet.opacity.is_finite() {
         pet.opacity.clamp(0.2, 1.0)
     } else {
@@ -1082,47 +1426,29 @@ fn draw_guest_scene(
     vp: &ViewportTransform,
 ) {
     let guest = &guest_scene.guest;
-    let palette = guest.palette();
+    let palette = &layout.palette;
     let xf = vp.skia_transform();
 
     // 1. Background stage prop under seated guest cat (Cushion / Scratcher)
-    draw_guest_under_prop(pixmap, &palette, layout.cat_cx, guest.prop, xf);
+    draw_guest_under_prop(pixmap, palette, layout.cat_cx, guest.prop, xf);
 
-    // 2. Swaying tail behind torso
-    draw_tail(pixmap, &palette, layout.tail_bezier, 0.0, xf);
+    // 2. Multi-mode cubic-Bezier tail behind torso
+    draw_tail(
+        pixmap,
+        palette,
+        layout.tail_bezier,
+        layout.pose.tail_yowl_amount,
+        xf,
+    );
 
-    // 3. Seated KuroCat body, ears, breed markings, collar & bell
-    draw_seated_cat_body(pixmap, &palette, layout.cat_cx, layout.head_cy, xf);
+    // 3. Continuous mochi head+torso silhouette, dynamic ears, breed markings & optional collar
+    draw_mochi_cat_body(pixmap, layout, xf);
 
     // 4. Expressive guest face
-    let blink_closed = blink_closure_from_phase(guest.blink_phase);
-    let expr = if guest.chat_bubble.is_some() {
-        PetExpression::Happy
-    } else {
-        PetExpression::Neutral
-    };
-    draw_cat_face(
-        pixmap,
-        &palette,
-        layout.cat_cx,
-        layout.head_cy,
-        blink_closed,
-        expr,
-        [0.5, 0.5],
-        0.0,
-        0.0,
-        xf,
-    );
+    draw_cat_face(pixmap, layout, xf);
 
-    // 5. Foreground companion prop (Keyboard / Book / Cafe) & guest forepaws
-    draw_guest_foreground_prop_and_paws(
-        pixmap,
-        &palette,
-        layout,
-        guest,
-        guest_scene.white_keyboard,
-        xf,
-    );
+    // 5. Foreground companion prop (Keyboard / Book / Cafe) & tapered plush forelimbs
+    draw_guest_foreground_prop_and_paws(pixmap, layout, guest, guest_scene.white_keyboard, xf);
 
     // 6. Local-only Guest Typing Feedback badge (#vg-typing-badge style)
     let badge_alpha = guest.typing_badge_alpha();
@@ -1142,23 +1468,23 @@ fn draw_guest_scene(
             pixmap,
             text_engine,
             bubble,
-            layout.cat_cx,
-            (layout.head_cy - 44.0).max(56.0),
-            &palette,
+            layout.head_center.0,
+            (layout.crown_pt.1 - 12.0).max(56.0),
+            palette,
             vp,
         );
     }
 
     // 8. Optional inline-chat composer or friend nickname pill
     if let Some(compose) = &guest_scene.inline_chat {
-        draw_inline_chat_overlay(pixmap, text_engine, compose, &palette, vp);
+        draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
     } else if guest_scene.show_name_tag && !guest.nick.trim().is_empty() {
         draw_name_tag_pill(
             pixmap,
             text_engine,
             guest.nick.trim(),
             layout.cat_cx,
-            &palette,
+            palette,
             vp,
         );
     }
@@ -1184,14 +1510,14 @@ fn apply_premultiplied_opacity(pixmap: &mut Pixmap, opacity: f32) {
 }
 
 // ---------------------------------------------------------------------------
-// Tail & Reaction Wag
+// Multi-Mode Cubic-Bezier Tail
 // ---------------------------------------------------------------------------
 
 fn draw_tail(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
     pts: [(f32, f32); 4],
-    tail_wag_u: f32,
+    tail_yowl_u: f32,
     xf: Transform,
 ) {
     let mut pb = PathBuilder::new();
@@ -1206,43 +1532,46 @@ fn draw_tail(
         _ => palette.fur_primary,
     };
 
+    let bristle = 1.0 + tail_yowl_u * 0.22;
     stroke_path(
         pixmap,
         &tail_path,
         palette.outline,
-        15.8,
+        15.6 * bristle,
         LineCap::Round,
         xf,
     );
-    stroke_path(pixmap, &tail_path, tail_fur, 11.4, LineCap::Round, xf);
+    stroke_path(
+        pixmap,
+        &tail_path,
+        tail_fur,
+        11.4 * bristle,
+        LineCap::Round,
+        xf,
+    );
 
-    // Breed-specific tail markings (Tabby rings / Calico patches)
     match palette.pattern {
         BreedPattern::Tabby => {
-            for &t in &[0.42_f32, 0.64, 0.84] {
+            for &t in &[0.40_f32, 0.62, 0.83] {
                 let c = eval_cubic(pts, t);
-                fill_ellipse(pixmap, c.0, c.1, 5.4, 3.3, palette.fur_secondary, xf);
+                fill_ellipse(pixmap, c.0, c.1, 5.2, 3.3, palette.fur_secondary, xf);
             }
-            let tip = pts[3];
-            fill_circle(pixmap, tip.0, tip.1, 5.5, palette.fur_secondary, xf);
+            fill_circle(pixmap, pts[3].0, pts[3].1, 5.5, palette.fur_secondary, xf);
         }
         BreedPattern::Calico => {
             let mid = eval_cubic(pts, 0.56);
             fill_circle(pixmap, mid.0, mid.1, 5.6, palette.fur_secondary, xf);
-            let tip = pts[3];
-            fill_circle(pixmap, tip.0, tip.1, 5.6, palette.fur_patch_alt, xf);
+            fill_circle(pixmap, pts[3].0, pts[3].1, 5.6, palette.fur_patch_alt, xf);
         }
         BreedPattern::Tuxedo => {
-            let tip = pts[3];
-            fill_circle(pixmap, tip.0, tip.1, 4.6, palette.belly_muzzle, xf);
+            fill_circle(pixmap, pts[3].0, pts[3].1, 4.6, palette.belly_muzzle, xf);
         }
         _ => {}
     }
 
-    // Tail-poke reaction wag marks near tip
-    if tail_wag_u > 0.08 {
+    if tail_yowl_u > 0.08 {
         let tip = pts[3];
-        let alpha = (tail_wag_u * 235.0).round() as u8;
+        let alpha = (tail_yowl_u * 235.0).round() as u8;
         let spark_col = with_alpha(palette.collar_accent, alpha);
         for &(ox, oy, dx, dy) in &[
             (8.0_f32, -10.0_f32, 5.0_f32, -5.0_f32),
@@ -1262,31 +1591,30 @@ fn draw_tail(
 }
 
 // ---------------------------------------------------------------------------
-// Seated Cat Silhouette, Ears, Breed Markings & Collar
+// Continuous Mochi Head+Torso Silhouette (`BODY_SLICES`), Dynamic Ears,
+// Parametric 8-Breed Coat Markings & Local `collarColor`
 // ---------------------------------------------------------------------------
 
-fn draw_seated_cat_body(
-    pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    cx: f32,
-    head_cy: f32,
-    xf: Transform,
-) {
-    // 1. Grounded hind paws peeking out at seated base
+fn draw_mochi_cat_body(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
+    let palette = &layout.palette;
+    let pose = &layout.pose;
+
+    // 1. Rounded grounded / scruff-dangling hind paws peeking at seated base
     let hind_paw_color = match palette.pattern {
         BreedPattern::Tuxedo => palette.belly_muzzle,
         BreedPattern::Siamese => palette.fur_secondary,
         _ => palette.fur_primary,
     };
-    for &sign in &[-1.0_f32, 1.0] {
-        let fx = cx + sign * 36.0;
-        let fy = 219.0;
+    let sc = pose.scruff_amount.clamp(0.0, 1.0);
+    let foot_rx = 14.2 * (1.0 - sc * 0.12);
+    let foot_ry = 9.6 * (1.0 + sc * 0.22);
+    for &(fx, fy) in &layout.hind_paws {
         fill_and_stroke_ellipse(
             pixmap,
             fx,
             fy,
-            14.5,
-            9.8,
+            foot_rx,
+            foot_ry,
             hind_paw_color,
             palette.outline,
             2.1,
@@ -1294,13 +1622,16 @@ fn draw_seated_cat_body(
         );
     }
 
-    // 2. Plump chubby seated torso
-    if let Some(torso_path) = build_torso_path(cx) {
-        fill_path(pixmap, &torso_path, palette.fur_primary, xf);
-        draw_torso_breed_markings(pixmap, palette, cx, xf);
+    // 2. Dynamic cat ears (drawn just behind crown so ear bases melt seamlessly into head fur)
+    draw_dynamic_ears(pixmap, layout, xf);
+
+    // 3. Continuous seamless mochi head+torso spline (`BODY_SLICES` — zero neck seam!)
+    if let Some(mochi_path) = build_continuous_mochi_path(layout) {
+        fill_path(pixmap, &mochi_path, palette.fur_primary, xf);
+        draw_parametric_coat_markings(pixmap, layout, xf);
         stroke_path(
             pixmap,
-            &torso_path,
+            &mochi_path,
             palette.outline,
             2.3,
             LineCap::Round,
@@ -1308,64 +1639,58 @@ fn draw_seated_cat_body(
         );
     }
 
-    // 3. Signature collar & golden bell at neck seam
-    draw_collar_and_bell(pixmap, palette, cx, head_cy + 33.5, xf);
-
-    // 4. Cat ears (drawn behind upper head crown so ear bases blend seamlessly, then outlined)
-    draw_cat_ears(pixmap, palette, cx, head_cy, xf);
-
-    // 5. Chubby rounded cat head & breed facial markings
-    if let Some(head_path) = build_head_path(cx, head_cy) {
-        fill_path(pixmap, &head_path, palette.fur_primary, xf);
-        draw_head_breed_markings(pixmap, palette, cx, head_cy, xf);
-        stroke_path(pixmap, &head_path, palette.outline, 2.3, LineCap::Round, xf);
+    // 4. Optional local `collarColor` strap & swinging golden bell
+    if let Some((strap_fill, strap_edge)) = layout.collar_color.strap_colors() {
+        draw_collar_and_bell(pixmap, layout, strap_fill, strap_edge, xf);
     }
 }
 
-fn build_torso_path(cx: f32) -> Option<Path> {
+fn build_continuous_mochi_path(layout: &SceneLayout) -> Option<Path> {
+    let (sin_h, cos_h) = layout.pose.head_tilt.sin_cos();
+    let l0 = layout.left_pts[0];
+    let r0 = layout.right_pts[0];
+    let crown_left = (
+        l0.0 + 10.5 * cos_h + 4.5 * sin_h,
+        l0.1 + 10.5 * sin_h - 4.5 * cos_h,
+    );
+    let crown_right = (
+        r0.0 - 10.5 * cos_h + 4.5 * sin_h,
+        r0.1 - 10.5 * sin_h - 4.5 * cos_h,
+    );
+
     let mut pb = PathBuilder::new();
-    pb.move_to(cx - 34.0, 144.0);
-    pb.cubic_to(cx - 50.0, 162.0, cx - 56.0, 194.0, cx - 44.0, 218.0);
-    pb.cubic_to(cx - 24.0, 226.0, cx + 24.0, 226.0, cx + 44.0, 218.0);
-    pb.cubic_to(cx + 56.0, 194.0, cx + 50.0, 162.0, cx + 34.0, 144.0);
+    pb.move_to(crown_left.0, crown_left.1);
+    pb.quad_to(
+        layout.crown_pt.0,
+        layout.crown_pt.1 - 1.8,
+        crown_right.0,
+        crown_right.1,
+    );
+    pb.line_to(r0.0, r0.1);
+
+    for i in 0..10 {
+        let p0 = layout.right_pts[i];
+        let p1 = layout.right_pts[i + 1];
+        pb.quad_to(p0.0, p0.1, (p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
+    }
+    let last_r = layout.right_pts[10];
+    let last_l = layout.left_pts[10];
+    pb.line_to(last_r.0, last_r.1);
+    pb.quad_to(layout.base_pt.0, layout.base_pt.1 + 4.5, last_l.0, last_l.1);
+
+    for i in (1..=10).rev() {
+        let p0 = layout.left_pts[i];
+        let p1 = layout.left_pts[i - 1];
+        pb.quad_to(p0.0, p0.1, (p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
+    }
+    pb.line_to(l0.0, l0.1);
     pb.close();
     pb.finish()
 }
 
-fn build_head_path(cx: f32, cy: f32) -> Option<Path> {
-    // Classic mochi-cheek cat head (slightly wider & softer at lower cheeks)
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx, cy - 35.0);
-    pb.cubic_to(
-        cx + 31.0,
-        cy - 35.0,
-        cx + 47.5,
-        cy - 15.0,
-        cx + 47.5,
-        cy + 5.0,
-    );
-    pb.cubic_to(cx + 47.5, cy + 25.5, cx + 28.0, cy + 36.0, cx, cy + 36.0);
-    pb.cubic_to(
-        cx - 28.0,
-        cy + 36.0,
-        cx - 47.5,
-        cy + 25.5,
-        cx - 47.5,
-        cy + 5.0,
-    );
-    pb.cubic_to(cx - 47.5, cy - 15.0, cx - 31.0, cy - 35.0, cx, cy - 35.0);
-    pb.close();
-    pb.finish()
-}
-
-fn draw_cat_ears(
-    pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    cx: f32,
-    head_cy: f32,
-    xf: Transform,
-) {
-    for (idx, &sign) in [-1.0_f32, 1.0].iter().enumerate() {
+fn draw_dynamic_ears(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
+    let palette = &layout.palette;
+    for (idx, ear) in layout.ears.iter().enumerate() {
         let ear_fur = match palette.pattern {
             BreedPattern::Bicolor | BreedPattern::Siamese => palette.fur_secondary,
             BreedPattern::Calico => {
@@ -1378,24 +1703,19 @@ fn draw_cat_ears(
             _ => palette.fur_primary,
         };
 
+        let c1 = (
+            ear.base_outer.0 + (ear.tip.0 - ear.base_outer.0) * 0.65 + ear.side_sign * 3.5,
+            ear.base_outer.1 + (ear.tip.1 - ear.base_outer.1) * 0.65,
+        );
+        let c2 = (
+            ear.base_inner.0 + (ear.tip.0 - ear.base_inner.0) * 0.65 - ear.side_sign * 2.5,
+            ear.base_inner.1 + (ear.tip.1 - ear.base_inner.1) * 0.65,
+        );
+
         let mut outer = PathBuilder::new();
-        outer.move_to(cx + sign * 42.0, head_cy - 11.0);
-        outer.cubic_to(
-            cx + sign * 45.0,
-            head_cy - 28.0,
-            cx + sign * 41.0,
-            head_cy - 48.0,
-            cx + sign * 34.0,
-            head_cy - 50.0,
-        );
-        outer.cubic_to(
-            cx + sign * 25.0,
-            head_cy - 51.0,
-            cx + sign * 14.0,
-            head_cy - 37.0,
-            cx + sign * 10.0,
-            head_cy - 28.0,
-        );
+        outer.move_to(ear.base_outer.0, ear.base_outer.1);
+        outer.quad_to(c1.0, c1.1, ear.tip.0, ear.tip.1);
+        outer.quad_to(c2.0, c2.1, ear.base_inner.0, ear.base_inner.1);
         outer.close();
 
         if let Some(outer_path) = outer.finish() {
@@ -1410,20 +1730,19 @@ fn draw_cat_ears(
             );
         }
 
-        // Soft inner ear pinna
         let mut inner = PathBuilder::new();
-        inner.move_to(cx + sign * 36.5, head_cy - 16.0);
+        inner.move_to(ear.inner_outer.0, ear.inner_outer.1);
         inner.quad_to(
-            cx + sign * 37.0,
-            head_cy - 38.0,
-            cx + sign * 32.5,
-            head_cy - 41.5,
+            (ear.inner_outer.0 + ear.inner_tip.0) * 0.5 + ear.side_sign * 1.6,
+            (ear.inner_outer.1 + ear.inner_tip.1) * 0.5,
+            ear.inner_tip.0,
+            ear.inner_tip.1,
         );
         inner.quad_to(
-            cx + sign * 22.0,
-            head_cy - 35.0,
-            cx + sign * 17.5,
-            head_cy - 26.5,
+            (ear.inner_tip.0 + ear.inner_base.0) * 0.5,
+            (ear.inner_tip.1 + ear.inner_base.1) * 0.5,
+            ear.inner_base.0,
+            ear.inner_base.1,
         );
         inner.close();
         if let Some(inner_path) = inner.finish() {
@@ -1432,25 +1751,167 @@ fn draw_cat_ears(
     }
 }
 
-fn draw_torso_breed_markings(pixmap: &mut Pixmap, palette: &BreedPalette, cx: f32, xf: Transform) {
+fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
+    let palette = &layout.palette;
+    let pose = &layout.pose;
+    let belly_sp = pose.spine_point_in(
+        0.72,
+        layout.cat_cx,
+        CANONICAL_CAT_TOP_Y,
+        CANONICAL_CAT_HEIGHT,
+    );
+    let chest_sp = pose.spine_point_in(
+        0.54,
+        layout.cat_cx,
+        CANONICAL_CAT_TOP_Y,
+        CANONICAL_CAT_HEIGHT,
+    );
+    let swell = pose.belly_swell * (1.0 + pose.squash * 0.06);
+    let muzzle_pt = layout.face_pt(0.0, 16.0);
+    let crown_sheen = layout.head_pt(0.0, -19.0);
+
     match palette.pattern {
         BreedPattern::Solid => {
-            fill_ellipse(pixmap, cx, 184.0, 23.0, 26.0, palette.belly_muzzle, xf);
+            fill_ellipse(
+                pixmap,
+                crown_sheen.0,
+                crown_sheen.1,
+                16.5,
+                5.0,
+                with_alpha(palette.fur_secondary, 175),
+                xf,
+            );
+            fill_ellipse(
+                pixmap,
+                muzzle_pt.0,
+                muzzle_pt.1,
+                15.5,
+                10.5,
+                palette.belly_muzzle,
+                xf,
+            );
+            fill_ellipse(
+                pixmap,
+                belly_sp.0,
+                belly_sp.1 + 2.0,
+                22.5 * swell,
+                26.5,
+                palette.belly_muzzle,
+                xf,
+            );
         }
         BreedPattern::Bicolor => {
-            fill_ellipse(pixmap, cx, 185.0, 28.0, 29.0, palette.belly_muzzle, xf);
+            // Ragdoll inverted-V bicolor mask following deformed temple/cheek slices
+            for &(sign, side_pts) in &[(-1.0_f32, &layout.left_pts), (1.0, &layout.right_pts)] {
+                let top_anchor = layout.head_pt(sign * 2.5, -23.0);
+                let inner_eye = layout.face_pt(sign * 10.5, -3.5);
+                let cheek_mid = side_pts[2];
+                let mut patch = PathBuilder::new();
+                patch.move_to(top_anchor.0, top_anchor.1);
+                patch.quad_to(side_pts[0].0, side_pts[0].1, side_pts[1].0, side_pts[1].1);
+                patch.quad_to(
+                    cheek_mid.0,
+                    cheek_mid.1,
+                    (cheek_mid.0 + inner_eye.0) * 0.5,
+                    cheek_mid.1 + 3.0,
+                );
+                patch.quad_to(inner_eye.0, inner_eye.1, top_anchor.0, top_anchor.1);
+                patch.close();
+                if let Some(p) = patch.finish() {
+                    fill_path(pixmap, &p, palette.fur_secondary, xf);
+                }
+            }
+            fill_ellipse(
+                pixmap,
+                muzzle_pt.0,
+                muzzle_pt.1,
+                18.0,
+                12.0,
+                palette.belly_muzzle,
+                xf,
+            );
+            fill_ellipse(
+                pixmap,
+                belly_sp.0,
+                belly_sp.1 + 1.0,
+                27.5 * swell,
+                30.0,
+                palette.belly_muzzle,
+                xf,
+            );
         }
         BreedPattern::Tabby => {
-            fill_ellipse(pixmap, cx, 187.0, 24.0, 27.0, palette.belly_muzzle, xf);
-            // Side tiger stripes
+            fill_ellipse(
+                pixmap,
+                muzzle_pt.0,
+                muzzle_pt.1 + 0.5,
+                18.5,
+                11.5,
+                palette.belly_muzzle,
+                xf,
+            );
+            fill_ellipse(
+                pixmap,
+                belly_sp.0,
+                belly_sp.1 + 2.0,
+                23.5 * swell,
+                27.5,
+                palette.belly_muzzle,
+                xf,
+            );
+            // Forehead tabby "M" stripes rotating with head_tilt + parallax
+            for &(ox, top_y, bot_y, w) in &[
+                (0.0_f32, -23.0_f32, -10.5_f32, 3.0_f32),
+                (-8.8, -21.5, -11.5, 2.6),
+                (8.8, -21.5, -11.5, 2.6),
+            ] {
+                draw_line(
+                    pixmap,
+                    layout.face_pt(ox * 0.85, top_y),
+                    layout.face_pt(ox * 0.65, bot_y),
+                    palette.fur_secondary,
+                    w,
+                    xf,
+                );
+            }
+            // Cheek tiger stripes
             for &sign in &[-1.0_f32, 1.0] {
-                for &(dy, w) in &[(168.0_f32, 11.0_f32), (182.0, 13.0), (196.0, 11.0)] {
+                draw_line(
+                    pixmap,
+                    layout.face_pt(sign * 30.0, 4.0),
+                    layout.face_pt(sign * 39.0, 2.0),
+                    palette.fur_secondary,
+                    2.3,
+                    xf,
+                );
+                draw_line(
+                    pixmap,
+                    layout.face_pt(sign * 29.0, 9.5),
+                    layout.face_pt(sign * 38.0, 10.2),
+                    palette.fur_secondary,
+                    2.3,
+                    xf,
+                );
+            }
+            // Deformable spine-anchored flank stripes
+            for &(t_row, half_off, w) in &[
+                (0.60_f32, 34.0_f32, 10.0_f32),
+                (0.70, 37.0, 11.5),
+                (0.80, 36.5, 10.0),
+            ] {
+                let sp = pose.spine_point_in(
+                    t_row,
+                    layout.cat_cx,
+                    CANONICAL_CAT_TOP_Y,
+                    CANONICAL_CAT_HEIGHT,
+                );
+                for &sign in &[-1.0_f32, 1.0] {
                     fill_ellipse(
                         pixmap,
-                        cx + sign * 39.0,
-                        dy,
+                        sp.0 + sign * half_off * swell,
+                        sp.1,
                         w,
-                        3.2,
+                        3.1,
                         palette.fur_secondary,
                         xf,
                     );
@@ -1458,297 +1919,271 @@ fn draw_torso_breed_markings(pixmap: &mut Pixmap, palette: &BreedPalette, cx: f3
             }
         }
         BreedPattern::Calico => {
-            // Asymmetric calico body patches (ginger right hip + charcoal left shoulder)
+            // Ginger left-temple patch + dark charcoal right-temple patch
+            let lp = layout.head_pt(-19.0, -10.5);
+            let rp = layout.head_pt(19.5, -10.0);
+            fill_ellipse(pixmap, lp.0, lp.1, 14.8, 11.5, palette.fur_secondary, xf);
+            fill_ellipse(pixmap, rp.0, rp.1, 14.2, 12.0, palette.fur_patch_alt, xf);
+
+            // Spine-anchored asymmetric torso patches
+            let sh_sp = pose.spine_point_in(
+                0.60,
+                layout.cat_cx,
+                CANONICAL_CAT_TOP_Y,
+                CANONICAL_CAT_HEIGHT,
+            );
+            let hip_sp = pose.spine_point_in(
+                0.78,
+                layout.cat_cx,
+                CANONICAL_CAT_TOP_Y,
+                CANONICAL_CAT_HEIGHT,
+            );
             fill_ellipse(
                 pixmap,
-                cx - 33.0,
-                173.0,
-                15.0,
-                18.0,
+                sh_sp.0 - 27.0 * swell,
+                sh_sp.1,
+                13.8 * swell,
+                17.0,
                 palette.fur_patch_alt,
                 xf,
             );
             fill_ellipse(
                 pixmap,
-                cx + 31.0,
-                192.0,
-                17.0,
-                19.0,
+                hip_sp.0 + 28.5 * swell,
+                hip_sp.1,
+                15.5 * swell,
+                18.0,
                 palette.fur_secondary,
                 xf,
             );
         }
         BreedPattern::Tuxedo => {
-            // Crisp white tuxedo dress-shirt chest bib
+            // Crisp white inverted-V muzzle blaze + tuxedo dress-shirt chest bib
+            let top = layout.face_pt(0.0, 1.0);
+            let br = layout.face_pt(17.5, 25.0);
+            let bot = layout.face_pt(0.0, 29.0);
+            let bl = layout.face_pt(-17.5, 25.0);
+            let mut blaze = PathBuilder::new();
+            blaze.move_to(top.0, top.1);
+            blaze.quad_to(br.0 + 3.0, (top.1 + br.1) * 0.5, br.0, br.1);
+            blaze.quad_to(bot.0, bot.1, bl.0, bl.1);
+            blaze.quad_to(bl.0 - 3.0, (top.1 + bl.1) * 0.5, top.0, top.1);
+            blaze.close();
+            if let Some(p) = blaze.finish() {
+                fill_path(pixmap, &p, palette.belly_muzzle, xf);
+            }
+
             let mut bib = PathBuilder::new();
-            bib.move_to(cx - 21.0, 148.0);
-            bib.quad_to(cx, 153.0, cx + 21.0, 148.0);
-            bib.quad_to(cx + 26.0, 198.0, cx, 212.0);
-            bib.quad_to(cx - 26.0, 198.0, cx - 21.0, 148.0);
+            let bw = 20.5 * swell;
+            bib.move_to(chest_sp.0 - bw, chest_sp.1 - 4.0);
+            bib.quad_to(
+                chest_sp.0,
+                chest_sp.1 + 2.0,
+                chest_sp.0 + bw,
+                chest_sp.1 - 4.0,
+            );
+            bib.quad_to(
+                belly_sp.0 + bw * 1.22,
+                belly_sp.1 + 14.0,
+                belly_sp.0,
+                belly_sp.1 + 31.0,
+            );
+            bib.quad_to(
+                belly_sp.0 - bw * 1.22,
+                belly_sp.1 + 14.0,
+                chest_sp.0 - bw,
+                chest_sp.1 - 4.0,
+            );
             bib.close();
             if let Some(p) = bib.finish() {
                 fill_path(pixmap, &p, palette.belly_muzzle, xf);
             }
         }
         BreedPattern::Siamese => {
-            fill_ellipse(pixmap, cx, 186.0, 27.0, 26.0, palette.belly_muzzle, xf);
-        }
-    }
-}
-
-fn draw_head_breed_markings(
-    pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    cx: f32,
-    cy: f32,
-    xf: Transform,
-) {
-    match palette.pattern {
-        BreedPattern::Solid => {
-            // Subtle crown sheen & soft muzzle highlight
+            // Soft Siamese seal-point facial mask + warm fawn belly highlight
+            let mask_c = layout.face_pt(0.0, 5.5);
             fill_ellipse(
                 pixmap,
-                cx,
-                cy - 23.0,
-                18.0,
-                5.5,
-                with_alpha(palette.fur_secondary, 170),
-                xf,
-            );
-            fill_ellipse(pixmap, cx, cy + 16.5, 16.0, 11.0, palette.belly_muzzle, xf);
-        }
-        BreedPattern::Bicolor => {
-            // Ragdoll inverted-V bicolor mask over upper temples/cheeks leaving cream center blaze
-            for &sign in &[-1.0_f32, 1.0] {
-                let mut patch = PathBuilder::new();
-                patch.move_to(cx + sign * 3.0, cy - 34.0);
-                patch.cubic_to(
-                    cx + sign * 29.0,
-                    cy - 34.0,
-                    cx + sign * 46.0,
-                    cy - 14.0,
-                    cx + sign * 44.0,
-                    cy + 8.0,
-                );
-                patch.quad_to(cx + sign * 24.0, cy + 14.0, cx + sign * 11.0, cy - 4.0);
-                patch.quad_to(cx + sign * 4.0, cy - 17.0, cx + sign * 3.0, cy - 34.0);
-                patch.close();
-                if let Some(p) = patch.finish() {
-                    fill_path(pixmap, &p, palette.fur_secondary, xf);
-                }
-            }
-            fill_ellipse(pixmap, cx, cy + 16.0, 18.5, 12.5, palette.belly_muzzle, xf);
-        }
-        BreedPattern::Tabby => {
-            // Warm cream muzzle + classic 3 forehead tabby "M" stripes + cheek stripes
-            fill_ellipse(pixmap, cx, cy + 17.0, 19.0, 12.0, palette.belly_muzzle, xf);
-            for &(ox, top_y, bot_y, w) in &[
-                (0.0_f32, cy - 31.0, cy - 15.0, 3.2_f32),
-                (-9.5, cy - 29.0, cy - 16.0, 2.8),
-                (9.5, cy - 29.0, cy - 16.0, 2.8),
-            ] {
-                draw_line(
-                    pixmap,
-                    (cx + ox, top_y),
-                    (cx + ox * 0.72, bot_y),
-                    palette.fur_secondary,
-                    w,
-                    xf,
-                );
-            }
-            for &sign in &[-1.0_f32, 1.0] {
-                draw_line(
-                    pixmap,
-                    (cx + sign * 34.0, cy + 4.0),
-                    (cx + sign * 43.0, cy + 2.0),
-                    palette.fur_secondary,
-                    2.4,
-                    xf,
-                );
-                draw_line(
-                    pixmap,
-                    (cx + sign * 33.0, cy + 10.0),
-                    (cx + sign * 42.0, cy + 10.5),
-                    palette.fur_secondary,
-                    2.4,
-                    xf,
-                );
-            }
-        }
-        BreedPattern::Calico => {
-            // Ginger forehead/left-temple patch + dark charcoal right-temple patch
-            fill_ellipse(
-                pixmap,
-                cx - 25.0,
-                cy - 18.0,
-                19.0,
-                14.5,
+                mask_c.0,
+                mask_c.1,
+                30.5,
+                19.5,
                 palette.fur_secondary,
                 xf,
             );
             fill_ellipse(
                 pixmap,
-                cx + 26.0,
-                cy - 17.0,
-                18.0,
-                15.0,
-                palette.fur_patch_alt,
+                belly_sp.0,
+                belly_sp.1 + 2.0,
+                25.5 * swell,
+                26.0,
+                palette.belly_muzzle,
                 xf,
             );
-        }
-        BreedPattern::Tuxedo => {
-            // Crisp white muzzle/blaze triangle
-            let mut blaze = PathBuilder::new();
-            blaze.move_to(cx, cy + 1.0);
-            blaze.quad_to(cx + 22.0, cy + 18.0, cx + 18.0, cy + 33.0);
-            blaze.quad_to(cx, cy + 36.0, cx - 18.0, cy + 33.0);
-            blaze.quad_to(cx - 22.0, cy + 18.0, cx, cy + 1.0);
-            blaze.close();
-            if let Some(p) = blaze.finish() {
-                fill_path(pixmap, &p, palette.belly_muzzle, xf);
-            }
-        }
-        BreedPattern::Siamese => {
-            // Classic Siamese seal-point oval mask across eyes & nose
-            fill_ellipse(pixmap, cx, cy + 5.0, 32.0, 21.0, palette.fur_secondary, xf);
         }
     }
 }
 
 fn draw_collar_and_bell(
     pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    cx: f32,
-    y: f32,
+    layout: &SceneLayout,
+    strap_fill: Rgba,
+    strap_edge: Rgba,
     xf: Transform,
 ) {
+    // Neck slice index 3 corresponds to t = 0.38
+    let nl = layout.left_pts[3];
+    let nr = layout.right_pts[3];
+    let mid_x = (nl.0 + nr.0) * 0.5;
+    let mid_y = (nl.1 + nr.1) * 0.5 + 4.5;
+
     let mut strap = PathBuilder::new();
-    strap.move_to(cx - 29.0, y - 2.0);
-    strap.quad_to(cx, y + 6.5, cx + 29.0, y - 2.0);
+    strap.move_to(nl.0 + 3.5, nl.1 + 1.0);
+    strap.quad_to(mid_x, mid_y + 4.5, nr.0 - 3.5, nr.1 + 1.0);
     if let Some(p) = strap.finish() {
-        stroke_path(pixmap, &p, palette.outline, 6.8, LineCap::Round, xf);
-        stroke_path(pixmap, &p, palette.collar_accent, 4.4, LineCap::Round, xf);
+        stroke_path(pixmap, &p, strap_edge, 6.8, LineCap::Round, xf);
+        stroke_path(pixmap, &p, strap_fill, 4.4, LineCap::Round, xf);
     }
 
-    // Tiny golden bell
-    let bell_y = y + 4.8;
+    let bell_sway =
+        (layout.pose.scruff_swing * 2.5 + layout.pose.typing_sway * 1.6).clamp(-4.5, 4.5);
+    let bell_x = mid_x + bell_sway;
+    let bell_y = mid_y + 4.6;
     fill_and_stroke_circle(
         pixmap,
-        cx,
+        bell_x,
         bell_y,
-        5.2,
+        5.0,
         [0xFF, 0xD8, 0x59, 0xFF],
-        palette.outline,
+        strap_edge,
         1.5,
         xf,
     );
-    fill_circle(pixmap, cx, bell_y + 1.4, 1.4, palette.outline, xf);
+    fill_circle(pixmap, bell_x, bell_y + 1.3, 1.3, strap_edge, xf);
 }
 
 // ---------------------------------------------------------------------------
-// Expressive Face (Eyes, Blush, Nose, Whiskers & Mouth)
+// Expressive Goofy-Cute Face (2.5D Parallax, Gaze, Dizzy Spirals, 5-Zone FX)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn draw_cat_face(
-    pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    cx: f32,
-    head_cy: f32,
-    blink_closed: f32,
-    expression: PetExpression,
-    cursor_pos: [f32; 2],
-    nose_boop_u: f32,
-    tail_wag_u: f32,
-    xf: Transform,
-) {
-    let eye_y = head_cy + 0.5;
-    let blush_alpha =
-        if matches!(expression, PetExpression::Happy | PetExpression::Love) || nose_boop_u > 0.05 {
-            122_u8
-        } else {
-            80_u8
-        };
+fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
+    let palette = &layout.palette;
+    let pose = &layout.pose;
 
-    // Rosy blush cheeks
+    let happy_blush = matches!(pose.expression, PetExpression::Happy | PetExpression::Love)
+        || pose.boop_sneeze_amount > 0.05
+        || pose.chin_scratch_amount > 0.10
+        || pose.head_pet_amount > 0.10;
+    let blush_alpha = if happy_blush { 132_u8 } else { 78_u8 };
+
+    // Rosy mochi blush cheeks
     for &sign in &[-1.0_f32, 1.0] {
+        let bp = layout.face_pt(sign * 29.5, 13.0);
         fill_ellipse(
             pixmap,
-            cx + sign * 31.5,
-            head_cy + 13.0,
-            8.5,
-            4.8,
+            bp.0,
+            bp.1,
+            8.2,
+            4.6,
             [0xFF, 0x82, 0xA4, blush_alpha],
             xf,
         );
     }
 
-    // Gaze offset from smoothed cursor position
-    let gaze_x = (cursor_pos[0].clamp(0.0, 1.0) - 0.5) * 4.4;
-    let gaze_y = (cursor_pos[1].clamp(0.0, 1.0) - 0.5) * 2.8;
+    // Spring-smoothed gaze (+ cross-eyed convergence during first half of nose-boop!)
+    let base_gaze_x = pose.eye_gaze[0] * 2.8;
+    let base_gaze_y = pose.eye_gaze[1] * 1.9;
 
-    // Left & right eyes
     for (idx, &sign) in [-1.0_f32, 1.0].iter().enumerate() {
-        let ex = cx + sign * 20.5;
-        let is_right_eye = idx == 1;
-        draw_single_eye(
-            pixmap,
-            palette,
-            ex,
-            eye_y,
-            sign,
-            is_right_eye,
-            blink_closed,
-            expression,
-            (gaze_x, gaze_y),
-            xf,
-        );
+        let eye_center = layout.face_pt(sign * 19.5, 0.5);
+        let cross_inward = if pose.boop_sneeze_amount > 0.45 {
+            -sign * 3.2 * ((pose.boop_sneeze_amount - 0.45) / 0.55)
+        } else {
+            0.0
+        };
+        let gaze = (base_gaze_x + cross_inward, base_gaze_y);
+        draw_single_eye(pixmap, palette, pose, eye_center, sign, idx == 1, gaze, xf);
     }
 
-    // Cozy floating sleep "z" when Sleepy
-    if expression == PetExpression::Sleepy {
-        let z_col = with_alpha(palette.collar_accent, 215);
-        draw_tiny_z(pixmap, cx + 38.0, head_cy - 22.0, 5.5, z_col, xf);
-        draw_tiny_z(pixmap, cx + 46.0, head_cy - 31.0, 7.5, z_col, xf);
-    }
-
-    // Nose (+ optional nose-boop ripple ring)
-    let nose_x = cx;
-    let nose_y = head_cy + 12.0;
-    if nose_boop_u > 0.05 {
-        let ring_r = 7.0 + (1.0 - nose_boop_u) * 9.0;
-        let ring_a = (nose_boop_u * 210.0).round() as u8;
+    // Nose (+ optional nose-boop ripple / sneeze puff) & expressive mouth
+    let nose_pt = layout.nose_center;
+    if pose.boop_sneeze_amount > 0.05 {
+        let ring_r = 6.8 + (1.0 - pose.boop_sneeze_amount) * 9.0;
+        let ring_a = (pose.boop_sneeze_amount * 215.0).round() as u8;
         stroke_circle(
             pixmap,
-            nose_x,
-            nose_y,
+            nose_pt.0,
+            nose_pt.1,
             ring_r,
             with_alpha([0xFF, 0x94, 0xB8, 0xFF], ring_a),
             1.8,
             xf,
         );
     }
-    draw_nose_and_mouth(pixmap, palette, nose_x, nose_y, expression, tail_wag_u, xf);
+    draw_nose_and_mouth(pixmap, layout, xf);
 
-    // Delicate cheek whiskers
+    // Delicate cheek whiskers rotating with head_tilt
     let whisker_col = with_alpha(palette.outline, 195);
     for &sign in &[-1.0_f32, 1.0] {
         draw_line(
             pixmap,
-            (cx + sign * 35.0, head_cy + 11.0),
-            (cx + sign * 50.0, head_cy + 8.5),
+            layout.face_pt(sign * 33.5, 11.0),
+            layout.face_pt(sign * 48.5, 8.5),
             whisker_col,
             1.4,
             xf,
         );
         draw_line(
             pixmap,
-            (cx + sign * 35.0, head_cy + 15.5),
-            (cx + sign * 49.5, head_cy + 17.5),
+            layout.face_pt(sign * 33.5, 15.5),
+            layout.face_pt(sign * 48.0, 17.5),
             whisker_col,
             1.4,
             xf,
         );
+    }
+
+    // Floating sleepy "zZ"
+    if pose.expression == PetExpression::Sleepy || pose.sleep_amount > 0.55 {
+        let z_col = with_alpha(palette.collar_accent, 215);
+        let z1 = layout.head_pt(36.0, -20.0);
+        let z2 = layout.head_pt(44.0, -29.0);
+        draw_tiny_z(pixmap, z1.0, z1.1, 5.5, z_col, xf);
+        draw_tiny_z(pixmap, z2.0, z2.1, 7.5, z_col, xf);
+    }
+
+    // Orbiting dizzy stars above crown when shaken dizzy!
+    if pose.dizzy_amount > 0.08 {
+        let star_a = (pose.dizzy_amount * 235.0).round() as u8;
+        let star_col = [0xFF, 0xD8, 0x4D, star_a];
+        let halo_c = layout.head_pt(0.0, -40.0);
+        stroke_ellipse(
+            pixmap,
+            halo_c.0,
+            halo_c.1,
+            24.0,
+            6.0,
+            with_alpha(star_col, star_a / 2),
+            1.2,
+            xf,
+        );
+        for k in 0..3 {
+            let ang = pose.dizzy_phase * 0.65 + (k as f32) * (TAU / 3.0);
+            let sx = halo_c.0 + ang.cos() * 24.0;
+            let sy = halo_c.1 + ang.sin() * 6.0;
+            fill_circle(pixmap, sx, sy, 2.8, star_col, xf);
+        }
+    }
+
+    // Chin-scratch floating mini hearts & head-pet happy sparkles
+    let heart_amt = pose.chin_scratch_amount.max(pose.head_pet_amount * 0.85);
+    if heart_amt > 0.10 {
+        let ha = (heart_amt * 230.0).round() as u8;
+        let rise = (1.0 - heart_amt) * 8.0;
+        for &sign in &[-1.0_f32, 1.0] {
+            let hp = layout.head_pt(sign * 41.0, -14.0 - rise);
+            draw_mini_heart(pixmap, hp.0, hp.1, 4.4, [0xFF, 0x74, 0xA6, ha], xf);
+        }
     }
 }
 
@@ -1756,43 +2191,36 @@ fn draw_cat_face(
 fn draw_single_eye(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
-    ex: f32,
-    ey: f32,
+    pose: &CatPose,
+    center: (f32, f32),
     side_sign: f32,
     is_right_eye: bool,
-    blink_closed: f32,
-    expression: PetExpression,
     gaze: (f32, f32),
     xf: Transform,
 ) {
+    let (ex, ey) = center;
     let arc_stroke = if is_dark_coat(palette.fur_primary) {
         palette.eyes
     } else {
         [0x23, 0x22, 0x28, 0xFF]
     };
 
-    // Happy / Wink upturned smiling arc
-    if expression == PetExpression::Happy || (expression == PetExpression::Wink && is_right_eye) {
-        let mut pb = PathBuilder::new();
-        pb.move_to(ex - 10.5, ey + 2.5);
-        pb.quad_to(ex, ey - 7.5, ex + 10.5, ey + 2.5);
-        if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.8, LineCap::Round, xf);
-        }
-        return;
-    }
+    let force_open = pose.dizzy_amount > 0.05 || pose.boop_sneeze_amount > 0.48;
 
-    // Squint (> <) chevrons
-    if expression == PetExpression::Squint {
+    // 1. Nose-boop sneeze phase (< 0.48 of boop timer) or explicit Squint (> < chevrons)
+    let is_sneeze_squint = pose.boop_sneeze_amount > 0.05
+        && pose.boop_sneeze_amount <= 0.48
+        && pose.dizzy_amount <= 0.05;
+    if !force_open && (pose.expression == PetExpression::Squint || is_sneeze_squint) {
         let mut pb = PathBuilder::new();
         if side_sign < 0.0 {
-            pb.move_to(ex - 9.0, ey - 4.5);
-            pb.line_to(ex + 7.5, ey + 0.5);
-            pb.line_to(ex - 9.0, ey + 5.5);
+            pb.move_to(ex - 8.8, ey - 4.4);
+            pb.line_to(ex + 7.2, ey + 0.5);
+            pb.line_to(ex - 8.8, ey + 5.2);
         } else {
-            pb.move_to(ex + 9.0, ey - 4.5);
-            pb.line_to(ex - 7.5, ey + 0.5);
-            pb.line_to(ex + 9.0, ey + 5.5);
+            pb.move_to(ex + 8.8, ey - 4.4);
+            pb.line_to(ex - 7.2, ey + 0.5);
+            pb.line_to(ex + 8.8, ey + 5.2);
         }
         if let Some(p) = pb.finish() {
             stroke_path(pixmap, &p, arc_stroke, 2.6, LineCap::Round, xf);
@@ -1800,119 +2228,152 @@ fn draw_single_eye(
         return;
     }
 
-    let effective_close = if expression == PetExpression::Sleepy {
-        blink_closed.max(0.66)
-    } else {
-        blink_closed
-    };
+    // 2. Joyful upturned happy arcs (Happy, Wink, Yawn, Chin Scratch, or Head Pet)
+    let happy_arc = pose.expression == PetExpression::Happy
+        || (pose.expression == PetExpression::Wink && is_right_eye)
+        || pose.yawn_amount > 0.45
+        || pose.chin_scratch_amount > 0.35
+        || pose.head_pet_amount > 0.35;
+    if !force_open && happy_arc {
+        let mut pb = PathBuilder::new();
+        pb.move_to(ex - 10.2, ey + 2.4);
+        pb.quad_to(ex, ey - 7.2, ex + 10.2, ey + 2.4);
+        if let Some(p) = pb.finish() {
+            stroke_path(pixmap, &p, arc_stroke, 2.8, LineCap::Round, xf);
+        }
+        return;
+    }
 
-    // Fully closed blink arc
+    // 3. Peaceful closed sleeping / blink arc
+    let effective_close = if force_open {
+        0.0
+    } else if pose.expression == PetExpression::Sleepy {
+        pose.eyelid_closure.max(0.66)
+    } else {
+        pose.eyelid_closure
+    };
     if effective_close >= 0.86 {
         let mut pb = PathBuilder::new();
-        pb.move_to(ex - 10.5, ey - 0.5);
-        pb.quad_to(ex, ey + 5.0, ex + 10.5, ey - 0.5);
+        pb.move_to(ex - 10.2, ey - 0.4);
+        pb.quad_to(ex, ey + 4.8, ex + 10.2, ey - 0.4);
         if let Some(p) = pb.finish() {
             stroke_path(pixmap, &p, arc_stroke, 2.7, LineCap::Round, xf);
         }
         return;
     }
 
-    let scale_mul = if expression == PetExpression::Surprised {
-        1.14
+    let wide_mul = if pose.expression == PetExpression::Surprised
+        || pose.tail_yowl_amount > 0.25
+        || pose.scruff_amount > 0.35
+        || pose.dizzy_amount > 0.1
+    {
+        1.12
     } else {
         1.0
     };
-    let rx = 11.4 * scale_mul;
-    let ry = (10.6 * scale_mul * (1.0 - effective_close * 0.82)).max(2.2);
+    let rx = 11.2 * wide_mul;
+    let ry = (10.4 * wide_mul * (1.0 - effective_close * 0.82)).max(2.2);
 
     // Outer dark eye socket rim + luminous breed iris
     fill_ellipse(
         pixmap,
         ex,
         ey,
-        rx + 1.4,
-        ry + 1.4,
+        rx + 1.35,
+        ry + 1.35,
         [0x15, 0x16, 0x1C, 0xFF],
         xf,
     );
     fill_ellipse(pixmap, ex, ey, rx, ry, palette.eyes, xf);
 
-    // Lower iris lighter crescent glow
+    // Lower iris crescent glow
     fill_ellipse(
         pixmap,
-        ex + gaze.0 * 0.4,
+        ex + gaze.0 * 0.35,
         ey + ry * 0.25,
         rx * 0.72,
-        ry * 0.52,
+        ry * 0.50,
         lighten_rgba(palette.eyes, 36),
         xf,
     );
 
-    // Pupil (contracted when Surprised)
-    let pupil_rx = if expression == PetExpression::Surprised {
-        3.4
+    // 4. Shake-to-dizzy spinning Archimedean spiral eyes!
+    if pose.dizzy_amount > 0.08 {
+        draw_dizzy_spiral(
+            pixmap,
+            ex,
+            ey,
+            rx * 0.84,
+            ry * 0.84,
+            side_sign,
+            pose.dizzy_phase,
+            pose.dizzy_amount,
+            xf,
+        );
+        return;
+    }
+
+    // 5. Dilated round vs contracted slit pupil
+    let dil = pose.pupil_dilation.clamp(0.5, 1.35);
+    let pupil_rx = if dil < 0.75 {
+        2.6 // sleek vertical slit / startled narrow pupil
     } else {
-        5.4
+        5.2 * dil
     };
-    let pupil_ry = (ry
-        * if expression == PetExpression::Surprised {
-            0.56
-        } else {
-            0.78
-        })
-    .max(1.8);
+    let pupil_ry = (ry * (0.68 + 0.10 * dil)).min(ry - 1.0).max(1.8);
     fill_ellipse(
         pixmap,
         ex + gaze.0,
         ey + gaze.1 * 0.7,
         pupil_rx,
         pupil_ry,
-        [0x12, 0x13, 0x18, 0xFF],
+        [0x11, 0x12, 0x17, 0xFF],
         xf,
     );
 
-    if expression == PetExpression::Love {
-        // Adorable pink heart highlight inside iris
+    if pose.expression == PetExpression::Love {
         draw_mini_heart(
             pixmap,
-            ex - 2.6 + gaze.0 * 0.4,
-            ey - 2.8 + gaze.1 * 0.4,
-            4.2,
+            ex - 2.5 + gaze.0 * 0.4,
+            ey - 2.6 + gaze.1 * 0.4,
+            4.1,
             [0xFF, 0x7A, 0xAA, 0xFF],
             xf,
         );
     } else {
-        // Crisp primary & secondary white specular catchlights
         fill_circle(
             pixmap,
-            ex - 3.6 + gaze.0 * 0.35,
+            ex - 3.5 + gaze.0 * 0.35,
             ey - ry * 0.32 + gaze.1 * 0.35,
-            2.7,
+            2.65,
             [0xFF, 0xFF, 0xFF, 0xFF],
             xf,
         );
         fill_circle(
             pixmap,
-            ex + 3.4 + gaze.0 * 0.35,
+            ex + 3.3 + gaze.0 * 0.35,
             ey + ry * 0.28 + gaze.1 * 0.35,
-            1.35,
+            1.3,
             [0xFF, 0xFF, 0xFF, 0xE8],
             xf,
         );
     }
 
-    // Angry slanted brow
-    if expression == PetExpression::Angry {
-        draw_line(
-            pixmap,
-            (ex - side_sign * 10.5, ey - ry + 2.0),
-            (ex + side_sign * 10.5, ey - ry - 4.0),
-            arc_stroke,
-            3.0,
-            xf,
-        );
-    } else if expression == PetExpression::Sleepy {
-        // Heavy droopy upper eyelid line
+    // Grumpy slanted upper eyelid wedge or heavy sleepy upper lid
+    if pose.expression == PetExpression::Angry || pose.tail_yowl_amount > 0.35 {
+        let mut lid = PathBuilder::new();
+        let inner = (ex - side_sign * (rx + 1.2), ey - ry * 0.15);
+        let outer = (ex + side_sign * (rx + 1.2), ey - ry * 0.82);
+        lid.move_to(inner.0, inner.1);
+        lid.line_to(outer.0, outer.1);
+        lid.line_to(outer.0, ey - ry - 2.0);
+        lid.line_to(inner.0, ey - ry - 2.0);
+        lid.close();
+        if let Some(p) = lid.finish() {
+            fill_path(pixmap, &p, palette.fur_primary, xf);
+        }
+        draw_line(pixmap, inner, outer, arc_stroke, 2.8, xf);
+    } else if pose.expression == PetExpression::Sleepy {
         draw_line(
             pixmap,
             (ex - rx, ey - ry * 0.45),
@@ -1924,31 +2385,80 @@ fn draw_single_eye(
     }
 }
 
-fn draw_nose_and_mouth(
+#[allow(clippy::too_many_arguments)]
+fn draw_dizzy_spiral(
     pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    nx: f32,
-    ny: f32,
-    expression: PetExpression,
-    tail_wag_u: f32,
+    cx: f32,
+    cy: f32,
+    max_rx: f32,
+    max_ry: f32,
+    side_sign: f32,
+    phase: f32,
+    amount: f32,
     xf: Transform,
 ) {
-    // Rounded inverted-triangle cat nose
+    const STEPS: usize = 36;
+    const MAX_THETA: f32 = 2.25 * TAU;
+
+    let mut pb = PathBuilder::new();
+    for i in 0..=STEPS {
+        let u = (i as f32) / (STEPS as f32);
+        let angle = side_sign * (u * MAX_THETA - phase);
+        let x = cx + angle.cos() * (u * max_rx);
+        let y = cy + angle.sin() * (u * max_ry);
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    let alpha = (amount.clamp(0.0, 1.0) * 245.0).round() as u8;
+    if let Some(p) = pb.finish() {
+        stroke_path(
+            pixmap,
+            &p,
+            [0x10, 0x12, 0x1A, alpha],
+            2.1,
+            LineCap::Round,
+            xf,
+        );
+    }
+    let glint_ang = phase * 0.45 * side_sign;
+    fill_circle(
+        pixmap,
+        cx + glint_ang.cos() * max_rx * 0.36,
+        cy + glint_ang.sin() * max_ry * 0.36,
+        1.7,
+        [0xFF, 0xFF, 0xFF, (alpha / 2).max(90)],
+        xf,
+    );
+}
+
+fn draw_nose_and_mouth(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
+    let palette = &layout.palette;
+    let pose = &layout.pose;
+    let (nx, ny) = layout.nose_center;
+
+    // Rounded inverted-triangle cat nose rotated with head
+    let nl = layout.face_pt(-4.2, 9.7);
+    let nt = layout.face_pt(0.0, 8.6);
+    let nr = layout.face_pt(4.2, 9.7);
+    let nb = layout.face_pt(0.0, 15.3);
     let mut nose = PathBuilder::new();
-    nose.move_to(nx - 4.3, ny - 2.3);
-    nose.quad_to(nx, ny - 3.5, nx + 4.3, ny - 2.3);
-    nose.quad_to(nx + 3.0, ny + 2.2, nx, ny + 3.4);
-    nose.quad_to(nx - 3.0, ny + 2.2, nx - 4.3, ny - 2.3);
+    nose.move_to(nl.0, nl.1);
+    nose.quad_to(nt.0, nt.1, nr.0, nr.1);
+    nose.quad_to((nr.0 + nb.0) * 0.5 + 1.0, (nr.1 + nb.1) * 0.5, nb.0, nb.1);
+    nose.quad_to((nl.0 + nb.0) * 0.5 - 1.0, (nl.1 + nb.1) * 0.5, nl.0, nl.1);
     nose.close();
     if let Some(p) = nose.finish() {
         fill_path(pixmap, &p, palette.nose_paw_pads, xf);
     }
     fill_ellipse(
         pixmap,
-        nx - 1.1,
-        ny - 1.2,
-        1.4,
-        0.8,
+        nx - 1.0,
+        ny - 1.1,
+        1.3,
+        0.75,
         [0xFF, 0xFF, 0xFF, 0x90],
         xf,
     );
@@ -1960,25 +2470,34 @@ fn draw_nose_and_mouth(
             palette.outline
         };
 
-    if expression == PetExpression::Surprised || tail_wag_u > 0.25 {
-        // Cute surprised "o" mouth
+    let open_amt = pose.yawn_amount.max(pose.tail_yowl_amount * 0.85);
+    if open_amt > 0.22 || pose.expression == PetExpression::Surprised {
+        // Yawn, tail-yowl, or surprised open pink "o"/"O" mouth!
+        let m_pt = layout.face_pt(0.0, 19.2);
+        let rx = 3.4 + open_amt * 3.0;
+        let ry = 3.8 + open_amt * 3.8;
         fill_and_stroke_ellipse(
             pixmap,
-            nx,
-            ny + 7.2,
-            3.6,
-            4.2,
+            m_pt.0,
+            m_pt.1,
+            rx,
+            ry,
             [0xEC, 0x7A, 0x92, 0xFF],
             mouth_stroke,
             1.6,
             xf,
         );
     } else {
-        // Classic "ω" cat mouth
+        // Classic goofy-cute "ω" cat mouth
+        let ml = layout.face_pt(-7.8, 17.6);
+        let mcl = layout.face_pt(-3.8, 21.4);
+        let mm = layout.face_pt(0.0, 17.2);
+        let mcr = layout.face_pt(3.8, 21.4);
+        let mr = layout.face_pt(7.8, 17.6);
         let mut mouth = PathBuilder::new();
-        mouth.move_to(nx - 7.8, ny + 5.6);
-        mouth.quad_to(nx - 3.8, ny + 9.4, nx, ny + 5.2);
-        mouth.quad_to(nx + 3.8, ny + 9.4, nx + 7.8, ny + 5.6);
+        mouth.move_to(ml.0, ml.1);
+        mouth.quad_to(mcl.0, mcl.1, mm.0, mm.1);
+        mouth.quad_to(mcr.0, mcr.1, mr.0, mr.1);
         if let Some(p) = mouth.finish() {
             stroke_path(pixmap, &p, mouth_stroke, 1.8, LineCap::Round, xf);
         }
@@ -2022,7 +2541,7 @@ fn draw_tiny_z(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, rgba: Rgba, xf: T
 }
 
 // ---------------------------------------------------------------------------
-// 65% Compact Desk Keyboard, Mouse / Trackpad & Forepaws
+// 65% Compact Desk Keyboard, Mouse / Trackpad & Tapered Plush Forelimbs
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -2059,7 +2578,6 @@ fn draw_compact_65_keyboard(
         )
     };
 
-    // Subtle lower chassis bevel + top plate
     fill_rounded_rect(
         pixmap,
         DesignRect::new(rect.x, rect.y + 2.5, rect.w, rect.h),
@@ -2069,7 +2587,6 @@ fn draw_compact_65_keyboard(
     );
     fill_and_stroke_rounded_rect(pixmap, rect, 7.5, case_top, case_border, 1.8, xf);
 
-    // Resolve held key IDs to (row, col) slots on the 5x15 65% matrix
     let mut active_slots = BTreeSet::new();
     for key_id in pressed_keys {
         active_slots.insert(resolve_65_key_slot(key_id));
@@ -2079,7 +2596,6 @@ fn draw_compact_65_keyboard(
         active_slots.insert((2, 9));
     }
 
-    // 5 rows of compact 65% keycaps (row 4 features a wide center spacebar)
     let pad_x = 5.5;
     let pad_y = 5.0;
     let inner_w = rect.w - pad_x * 2.0;
@@ -2115,12 +2631,11 @@ fn draw_compact_65_keyboard(
                 }
             }
         } else {
-            // Bottom row: 3 left mods (cols 0..3), 6-unit Spacebar (cols 3..9), 6 right mods/arrows (cols 9..15)
             let spans: &[(usize, usize)] = &[
                 (0, 1),
                 (1, 1),
                 (2, 1),
-                (3, 6), // Spacebar
+                (3, 6),
                 (9, 1),
                 (10, 1),
                 (11, 1),
@@ -2142,9 +2657,8 @@ fn draw_compact_65_keyboard(
                 let kr = DesignRect::new(kx0, ky0 + y_shift, kw, row_h);
                 fill_and_stroke_rounded_rect(pixmap, kr, 1.8, fill, key_border, 0.8, xf);
                 if is_pressed {
-                    let cx_key = kx0 + kw * 0.5;
                     pressed_visuals.push(PressedKeyVisual {
-                        center_x: cx_key,
+                        center_x: kx0 + kw * 0.5,
                         center_y: ky0 + row_h * 0.5,
                         is_left_half: start_c < 7,
                     });
@@ -2248,6 +2762,7 @@ fn resolve_65_key_slot(raw: &str) -> (usize, usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mouse_or_trackpad(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
@@ -2255,6 +2770,7 @@ fn draw_mouse_or_trackpad(
     white_theme: bool,
     trackpad_enabled: bool,
     cursor_pos: [f32; 2],
+    click_impulse: f32,
     xf: Transform,
 ) -> (f32, f32) {
     let ux = cursor_pos[0].clamp(0.0, 1.0);
@@ -2276,14 +2792,13 @@ fn draw_mouse_or_trackpad(
             pixmap,
             tx,
             ty,
-            6.2,
+            6.2 + click_impulse * 3.0,
             with_alpha(palette.collar_accent, 115),
             xf,
         );
         fill_circle(pixmap, tx, ty, 3.0, palette.collar_accent, xf);
         (tx, ty)
     } else {
-        // Cozy dark mousepad mat
         fill_and_stroke_rounded_rect(
             pixmap,
             pad_rect,
@@ -2312,7 +2827,17 @@ fn draw_mouse_or_trackpad(
             1.6,
             xf,
         );
-        // Scroll wheel
+        if click_impulse > 0.1 {
+            fill_ellipse(
+                pixmap,
+                mx,
+                my - 6.0,
+                8.5,
+                5.5,
+                with_alpha(palette.collar_accent, (click_impulse * 170.0) as u8),
+                xf,
+            );
+        }
         fill_rounded_rect(
             pixmap,
             DesignRect::new(mx - 1.4, my - 9.0, 2.8, 5.6),
@@ -2324,25 +2849,19 @@ fn draw_mouse_or_trackpad(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_main_forepaws(
     pixmap: &mut Pixmap,
-    palette: &BreedPalette,
-    cat_cx: f32,
+    layout: &SceneLayout,
     kb_rect: DesignRect,
     pointer_anchor: (f32, f32),
     pressed_slots: &[PressedKeyVisual],
-    pet: &PetState,
     xf: Transform,
 ) {
-    let left_shoulder = (cat_cx - 34.0, 170.0);
-    let right_shoulder = (cat_cx + 34.0, 170.0);
+    let pose = &layout.pose;
+    let left_strike_u = pose.left_paw_strike;
+    let right_strike_u = pose.right_paw_strike;
 
-    let left_strike_u = (pet.left_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
-    let right_strike_u = (pet.right_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
-
-    // Screen-left paw: strikes left-side keyboard key on active strike, else tracks mouse/trackpad!
-    let left_target = if left_strike_u > 0.02 {
+    let raw_left = if left_strike_u > 0.02 {
         let key_pt = pressed_slots
             .iter()
             .find(|k| k.is_left_half)
@@ -2355,12 +2874,14 @@ fn draw_main_forepaws(
             pointer_anchor.1 + (key_pt.1 - pointer_anchor.1) * blend,
         )
     } else {
-        pointer_anchor
+        (
+            pointer_anchor.0,
+            pointer_anchor.1 + pose.mouse_click_impulse * 1.6,
+        )
     };
 
-    // Screen-right paw: strikes right-side keyboard key on active strike, else rests poised on upper-right edge
     let right_idle = (kb_rect.x + kb_rect.w * 0.77, kb_rect.y + 4.0);
-    let right_target = if right_strike_u > 0.02 {
+    let raw_right = if right_strike_u > 0.02 {
         let key_pt = pressed_slots
             .iter()
             .rev()
@@ -2377,48 +2898,94 @@ fn draw_main_forepaws(
         right_idle
     };
 
-    draw_cat_arm_and_paw(
+    let left_target = layout.adjust_paw_for_pose(raw_left, -1.0);
+    let right_target = layout.adjust_paw_for_pose(raw_right, 1.0);
+
+    draw_tapered_plush_arm(
         pixmap,
-        palette,
-        left_shoulder,
+        &layout.palette,
+        layout.left_shoulder,
         left_target,
-        left_strike_u,
+        left_strike_u.max(pose.mouse_click_impulse),
+        -1.0,
         xf,
     );
-    draw_cat_arm_and_paw(
+    draw_tapered_plush_arm(
         pixmap,
-        palette,
-        right_shoulder,
+        &layout.palette,
+        layout.right_shoulder,
         right_target,
         right_strike_u,
+        1.0,
         xf,
     );
 }
 
-fn draw_cat_arm_and_paw(
+/// Draw a tapered plush forelimb (`r_shoulder = 11.2` -> `r_wrist = 7.8`) whose shoulder base
+/// remains un-stroked so it melts seamlessly out of the chest torso fur without a stiff seam.
+fn draw_tapered_plush_arm(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
     shoulder: (f32, f32),
     paw_pos: (f32, f32),
     strike_impulse: f32,
+    side_sign: f32,
     xf: Transform,
 ) {
-    let mid_x = (shoulder.0 + paw_pos.0) * 0.5 + (paw_pos.0 - shoulder.0) * 0.16;
-    let mid_y = (shoulder.1 + paw_pos.1) * 0.5 - 6.0;
+    let dx = paw_pos.0 - shoulder.0;
+    let dy = paw_pos.1 - shoulder.1;
+    let len = dx.hypot(dy).max(1.0);
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
 
-    let mut arm = PathBuilder::new();
-    arm.move_to(shoulder.0, shoulder.1);
-    arm.quad_to(mid_x, mid_y, paw_pos.0, paw_pos.1);
-    if let Some(arm_path) = arm.finish() {
-        stroke_path(pixmap, &arm_path, palette.outline, 16.5, LineCap::Round, xf);
-        stroke_path(
-            pixmap,
-            &arm_path,
-            palette.fur_primary,
-            12.2,
-            LineCap::Round,
-            xf,
-        );
+    let wrist_dist = (len - 5.5).max(4.0);
+    let wx = shoulder.0 + ux * wrist_dist;
+    let wy = shoulder.1 + uy * wrist_dist;
+
+    let r_shoulder = 11.2_f32;
+    let r_wrist = 7.8_f32;
+    let bow = (len * 0.055).min(5.8);
+    let mid_x = (shoulder.0 + wx) * 0.5 + side_sign * bow;
+    let mid_y = (shoulder.1 + wy) * 0.5 - 2.0;
+
+    let s_pos = (shoulder.0 + nx * r_shoulder, shoulder.1 + ny * r_shoulder);
+    let s_neg = (shoulder.0 - nx * r_shoulder, shoulder.1 - ny * r_shoulder);
+    let m_pos = (
+        mid_x + nx * (r_shoulder * 0.88),
+        mid_y + ny * (r_shoulder * 0.88),
+    );
+    let m_neg = (
+        mid_x - nx * (r_shoulder * 0.88),
+        mid_y - ny * (r_shoulder * 0.88),
+    );
+    let w_pos = (wx + nx * r_wrist, wy + ny * r_wrist);
+    let w_neg = (wx - nx * r_wrist, wy - ny * r_wrist);
+
+    // Filled tapered sleeve polygon
+    let mut sleeve = PathBuilder::new();
+    sleeve.move_to(s_pos.0, s_pos.1);
+    sleeve.quad_to(m_pos.0, m_pos.1, w_pos.0, w_pos.1);
+    sleeve.line_to(w_neg.0, w_neg.1);
+    sleeve.quad_to(m_neg.0, m_neg.1, s_neg.0, s_neg.1);
+    sleeve.close();
+    if let Some(p) = sleeve.finish() {
+        fill_path(pixmap, &p, palette.fur_primary, xf);
+    }
+
+    // Stroke ONLY the two outer edges (leaving the shoulder cap open to melt into the torso!)
+    let mut edge_a = PathBuilder::new();
+    edge_a.move_to(s_pos.0, s_pos.1);
+    edge_a.quad_to(m_pos.0, m_pos.1, w_pos.0, w_pos.1);
+    if let Some(p) = edge_a.finish() {
+        stroke_path(pixmap, &p, palette.outline, 2.1, LineCap::Round, xf);
+    }
+    let mut edge_b = PathBuilder::new();
+    edge_b.move_to(s_neg.0, s_neg.1);
+    edge_b.quad_to(m_neg.0, m_neg.1, w_neg.0, w_neg.1);
+    if let Some(p) = edge_b.finish() {
+        stroke_path(pixmap, &p, palette.outline, 2.1, LineCap::Round, xf);
     }
 
     let paw_color = match palette.pattern {
@@ -2441,33 +3008,33 @@ fn draw_cat_arm_and_paw(
         );
     }
 
-    let squash = 1.0 + strike_impulse * 0.14;
+    let squash = 1.0 + strike_impulse * 0.15;
     fill_and_stroke_ellipse(
         pixmap,
         paw_pos.0,
         paw_pos.1,
-        10.5 * squash,
-        8.2 / squash.sqrt(),
+        10.6 * squash,
+        8.3 / squash.sqrt(),
         paw_color,
         palette.outline,
         2.0,
         xf,
     );
 
-    // Cute toe creases
+    // Cute toe-bean creases
     let crease_col = with_alpha(palette.outline, 175);
     draw_line(
         pixmap,
-        (paw_pos.0 - 3.2, paw_pos.1 + 2.0),
-        (paw_pos.0 - 3.6, paw_pos.1 + 6.2),
+        (paw_pos.0 - 3.2, paw_pos.1 + 1.8),
+        (paw_pos.0 - 3.6, paw_pos.1 + 6.0),
         crease_col,
         1.3,
         xf,
     );
     draw_line(
         pixmap,
-        (paw_pos.0 + 3.2, paw_pos.1 + 2.0),
-        (paw_pos.0 + 3.6, paw_pos.1 + 6.2),
+        (paw_pos.0 + 3.2, paw_pos.1 + 1.8),
+        (paw_pos.0 + 3.6, paw_pos.1 + 6.0),
         crease_col,
         1.3,
         xf,
@@ -2487,7 +3054,6 @@ fn draw_guest_under_prop(
 ) {
     match prop {
         CompanionProp::Cushion => {
-            // Plush tufted cat cushion strictly inside central stage (x: 93..222, y: 202..242)
             fill_and_stroke_ellipse(
                 pixmap,
                 cx,
@@ -2529,19 +3095,16 @@ fn draw_guest_under_prop(
 
 fn draw_guest_foreground_prop_and_paws(
     pixmap: &mut Pixmap,
-    palette: &BreedPalette,
     layout: &SceneLayout,
     guest: &GuestPetState,
     white_keyboard: bool,
     xf: Transform,
 ) {
     let cx = layout.cat_cx;
-    let left_shoulder = (cx - 33.0, 170.0);
-    let right_shoulder = (cx + 33.0, 170.0);
+    let palette = &layout.palette;
 
     match guest.prop {
         CompanionProp::Pure => {
-            // Prop-free seated cat with subtle alternating paw-tap on remote v_key pulses!
             let pure_alpha = guest.pure_tap_alpha();
             let (left_dy, left_pulse, right_dy, right_pulse) = if pure_alpha > 0.0 {
                 let lift = (pure_alpha * PI).sin() * 6.5;
@@ -2553,20 +3116,24 @@ fn draw_guest_foreground_prop_and_paws(
                 (0.0, 0.0, 0.0, 0.0)
             };
 
-            draw_cat_arm_and_paw(
+            let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0 + left_dy), -1.0);
+            let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0 + right_dy), 1.0);
+            draw_tapered_plush_arm(
                 pixmap,
                 palette,
-                left_shoulder,
-                (cx - 19.0, 219.0 + left_dy),
+                layout.left_shoulder,
+                l_pt,
                 left_pulse,
+                -1.0,
                 xf,
             );
-            draw_cat_arm_and_paw(
+            draw_tapered_plush_arm(
                 pixmap,
                 palette,
-                right_shoulder,
-                (cx + 19.0, 219.0 + right_dy),
+                layout.right_shoulder,
+                r_pt,
                 right_pulse,
+                1.0,
                 xf,
             );
         }
@@ -2590,22 +3157,12 @@ fn draw_guest_foreground_prop_and_paws(
             } else {
                 0.0
             };
-            draw_cat_arm_and_paw(
-                pixmap,
-                palette,
-                left_shoulder,
-                (cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)),
-                0.0,
-                xf,
-            );
-            draw_cat_arm_and_paw(
-                pixmap,
-                palette,
-                right_shoulder,
-                (cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)),
-                0.0,
-                xf,
-            );
+            let l_pt =
+                layout.adjust_paw_for_pose((cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)), -1.0);
+            let r_pt =
+                layout.adjust_paw_for_pose((cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)), 1.0);
+            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
+            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
         }
         CompanionProp::Book => {
             let book = DesignRect::new(cx - 48.0, 222.0, 96.0, 36.0);
@@ -2630,13 +3187,16 @@ fn draw_guest_foreground_prop_and_paws(
                 2.2,
                 xf,
             );
-            draw_cat_arm_and_paw(pixmap, palette, left_shoulder, (cx - 24.0, 224.0), 0.0, xf);
-            draw_cat_arm_and_paw(pixmap, palette, right_shoulder, (cx + 24.0, 224.0), 0.0, xf);
+            let l_pt = layout.adjust_paw_for_pose((cx - 24.0, 224.0), -1.0);
+            let r_pt = layout.adjust_paw_for_pose((cx + 24.0, 224.0), 1.0);
+            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
+            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
         }
         CompanionProp::Cafe => {
-            draw_cat_arm_and_paw(pixmap, palette, left_shoulder, (cx - 22.0, 220.0), 0.0, xf);
-            draw_cat_arm_and_paw(pixmap, palette, right_shoulder, (cx + 12.0, 220.0), 0.0, xf);
-            // Cozy coaster & latte mug beside paws (x ~ cx+35, strictly left of typing badge at x=206)
+            let l_pt = layout.adjust_paw_for_pose((cx - 22.0, 220.0), -1.0);
+            let r_pt = layout.adjust_paw_for_pose((cx + 12.0, 220.0), 1.0);
+            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
+            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
             let mug_x = cx + 30.0;
             let mug_y = 229.0;
             fill_ellipse(
@@ -2668,8 +3228,10 @@ fn draw_guest_foreground_prop_and_paws(
             );
         }
         CompanionProp::Cushion | CompanionProp::Scratcher => {
-            draw_cat_arm_and_paw(pixmap, palette, left_shoulder, (cx - 19.0, 219.0), 0.0, xf);
-            draw_cat_arm_and_paw(pixmap, palette, right_shoulder, (cx + 19.0, 219.0), 0.0, xf);
+            let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0), -1.0);
+            let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0), 1.0);
+            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
+            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
         }
     }
 }
@@ -2705,7 +3267,6 @@ fn draw_guest_typing_badge(
         xf,
     );
 
-    // Mini vector keyboard icon on the left side of the pill
     let kb_icon = DesignRect::new(rect.x + 9.0, rect.y + 5.5, 22.0, 13.0);
     let lime_light = [0xEA, 0xFF, 0x9E, icon_a];
     stroke_rounded_rect(pixmap, kb_icon, 2.5, lime_light, 1.3, xf);
@@ -2730,7 +3291,6 @@ fn draw_guest_typing_badge(
         xf,
     );
 
-    // 3 animated lime dots with staggered bounce phase
     let elapsed = (GUEST_TYPING_BADGE_DURATION_SECS - remaining_secs).max(0.0);
     for idx in 0..3 {
         let phase = (elapsed * 1.65 - (idx as f32) * 0.20).rem_euclid(1.0);
@@ -2784,7 +3344,6 @@ fn draw_speech_bubble(
     let border_a = (210.0 * alpha_f).round() as u8;
     let text_a = (250.0 * alpha_f).round() as u8;
 
-    // Soft drop shadow
     fill_rounded_rect(
         pixmap,
         DesignRect::new(card.x, card.y + 2.2, card.w, card.h),
@@ -2793,7 +3352,6 @@ fn draw_speech_bubble(
         xf,
     );
 
-    // Speech pointer triangle toward cat crown
     let tip_x = anchor_cx.clamp(card.x + 14.0, card.x + card.w - 14.0);
     let mut tail_pb = PathBuilder::new();
     tail_pb.move_to(tip_x - 6.0, card.y + card.h - 1.5);
@@ -2911,7 +3469,6 @@ fn draw_inline_chat_overlay(
         xf,
     );
 
-    // Small prompt indicator dot on the left
     fill_circle(
         pixmap,
         bar.x + 11.5,
@@ -2950,7 +3507,6 @@ fn draw_inline_chat_overlay(
         );
     }
 
-    // Active IME preedit underline (clamped inside text_box horizontal bounds)
     if let Some((pre_x0, pre_x1)) = shaped.preedit_span_design {
         let ux0 = (text_box.x + pre_x0 - shaped.scroll_x_design)
             .clamp(text_box.x, text_box.x + text_box.w);
@@ -2962,7 +3518,6 @@ fn draw_inline_chat_overlay(
         }
     }
 
-    // Insertion cursor caret bar
     let caret_dx = (text_box.x + shaped.caret_x_design - shaped.scroll_x_design)
         .clamp(text_box.x, text_box.x + text_box.w - 1.0);
     draw_line(
@@ -3056,7 +3611,6 @@ fn build_ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
     if rx <= 0.0 || ry <= 0.0 {
         return None;
     }
-    // 4-segment cubic Bezier kappa approximation for an exact smooth ellipse
     const KAPPA: f32 = 0.552_284_8;
     let ox = rx * KAPPA;
     let oy = ry * KAPPA;
@@ -3082,6 +3636,22 @@ fn fill_ellipse(
 ) {
     if let Some(p) = build_ellipse_path(cx, cy, rx, ry) {
         fill_path(pixmap, &p, rgba, xf);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_ellipse(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    stroke_rgba: Rgba,
+    stroke_w: f32,
+    xf: Transform,
+) {
+    if let Some(p) = build_ellipse_path(cx, cy, rx, ry) {
+        stroke_path(pixmap, &p, stroke_rgba, stroke_w, LineCap::Round, xf);
     }
 }
 
@@ -3130,9 +3700,7 @@ fn stroke_circle(
     stroke_w: f32,
     xf: Transform,
 ) {
-    if let Some(p) = build_ellipse_path(cx, cy, r, r) {
-        stroke_path(pixmap, &p, stroke_rgba, stroke_w, LineCap::Round, xf);
-    }
+    stroke_ellipse(pixmap, cx, cy, r, r, stroke_rgba, stroke_w, xf);
 }
 
 fn build_rounded_rect_path(rect: DesignRect, radius: f32) -> Option<Path> {

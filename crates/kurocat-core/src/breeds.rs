@@ -24,6 +24,54 @@ pub enum BreedPattern {
     Siamese,
 }
 
+/// Official `collarColor` neck accessory color (`"none" | "red" | "blue" | "pink" | "green"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CollarColor {
+    #[default]
+    None,
+    Red,
+    Blue,
+    Pink,
+    Green,
+}
+
+impl CollarColor {
+    /// Parse an official `collarColor` setting/wire string (falling back to [`CollarColor::None`]).
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "red" => Self::Red,
+            "blue" => Self::Blue,
+            "pink" => Self::Pink,
+            "green" => Self::Green,
+            _ => Self::None,
+        }
+    }
+
+    /// Official wire / `settings.json` string identifier.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Red => "red",
+            Self::Blue => "blue",
+            Self::Pink => "pink",
+            Self::Green => "green",
+        }
+    }
+
+    /// Returns `(strap_fill_rgba, strap_edge_rgba)` matching official KuroCat collar palettes,
+    /// or `Option::None` when no collar is worn.
+    pub const fn strap_colors(self) -> Option<(Rgba, Rgba)> {
+        match self {
+            Self::None => Option::None,
+            Self::Red => Some((rgba(0xC9, 0x38, 0x2E, 0xFF), rgba(0x8D, 0x1F, 0x18, 0xFF))),
+            Self::Blue => Some((rgba(0x47, 0x7C, 0xC0, 0xFF), rgba(0x2B, 0x54, 0x8A, 0xFF))),
+            Self::Pink => Some((rgba(0xE4, 0x7C, 0x99, 0xFF), rgba(0xB5, 0x50, 0x6D, 0xFF))),
+            Self::Green => Some((rgba(0x45, 0x8F, 0x5F, 0xFF), rgba(0x2A, 0x61, 0x3D, 0xFF))),
+        }
+    }
+}
+
 /// Complete `[u8; 4]` RGBA color palette and metadata for a KuroCat breed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BreedPalette {

@@ -4,7 +4,7 @@
 //! Decouples CPU **Analytic Hit-Mask** click-through and Wayland shell lifecycle from backing
 //! surface presentation (`tiny-skia` `wl_shm` in 2D, `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 
-use kurocat_core::{GuestPetState, PetState, ProfileSettings};
+use kurocat_core::{CollarColor, GuestPetState, PetState, ProfileSettings};
 use thiserror::Error;
 
 use crate::cat_draw::{
@@ -355,6 +355,8 @@ pub struct MainPetScene {
     pub white_keyboard: bool,
     /// Render Magic Trackpad instead of mini wireless mouse (`ProfileSettings::trackpad_enabled`).
     pub trackpad_enabled: bool,
+    /// Optional collar strap color (`ProfileSettings::extra["collarColor"]`).
+    pub collar_color: CollarColor,
     /// Optional visible pet name tag pill below the desk.
     pub name_tag: Option<String>,
     /// Optional active inline-chat composer bar (`zwp_text_input_v3`).
@@ -368,19 +370,22 @@ impl MainPetScene {
             pet,
             white_keyboard: false,
             trackpad_enabled: false,
+            collar_color: CollarColor::None,
             name_tag: None,
             inline_chat: None,
         }
     }
 
     /// Construct a `MainPetScene` populated from `ProfileSettings` (`whiteKeyboard`, `trackpadEnabled`,
-    /// and optional `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
+    /// `collarColor`, and optional `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
     pub fn from_profile(pet: PetState, settings: &ProfileSettings) -> Self {
         let name_tag = extract_profile_name_tag(settings, pet.palette().id, &pet.breed);
+        let collar_color = extract_profile_collar_color(settings);
         Self {
             pet,
             white_keyboard: settings.white_keyboard,
             trackpad_enabled: settings.trackpad_enabled,
+            collar_color,
             name_tag,
             inline_chat: None,
         }
@@ -395,6 +400,12 @@ impl MainPetScene {
     /// Set trackpad vs mini wireless mouse desk peripheral mode.
     pub fn with_trackpad_enabled(mut self, trackpad_enabled: bool) -> Self {
         self.trackpad_enabled = trackpad_enabled;
+        self
+    }
+
+    /// Set local collar strap color (`none` / `red` / `blue` / `pink` / `green`).
+    pub fn with_collar_color(mut self, collar_color: CollarColor) -> Self {
+        self.collar_color = collar_color;
         self
     }
 
@@ -431,6 +442,15 @@ impl MainPetScene {
             logical_h,
         )
     }
+}
+
+fn extract_profile_collar_color(settings: &ProfileSettings) -> CollarColor {
+    settings
+        .extra
+        .get("collarColor")
+        .and_then(serde_json::Value::as_str)
+        .map(CollarColor::from_wire_str)
+        .unwrap_or(CollarColor::None)
 }
 
 /// Extract optional visible `catNameTags[breed]` from lossless `ProfileSettings::extra`.
@@ -603,9 +623,11 @@ impl From<GuestPetScene> for RenderScene {
 /// Interactive zone identified by `hit_test(logical_x, logical_y, logical_w, logical_h)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitZone {
-    Body,
     Nose,
+    Chin,
     Tail,
+    Head,
+    Body,
     Keyboard,
     NameTag,
     None,

@@ -83,7 +83,8 @@ use crate::geometry::{
     clamp_layer_margins, default_bottom_right_logical, effective_input_region,
     fractional_physical_size, guest_dock_position, layer_for_pet, layers_for_visit_stack,
     output_logical_size_from_mode, scale_factor_from_120, scaled_logical_size,
-    should_recover_origin, LayerDragSession, SurfaceId, SurfaceLayer, FRACTIONAL_SCALE_DENOMINATOR,
+    should_recover_origin, DragVelocityEstimator, LayerDragSession, SurfaceId, SurfaceLayer,
+    FRACTIONAL_SCALE_DENOMINATOR,
 };
 use crate::text_input::{InlineChatAction, InlineChatController, WaylandTextInput};
 
@@ -241,6 +242,16 @@ pub enum WaylandEvent {
     OutputLogicalSizeChanged { width: u32, height: u32 },
     /// Left-click (< 6px tap) on `surface`, classified via `PetRenderer::hit_test`.
     SurfaceClicked { surface: SurfaceId, zone: HitZone },
+    /// Interactive button-1 drag crossed the 6px threshold on `surface`.
+    SurfaceDragStarted { surface: SurfaceId },
+    /// Live drag velocity `(vx, vy)` in logical pixels/sec while dragging `surface`.
+    SurfaceDragged {
+        surface: SurfaceId,
+        vx: f32,
+        vy: f32,
+    },
+    /// Interactive drag on `surface` finished or was cancelled.
+    SurfaceDragEnded { surface: SurfaceId },
     /// Surface logical position changed (on drag release or automatic origin recovery).
     SurfaceMoved { surface: SurfaceId, x: i32, y: i32 },
     /// Pointer entered or moved inside `surface` in surface-local logical coordinates.
@@ -619,6 +630,9 @@ struct ActiveDrag {
     seat: Option<WlSeat>,
     press_serial: u32,
     pending_ack_min_seq: Option<u64>,
+    emitted_drag_start: bool,
+    last_motion_at: Instant,
+    vel_estimator: DragVelocityEstimator,
     session: LayerDragSession,
 }
 
@@ -871,7 +885,12 @@ impl ShellState {
             self.set_inline_chat(id, false, true);
         }
         if self.active_drag.as_ref().is_some_and(|d| d.surface == id) {
-            self.active_drag = None;
+            if let Some(drag) = self.active_drag.take() {
+                if drag.emitted_drag_start {
+                    self.events
+                        .push_back(WaylandEvent::SurfaceDragEnded { surface: id });
+                }
+            }
         }
         if let Some(mapped) = self.entry_mut(id).and_then(|e| e.mapped.take()) {
             self.unmapped_surfaces.push(mapped);
@@ -1550,6 +1569,11 @@ impl ShellState {
                     }
                 }
             }
+            if drag.emitted_drag_start {
+                self.events.push_back(WaylandEvent::SurfaceDragEnded {
+                    surface: surface_id,
+                });
+            }
             if let Some(entry) = self.entry(surface_id) {
                 self.events.push_back(WaylandEvent::SurfaceMoved {
                     surface: surface_id,
@@ -1649,6 +1673,31 @@ impl ShellState {
             tracing::info!("auto-probed Wayland Grab Coordinate Mode: {:?}", detected);
             self.events
                 .push_back(WaylandEvent::GrabCoordinateModeDetected { mode: detected });
+        }
+
+        if step.just_started_drag && !drag.emitted_drag_start {
+            drag.emitted_drag_start = true;
+            drag.last_motion_at = Instant::now();
+            self.events.push_back(WaylandEvent::SurfaceDragStarted {
+                surface: surface_id,
+            });
+        }
+
+        if let Some(target) = step.new_margin {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(drag.last_motion_at)
+                .as_secs_f32()
+                .max(0.004);
+            drag.last_motion_at = now;
+            let (vx, vy) = drag.vel_estimator.on_position(target, dt);
+            if drag.emitted_drag_start {
+                self.events.push_back(WaylandEvent::SurfaceDragged {
+                    surface: surface_id,
+                    vx,
+                    vy,
+                });
+            }
         }
 
         self.active_drag = Some(drag);
@@ -2156,6 +2205,9 @@ impl PointerHandler for ShellState {
                             seat: seat.clone(),
                             press_serial: serial,
                             pending_ack_min_seq: None,
+                            emitted_drag_start: false,
+                            last_motion_at: Instant::now(),
+                            vel_estimator: DragVelocityEstimator::new(start_pos),
                             session: LayerDragSession::new(start_pos, event.position),
                         });
                     } else if button == BTN_RIGHT {
@@ -2171,26 +2223,14 @@ impl PointerHandler for ShellState {
                             .as_ref()
                             .is_some_and(|d| d.surface == surface_id)
                     {
-                        let drag = self.active_drag.take().expect("checked active_drag");
-                        if drag.session.crossed_threshold() {
-                            // Restore Analytic Hit-Mask input region now that drag finished.
-                            if self.sync_surface_input_region(surface_id) {
-                                if let Some(mapped) =
-                                    self.entry(surface_id).and_then(|e| e.mapped.as_ref())
-                                {
-                                    if mapped.tracking.configured {
-                                        mapped.wl_surface().commit();
-                                    }
-                                }
-                            }
-                            if let Some(entry) = self.entry(surface_id) {
-                                self.events.push_back(WaylandEvent::SurfaceMoved {
-                                    surface: surface_id,
-                                    x: entry.position.0,
-                                    y: entry.position.1,
-                                });
-                            }
+                        let crossed = self
+                            .active_drag
+                            .as_ref()
+                            .is_some_and(|d| d.session.crossed_threshold());
+                        if crossed {
+                            self.finish_or_cancel_active_drag(surface_id);
                         } else {
+                            self.active_drag = None;
                             // < 6px tap: prioritize clicked cat in Free / CoType stack and queue hit-test.
                             let want_main_top = surface_id == SurfaceId::Main;
                             if self.guest.is_some()

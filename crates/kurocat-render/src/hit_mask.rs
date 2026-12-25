@@ -493,10 +493,11 @@ mod tests {
             );
         }
 
-        // All interactive HitZones (nose, head/chest body, tail, keyboard, mouse pad, name tag) must be covered
+        // All interactive HitZones (nose, chin, forehead head, chest body, tail, keyboard, mouse pad, name tag) must be covered
         for (hx, hy, expected_zone) in [
-            (164, 125, HitZone::Nose),
-            (164, 96, HitZone::Body),
+            (164, 116, HitZone::Nose),
+            (164, 134, HitZone::Chin),
+            (164, 92, HitZone::Head),
             (164, 180, HitZone::Body),
             (255, 150, HitZone::Tail),
             (164, 248, HitZone::Keyboard),
