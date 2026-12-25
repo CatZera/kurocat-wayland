@@ -16,6 +16,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
+use crate::hit_mask::AnalyticPrimitive;
 use crate::renderer::{
     GuestPetScene, GuestTypingExt, HitZone, InlineChatCompose, LogicalRect, MainPetScene,
     RenderScene,
@@ -422,7 +423,7 @@ fn distance_to_cubic_bezier(px: f32, py: f32, pts: [(f32, f32); 4]) -> f32 {
     best_sq.sqrt()
 }
 
-fn dist_sq_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+pub(crate) fn dist_sq_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let vx = b.0 - a.0;
     let vy = b.1 - a.1;
     let wx = p.0 - a.0;
@@ -435,6 +436,512 @@ fn dist_sq_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let dx = p.0 - (a.0 + t * vx);
     let dy = p.1 - (a.1 + t * vy);
     dx * dx + dy * dy
+}
+
+pub(crate) fn point_in_triangle_2d(p: (f32, f32), tri: [(f32, f32); 3]) -> bool {
+    point_in_triangle(p, tri)
+}
+
+/// Stream every active canonical-design (`315 x 330`) analytic geometry primitive for `scene`
+/// into `emit` with zero heap allocations.
+pub(crate) fn for_each_scene_analytic_primitive(
+    scene: &RenderScene,
+    mut emit: impl FnMut(AnalyticPrimitive),
+) {
+    let layout = SceneLayout::from_scene(scene);
+    let cx = layout.cat_cx;
+    let head_cy = layout.head_cy;
+
+    // 1. Common seated cat silhouette: head, whiskers, ears, neck/collar, torso, hind paws, tail
+    emit(AnalyticPrimitive::Ellipse {
+        cx,
+        cy: head_cy + 0.5,
+        rx: 49.0,
+        ry: 37.0,
+    });
+    for sign in [-1.0_f32, 1.0] {
+        emit(AnalyticPrimitive::Capsule {
+            a: (cx + sign * 35.0, head_cy + 11.0),
+            b: (cx + sign * 50.0, head_cy + 8.5),
+            radius: 1.5,
+        });
+        emit(AnalyticPrimitive::Capsule {
+            a: (cx + sign * 35.0, head_cy + 15.5),
+            b: (cx + sign * 49.5, head_cy + 17.5),
+            radius: 1.5,
+        });
+        emit(AnalyticPrimitive::Triangle {
+            pts: [
+                (cx + sign * 43.2, head_cy - 11.0),
+                (cx + sign * 34.5, head_cy - 51.2),
+                (cx + sign * 10.0, head_cy - 28.0),
+            ],
+        });
+        emit(AnalyticPrimitive::Capsule {
+            a: (cx + sign * 40.5, head_cy - 15.0),
+            b: (cx + sign * 35.0, head_cy - 45.5),
+            radius: 6.0,
+        });
+        emit(AnalyticPrimitive::Ellipse {
+            cx: cx + sign * 36.0,
+            cy: 219.0,
+            rx: 15.6,
+            ry: 10.9,
+        });
+    }
+    emit(AnalyticPrimitive::Ellipse {
+        cx,
+        cy: head_cy + 35.0,
+        rx: 32.5,
+        ry: 8.5,
+    });
+    emit(AnalyticPrimitive::Ellipse {
+        cx,
+        cy: 184.0,
+        rx: 51.0,
+        ry: 41.5,
+    });
+
+    const TAIL_CAPSULES: usize = 6;
+    let mut prev_tail = layout.tail_bezier[0];
+    for i in 1..=TAIL_CAPSULES {
+        let cur_tail = eval_cubic(layout.tail_bezier, (i as f32) / (TAIL_CAPSULES as f32));
+        emit(AnalyticPrimitive::Capsule {
+            a: prev_tail,
+            b: cur_tail,
+            radius: 8.1,
+        });
+        prev_tail = cur_tail;
+    }
+
+    match scene {
+        RenderScene::Main(main) => {
+            let pet = &main.pet;
+            let tail_wag_u =
+                (pet.tail_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
+            if tail_wag_u > 0.08 {
+                let tip = layout.tail_bezier[3];
+                emit(AnalyticPrimitive::Ellipse {
+                    cx: tip.0 + 9.0,
+                    cy: tip.1 - 8.0,
+                    rx: 10.5,
+                    ry: 12.0,
+                });
+            }
+
+            let nose_boop_u =
+                (pet.nose_click_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
+            let effective_expr = if nose_boop_u > 0.15 {
+                PetExpression::Happy
+            } else if tail_wag_u > 0.2 && pet.expression == PetExpression::Neutral {
+                PetExpression::Surprised
+            } else {
+                pet.expression
+            };
+            if effective_expr == PetExpression::Sleepy {
+                emit(AnalyticPrimitive::RoundedRect {
+                    rect: DesignRect::new(cx + 37.0, head_cy - 32.0, 18.0, 17.0),
+                    radius: 3.0,
+                });
+            }
+
+            let kb_rect = layout
+                .keyboard_rect
+                .unwrap_or(DesignRect::new(84.0, 222.0, 164.0, 54.0));
+            emit(AnalyticPrimitive::RoundedRect {
+                rect: DesignRect::new(
+                    kb_rect.x - 0.9,
+                    kb_rect.y - 0.9,
+                    kb_rect.w + 1.8,
+                    kb_rect.h + 3.4,
+                ),
+                radius: 7.5,
+            });
+
+            let mp_rect = layout
+                .mouse_pad_rect
+                .unwrap_or(DesignRect::new(22.0, 226.0, 56.0, 50.0));
+            emit(AnalyticPrimitive::RoundedRect {
+                rect: DesignRect::new(
+                    mp_rect.x - 0.9,
+                    mp_rect.y - 0.9,
+                    mp_rect.w + 1.8,
+                    mp_rect.h + 1.8,
+                ),
+                radius: 7.5,
+            });
+
+            let pointer_anchor =
+                compute_pointer_anchor(mp_rect, main.trackpad_enabled, pet.cursor_position);
+            let (left_target, left_strike_u, right_target, right_strike_u) =
+                compute_main_forepaw_targets(kb_rect, pointer_anchor, pet);
+            emit_arm_and_paw_analytic(&mut emit, (cx - 34.0, 170.0), left_target, left_strike_u);
+            emit_arm_and_paw_analytic(&mut emit, (cx + 34.0, 170.0), right_target, right_strike_u);
+
+            if let Some(bubble) = &pet.active_bubble {
+                emit_speech_bubble_analytic(&mut emit, bubble, cx, (head_cy - 44.0).max(56.0));
+            }
+
+            if main.inline_chat.is_some() {
+                emit_inline_chat_analytic(&mut emit);
+            } else if let Some(tag_rect) = layout.name_tag_rect {
+                emit_inflated_pill(&mut emit, tag_rect, 0.8, 10.0);
+            }
+        }
+        RenderScene::Guest(guest_scene) => {
+            let guest = &guest_scene.guest;
+            let left_shoulder = (cx - 33.0, 170.0);
+            let right_shoulder = (cx + 33.0, 170.0);
+
+            match guest.prop {
+                CompanionProp::Pure => {
+                    let pure_alpha = guest.pure_tap_alpha();
+                    let (left_dy, left_pulse, right_dy, right_pulse) = if pure_alpha > 0.0 {
+                        let lift = (pure_alpha * PI).sin() * 6.5;
+                        match guest.pure_paw_side {
+                            PawSide::Left => (lift, pure_alpha, 0.0, 0.0),
+                            PawSide::Right => (0.0, 0.0, lift, pure_alpha),
+                        }
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+                    emit_arm_and_paw_analytic(
+                        &mut emit,
+                        left_shoulder,
+                        (cx - 19.0, 219.0 + left_dy),
+                        left_pulse,
+                    );
+                    emit_arm_and_paw_analytic(
+                        &mut emit,
+                        right_shoulder,
+                        (cx + 19.0, 219.0 + right_dy),
+                        right_pulse,
+                    );
+                }
+                CompanionProp::Cushion => {
+                    emit(AnalyticPrimitive::Ellipse {
+                        cx,
+                        cy: 223.0,
+                        rx: 64.0,
+                        ry: 19.5,
+                    });
+                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 19.0, 219.0), 0.0);
+                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 19.0, 219.0), 0.0);
+                }
+                CompanionProp::Scratcher => {
+                    emit(AnalyticPrimitive::RoundedRect {
+                        rect: DesignRect::new(cx - 65.0, 213.0, 130.0, 28.0),
+                        radius: 7.5,
+                    });
+                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 19.0, 219.0), 0.0);
+                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 19.0, 219.0), 0.0);
+                }
+                CompanionProp::Keyboard => {
+                    let kb_rect = layout
+                        .keyboard_rect
+                        .unwrap_or(DesignRect::new(75.5, 222.0, 164.0, 54.0));
+                    emit(AnalyticPrimitive::RoundedRect {
+                        rect: DesignRect::new(
+                            kb_rect.x - 0.9,
+                            kb_rect.y - 0.9,
+                            kb_rect.w + 1.8,
+                            kb_rect.h + 3.4,
+                        ),
+                        radius: 7.5,
+                    });
+                    let bob = if guest.is_typing_badge_visible() {
+                        (guest.typing_badge_timer_secs * 18.0).sin() * 3.0
+                    } else {
+                        0.0
+                    };
+                    emit_arm_and_paw_analytic(
+                        &mut emit,
+                        left_shoulder,
+                        (cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)),
+                        0.0,
+                    );
+                    emit_arm_and_paw_analytic(
+                        &mut emit,
+                        right_shoulder,
+                        (cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)),
+                        0.0,
+                    );
+                }
+                CompanionProp::Book => {
+                    emit(AnalyticPrimitive::RoundedRect {
+                        rect: DesignRect::new(cx - 49.0, 221.0, 98.0, 38.0),
+                        radius: 5.5,
+                    });
+                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 24.0, 224.0), 0.0);
+                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 24.0, 224.0), 0.0);
+                }
+                CompanionProp::Cafe => {
+                    emit_arm_and_paw_analytic(&mut emit, left_shoulder, (cx - 22.0, 220.0), 0.0);
+                    emit_arm_and_paw_analytic(&mut emit, right_shoulder, (cx + 12.0, 220.0), 0.0);
+                    let mug_x = cx + 30.0;
+                    let mug_y = 229.0;
+                    emit(AnalyticPrimitive::Ellipse {
+                        cx: mug_x,
+                        cy: mug_y + 11.0,
+                        rx: 14.0,
+                        ry: 4.5,
+                    });
+                    emit(AnalyticPrimitive::RoundedRect {
+                        rect: DesignRect::new(mug_x - 10.3, mug_y - 6.8, 20.6, 18.6),
+                        radius: 4.5,
+                    });
+                }
+            }
+
+            if guest.show_guest_typing && guest.typing_badge_alpha() > 0.004 {
+                emit_inflated_pill(&mut emit, TYPING_BADGE_DESIGN_RECT, 0.8, 12.7);
+            }
+
+            if let Some(bubble) = &guest.chat_bubble {
+                emit_speech_bubble_analytic(&mut emit, bubble, cx, (head_cy - 44.0).max(56.0));
+            }
+
+            if guest_scene.inline_chat.is_some() {
+                emit_inline_chat_analytic(&mut emit);
+            } else if let Some(tag_rect) = layout.name_tag_rect {
+                emit_inflated_pill(&mut emit, tag_rect, 0.8, 10.0);
+            }
+        }
+    }
+}
+
+fn compute_pointer_anchor(
+    pad_rect: DesignRect,
+    trackpad_enabled: bool,
+    cursor_pos: [f32; 2],
+) -> (f32, f32) {
+    let ux = cursor_pos[0].clamp(0.0, 1.0);
+    let uy = cursor_pos[1].clamp(0.0, 1.0);
+    let pad_cx = pad_rect.x + pad_rect.w * 0.5;
+    let pad_cy = pad_rect.y + pad_rect.h * 0.5;
+    if trackpad_enabled {
+        (pad_cx + (ux - 0.5) * 28.0, pad_cy + (uy - 0.5) * 24.0)
+    } else {
+        (pad_cx + (ux - 0.5) * 20.0, pad_cy + (uy - 0.5) * 16.0 - 2.0)
+    }
+}
+
+fn compute_main_forepaw_targets(
+    kb_rect: DesignRect,
+    pointer_anchor: (f32, f32),
+    pet: &PetState,
+) -> ((f32, f32), f32, (f32, f32), f32) {
+    let left_strike_u = (pet.left_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
+    let right_strike_u = (pet.right_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
+
+    let (first_left, first_any, last_right, last_any) =
+        analytic_pressed_key_anchors(kb_rect, &pet.pressed_keys);
+
+    let left_target = if left_strike_u > 0.02 {
+        let key_pt = first_left
+            .or(first_any)
+            .unwrap_or((kb_rect.x + kb_rect.w * 0.30, kb_rect.y + kb_rect.h * 0.52));
+        let blend = (left_strike_u * PI).sin().max(0.45);
+        (
+            pointer_anchor.0 + (key_pt.0 - pointer_anchor.0) * blend,
+            pointer_anchor.1 + (key_pt.1 - pointer_anchor.1) * blend,
+        )
+    } else {
+        pointer_anchor
+    };
+
+    let right_idle = (kb_rect.x + kb_rect.w * 0.77, kb_rect.y + 4.0);
+    let right_target = if right_strike_u > 0.02 {
+        let key_pt = last_right
+            .or(last_any)
+            .unwrap_or((kb_rect.x + kb_rect.w * 0.68, kb_rect.y + kb_rect.h * 0.52));
+        let blend = (right_strike_u * PI).sin().max(0.5);
+        (
+            right_idle.0 + (key_pt.0 - right_idle.0) * blend,
+            right_idle.1 + (key_pt.1 - right_idle.1) * blend,
+        )
+    } else {
+        right_idle
+    };
+
+    (left_target, left_strike_u, right_target, right_strike_u)
+}
+
+#[allow(clippy::type_complexity)]
+fn analytic_pressed_key_anchors(
+    rect: DesignRect,
+    pressed_keys: &BTreeSet<String>,
+) -> (
+    Option<(f32, f32)>,
+    Option<(f32, f32)>,
+    Option<(f32, f32)>,
+    Option<(f32, f32)>,
+) {
+    if pressed_keys.is_empty() {
+        return (None, None, None, None);
+    }
+    let mut active_slots = BTreeSet::new();
+    for key_id in pressed_keys {
+        active_slots.insert(resolve_65_key_slot(key_id));
+    }
+
+    let pad_x = 5.5;
+    let pad_y = 5.0;
+    let inner_w = rect.w - pad_x * 2.0;
+    let inner_h = rect.h - pad_y * 2.0;
+    let gap = 1.6_f32;
+    let row_h = (inner_h - gap * 4.0) / 5.0;
+    let unit_w = (inner_w - gap * 14.0) / 15.0;
+
+    let mut first_left = None;
+    let mut first_any = None;
+    let mut last_right = None;
+    let mut last_any = None;
+
+    let mut record = |cx: f32, cy: f32, is_left: bool| {
+        if first_any.is_none() {
+            first_any = Some((cx, cy));
+        }
+        last_any = Some((cx, cy));
+        if is_left && first_left.is_none() {
+            first_left = Some((cx, cy));
+        }
+        if !is_left {
+            last_right = Some((cx, cy));
+        }
+    };
+
+    for &(r, c) in &active_slots {
+        let ky0 = rect.y + pad_y + (r as f32) * (row_h + gap);
+        let cy = ky0 + row_h * 0.5;
+        if r < 4 {
+            let kx0 = rect.x + pad_x + (c as f32) * (unit_w + gap);
+            record(kx0 + unit_w * 0.5, cy, c < 7);
+        } else {
+            let (start_c, span_cols) = if (3..9).contains(&c) { (3, 6) } else { (c, 1) };
+            let kx0 = rect.x + pad_x + (start_c as f32) * (unit_w + gap);
+            let kw = (span_cols as f32) * unit_w + ((span_cols - 1) as f32) * gap;
+            record(kx0 + kw * 0.5, cy, start_c < 7);
+        }
+    }
+
+    (first_left, first_any, last_right, last_any)
+}
+
+fn emit_arm_and_paw_analytic(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    shoulder: (f32, f32),
+    paw_pos: (f32, f32),
+    strike_impulse: f32,
+) {
+    let ctrl_x = (shoulder.0 + paw_pos.0) * 0.5 + (paw_pos.0 - shoulder.0) * 0.16;
+    let ctrl_y = (shoulder.1 + paw_pos.1) * 0.5 - 6.0;
+    // Midpoint at t = 0.5 of quadratic Bezier (shoulder, ctrl, paw_pos)
+    let mid = (
+        0.25 * shoulder.0 + 0.5 * ctrl_x + 0.25 * paw_pos.0,
+        0.25 * shoulder.1 + 0.5 * ctrl_y + 0.25 * paw_pos.1,
+    );
+    emit(AnalyticPrimitive::Capsule {
+        a: shoulder,
+        b: mid,
+        radius: 8.4,
+    });
+    emit(AnalyticPrimitive::Capsule {
+        a: mid,
+        b: paw_pos,
+        radius: 8.4,
+    });
+
+    if strike_impulse > 0.12 {
+        let ring_r = 12.9 + (1.0 - strike_impulse) * 7.5;
+        emit(AnalyticPrimitive::Ellipse {
+            cx: paw_pos.0,
+            cy: paw_pos.1,
+            rx: ring_r,
+            ry: ring_r,
+        });
+    } else {
+        emit(AnalyticPrimitive::Ellipse {
+            cx: paw_pos.0,
+            cy: paw_pos.1,
+            rx: 12.0,
+            ry: 9.5,
+        });
+    }
+}
+
+fn emit_speech_bubble_analytic(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    bubble: &SpeechBubble,
+    anchor_cx: f32,
+    anchor_bottom_y: f32,
+) {
+    if bubble.alpha_factor() <= 0.01 {
+        return;
+    }
+    let font_size = 11.5_f32;
+    let line_height = 15.0_f32;
+    let max_text_w = 216.0_f32;
+    let trimmed = bubble.text.trim();
+    let (est_w, lines) = if trimmed.is_empty() {
+        (24.0_f32, 1_usize)
+    } else {
+        let raw_w: f32 = trimmed
+            .chars()
+            .map(|ch| match ch {
+                ' ' => 0.33 * font_size,
+                '!' | '.' | ',' | ':' | ';' | '\'' | '|' | 'i' | 'l' | 'I' => 0.38 * font_size,
+                'W' | 'M' | '@' | '%' | 'm' | 'w' => 0.80 * font_size,
+                c if c.is_ascii() => 0.60 * font_size,
+                c if (c as u32) >= 0x1F000 => 1.28 * font_size,
+                _ => 1.04 * font_size,
+            })
+            .sum();
+        let line_cnt = ((raw_w / max_text_w).ceil() as usize).clamp(1, 3);
+        (raw_w.min(max_text_w).max(18.0), line_cnt)
+    };
+
+    let box_w = (est_w + 22.0 + 6.0).clamp(46.0, 260.0);
+    let box_h = ((lines as f32) * line_height + 15.0).clamp(28.0, 66.0);
+    let box_x = (anchor_cx - box_w * 0.5).clamp(16.0, CANONICAL_LOGICAL_WIDTH - 16.0 - box_w);
+    let box_y = (anchor_bottom_y - box_h - 7.0).max(12.0);
+
+    emit(AnalyticPrimitive::RoundedRect {
+        rect: DesignRect::new(box_x - 0.8, box_y - 0.8, box_w + 1.6, box_h + 3.0),
+        radius: 11.0,
+    });
+    let tip_x = anchor_cx.clamp(box_x + 14.0, box_x + box_w - 14.0);
+    emit(AnalyticPrimitive::Triangle {
+        pts: [
+            (tip_x - 6.5, box_y + box_h - 1.5),
+            (tip_x, box_y + box_h + 6.8),
+            (tip_x + 6.5, box_y + box_h - 1.5),
+        ],
+    });
+}
+
+fn emit_inline_chat_analytic(emit: &mut impl FnMut(AnalyticPrimitive)) {
+    emit(AnalyticPrimitive::RoundedRect {
+        rect: DesignRect::new(19.2, 281.2, 276.6, 29.6),
+        radius: 10.5,
+    });
+}
+
+fn emit_inflated_pill(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    rect: DesignRect,
+    pad: f32,
+    radius: f32,
+) {
+    emit(AnalyticPrimitive::RoundedRect {
+        rect: DesignRect::new(
+            rect.x - pad,
+            rect.y - pad,
+            rect.w + pad * 2.0,
+            rect.h + pad * 2.0,
+        ),
+        radius,
+    });
 }
 
 /// Top-level scene renderer painting `RenderScene` into a cleared `tiny_skia::Pixmap`.

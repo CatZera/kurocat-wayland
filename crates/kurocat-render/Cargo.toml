@@ -1,6 +1,6 @@
 [package]
 name = "kurocat-render"
-description = "PetRenderer trait, tiny-skia procedural 2D cat rendering, and pixel-alpha hit-mask generation"
+description = "Presentation-capable PetRenderer boundary, tiny-skia 2D rendering, and CPU Analytic Hit-Mask generation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

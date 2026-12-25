@@ -365,7 +365,7 @@ pub fn output_logical_size_from_mode(
 /// - Full logical surface while dragging or while inline chat is active.
 /// - Empty region (`0` rects) when `click_through_locked` is enabled (100% click-through).
 /// - Full logical surface fallback if `hit_mask` is unexpectedly empty while unlocked.
-/// - Otherwise the compact pixel-exact `hit_mask` rectangles from `PetRenderer`.
+/// - Otherwise the compact **Analytic Hit-Mask** rectangles from `PetRenderer` (ADR 0007).
 pub fn effective_input_region(
     hit_mask: &[LogicalRect],
     logical_w: u32,
