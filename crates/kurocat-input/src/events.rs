@@ -7,7 +7,7 @@
 use std::path::Path;
 
 /// Mouse or touchpad button identifier reported by `evdev`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MouseBtn {
     Left,
     Right,

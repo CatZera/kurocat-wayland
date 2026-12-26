@@ -4,11 +4,12 @@ use std::fs;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::time::{Duration, Instant};
 
+use kurocat_core::animation::PetExpression;
 use kurocat_core::ipc::{
-    DaemonSnapshot, OverlayMode, PanelCommand, PendingFriendRequest, VisitConnectionState,
-    VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+    ConnectedOutput, DaemonSnapshot, OverlayMode, PanelCommand, PendingFriendRequest,
+    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
 };
-use kurocat_core::state::GuestDockMode;
+use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_panel::{
     render_panel, DoorPolicy, IpcError, PanelIpcClient, PanelIpcEvent, PanelIpcServer,
     PanelMessage, PanelModel, PanelTab, PanelThemeMode, PanelToDaemon,
@@ -75,6 +76,17 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         })
         .expect("send breed");
     client1
+        .send_command(PanelCommand::SetOutputAffinity {
+            display_id: Some("DP-2".to_string()),
+        })
+        .expect("send output affinity");
+    client1
+        .send_command(PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: false,
+            hide_app_ids: vec!["mpv".to_string(), "obs".to_string()],
+        })
+        .expect("send niri awareness config");
+    client1
         .send(PanelToDaemon::ResetPosition)
         .expect("send reset position");
     client1
@@ -122,6 +134,29 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         }
     );
 
+    let cmd_affinity = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd_affinity,
+        PanelCommand::SetOutputAffinity {
+            display_id: Some("DP-2".to_string()),
+        }
+    );
+
+    let cmd_niri = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd_niri,
+        PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: false,
+            hide_app_ids: vec!["mpv".to_string(), "obs".to_string()],
+        }
+    );
+
     let cmd4 = tokio::time::timeout(Duration::from_secs(2), server.recv())
         .await
         .unwrap()
@@ -130,6 +165,20 @@ async fn bidirectional_unix_socket_snapshot_push_command_delivery_and_disconnect
         PanelCommand::UpdateSettings { settings } => {
             assert_eq!(settings.x, None);
             assert_eq!(settings.y, None);
+            assert_eq!(
+                settings.display_id.as_deref(),
+                Some("DP-2"),
+                "back-to-back ResetPosition must preserve optimistic displayId mutation"
+            );
+            assert!(
+                !settings.hide_on_niri_overview(),
+                "back-to-back ResetPosition must preserve optimistic hideOnNiriOverview mutation"
+            );
+            assert_eq!(
+                settings.niri_hide_app_ids(),
+                vec!["mpv", "obs"],
+                "back-to-back ResetPosition must preserve optimistic niriHideAppIds mutation"
+            );
         }
         other => panic!("expected UpdateSettings for ResetPosition, got {other:?}"),
     }
@@ -262,9 +311,17 @@ fn synchronous_non_tokio_ipc_stale_socket_cleanup_and_active_daemon_guard() {
 
 #[test]
 fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
-    let snap = DaemonSnapshot {
+    let mut snap = DaemonSnapshot {
         overlay_mode: OverlayMode::GracefulFallback,
         global_input_active: false,
+        connected_outputs: vec![ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Built-in".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.6667,
+        }],
+        active_output: Some("eDP-1".to_string()),
         visit: VisitStatusSummary {
             my_uid: "KC-7K9M3P2".to_string(),
             my_nick: "小黑猫".to_string(),
@@ -309,19 +366,243 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
         },
         ..Default::default()
     };
+    snap.settings.display_id = Some("DP-2".to_string()); // Also exercises offline monitor badge & banner!
 
     let mut model = PanelModel::from_snapshot(snap);
-    for width in [260.0_f32, 360.0, 480.0, 720.0] {
-        let _ = model.update(PanelMessage::WindowResized {
-            width,
-            height: 640.0,
-        });
-        for theme in [PanelThemeMode::Dark, PanelThemeMode::Light] {
-            model.theme_mode = theme;
-            for tab in [PanelTab::Settings, PanelTab::Visit] {
-                let _ = model.update(PanelMessage::SelectTab(tab));
-                let _element = render_panel(&model);
+    for compositor_active in [false, true] {
+        model.snapshot.compositor_awareness_active = compositor_active;
+        if compositor_active {
+            model
+                .snapshot
+                .settings
+                .set_niri_hide_app_ids(vec!["mpv".to_string(), "steam_app_730".to_string()]);
+            model.niri_hide_app_ids_input = "mpv, steam_app_730".to_string();
+        }
+        for width in [260.0_f32, 360.0, 480.0, 720.0] {
+            let _ = model.update(PanelMessage::WindowResized {
+                width,
+                height: 640.0,
+            });
+            for theme in [PanelThemeMode::Dark, PanelThemeMode::Light] {
+                model.theme_mode = theme;
+                for tab in [PanelTab::Settings, PanelTab::Visit] {
+                    let _ = model.update(PanelMessage::SelectTab(tab));
+                    let _element = render_panel(&model);
+                }
             }
         }
     }
+}
+
+#[tokio::test]
+async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_losslessly() {
+    use kurocat_core::profile::{load_settings_from_path, save_settings_in, settings_path_in};
+    use kurocat_core::CollarColor;
+    use kurocat_panel::PanelEffect;
+    use serde_json::json;
+
+    let dir = tempdir().expect("create temp dir");
+    let sock_path = dir.path().join("kurocat-wayland.sock");
+    let profile_dir = dir.path().join("profile");
+
+    let mut initial = DaemonSnapshot::default();
+    initial.settings.cat_breed = "ragdoll".to_string();
+    initial.settings.extra.insert(
+        "catNameTags".to_string(),
+        json!({
+            "ragdoll": { "hidden": false, "name": "糯米", "material": "rose" }
+        }),
+    );
+    initial.settings.extra.insert(
+        "unknownUpstreamSetting".to_string(),
+        json!({ "keep": true, "count": 9 }),
+    );
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial).expect("bind server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+
+    let PanelIpcEvent::Snapshot(welcome) =
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected welcome snapshot");
+    };
+
+    let mut model = PanelModel::from_snapshot(*welcome);
+    assert_eq!(model.cat_name_tag_input, "糯米");
+
+    let mut outbound = Vec::new();
+    outbound.extend(model.update(PanelMessage::ToggleTrackpadEnabled(true)));
+    outbound.extend(model.update(PanelMessage::TogglePureDeskMode(true)));
+    outbound.extend(model.update(PanelMessage::ToggleShowKeyBubbles(false)));
+    outbound.extend(model.update(PanelMessage::SelectCollarColor(CollarColor::Pink)));
+    let _ = model.update(PanelMessage::CatNameTagInputChanged("糯米团".to_string()));
+    outbound.extend(model.update(PanelMessage::SubmitCatNameTag));
+
+    for fx in outbound {
+        if let PanelEffect::SendIpc(msg) = fx {
+            client.send(msg).expect("send IPC msg");
+        }
+    }
+
+    let mut latest_settings = None;
+    for _ in 0..5 {
+        let cmd = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let PanelCommand::UpdateSettings { settings } = cmd {
+            latest_settings = Some(*settings);
+        }
+    }
+
+    let final_settings = latest_settings.expect("received UpdateSettings");
+    save_settings_in(&profile_dir, &final_settings).expect("save to Drop-In Profile");
+
+    let disk = load_settings_from_path(&settings_path_in(&profile_dir)).expect("reload from disk");
+    assert!(disk.trackpad_enabled);
+    assert!(disk.desk_peripherals_hidden());
+    assert!(!disk.show_key_bubbles);
+    assert_eq!(disk.collar_color(), CollarColor::Pink);
+    assert_eq!(disk.cat_name_tag_name("ragdoll"), "糯米团");
+    assert_eq!(disk.extra["catNameTags"]["ragdoll"]["hidden"], json!(false));
+    assert_eq!(
+        disk.extra["catNameTags"]["ragdoll"]["material"],
+        json!("rose")
+    );
+    assert_eq!(
+        disk.extra.get("unknownUpstreamSetting"),
+        Some(&json!({ "keep": true, "count": 9 }))
+    );
+
+    client.disconnect();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn unix_socket_ipc_round_trips_hover_fade_purr_autostart_expressions_nick_prop_dock_and_inline_chat(
+) {
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-wayland.sock");
+    let mut server =
+        PanelIpcServer::bind_at(&sock_path, DaemonSnapshot::default()).expect("bind IPC server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+    let _welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected_cmds = vec![
+        PanelCommand::SetHoverFadeMode { enabled: true },
+        PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: false,
+            idle_purr_enabled: true,
+            sound_muted: false,
+            sound_volume: 0.9,
+        },
+        PanelCommand::SetAutostart { enabled: true },
+        PanelCommand::SetExpression {
+            expression: PetExpression::Wink,
+        },
+        PanelCommand::VisitUpdateNick {
+            nick: "糯米团子".to_string(),
+        },
+        PanelCommand::VisitSetProp {
+            prop: CompanionProp::Cafe,
+        },
+        PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::CoType,
+        },
+        PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::EdgeLeft,
+        },
+        PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::EdgeRight,
+        },
+        PanelCommand::OpenInlineChat { guest: true },
+    ];
+
+    for cmd in &expected_cmds {
+        client.send_command(cmd.clone()).expect("send command");
+    }
+
+    for expected in &expected_cmds {
+        let received = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, expected);
+    }
+
+    // Verify server's optimistic cached snapshot reflects mutations immediately
+    let cached = server.latest_snapshot();
+    assert!(cached.settings.hover_fade_enabled());
+    assert!(cached.settings.idle_purr_enabled);
+    assert!(cached.settings.autostart_enabled());
+    assert_eq!(cached.active_expression, PetExpression::Wink);
+    assert_eq!(cached.visit.my_nick, "糯米团子");
+    assert_eq!(cached.visit.my_prop, CompanionProp::Cafe);
+    assert_eq!(cached.visit.dock_mode, GuestDockMode::EdgeRight);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn bind_at_with_waker_wakes_sleeping_daemon_immediately_with_message_queued() {
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-waker.sock");
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    let mut server =
+        PanelIpcServer::bind_at_with_waker(&sock_path, DaemonSnapshot::default(), move || {
+            let _ = wake_tx.send(());
+        })
+        .expect("bind IPC server with waker");
+
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+    let _welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("welcome timeout")
+        .expect("welcome event");
+
+    // Connecting alone must not fire spurious message wakeups
+    assert!(wake_rx.try_recv().is_err());
+
+    let sent_at = Instant::now();
+    client
+        .send_command(PanelCommand::SetPetVisible { visible: false })
+        .expect("send hide command");
+
+    // Simulate a 0 Hz / hidden daemon blocked on a 2s poll timeout: waker must interrupt immediately!
+    tokio::task::spawn_blocking(move || {
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected immediate waker notification");
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        sent_at.elapsed() < Duration::from_millis(250),
+        "expected instantaneous IPC wakeup (<250ms), took {:?}",
+        sent_at.elapsed()
+    );
+    // Message must already be queued in inbound_rx when the waker fires
+    assert_eq!(
+        server.try_recv_message(),
+        Some(PanelToDaemon::Command(PanelCommand::SetPetVisible {
+            visible: false,
+        }))
+    );
+
+    server.shutdown();
 }

@@ -1,9 +1,9 @@
 //! Lightweight procedural audio synthesis and playback (`rodio`, zero binary audio assets).
 //!
-//! Synthesizes short, cozy sine/envelope PCM waveforms in memory (`TypingTap`, `PetClick`,
-//! `PetMeow`, `KnockChime`, `BubblePop`), strictly honoring `ProfileSettings` (`soundEnabled`,
-//! `typingSoundEnabled`, `soundMuted`, `soundVolume`) and degrading gracefully to a silent
-//! no-op when no ALSA/PipeWire audio output device is present.
+//! Synthesizes short, cozy sine/envelope PCM waveforms in memory (`TypingTap`, `MouseClick`,
+//! `PetClick`, `PetMeow`, `KnockChime`, `BubblePop`, `Purr`), strictly honoring `ProfileSettings`
+//! (`soundEnabled`, `typingSoundEnabled`, `idlePurrEnabled`, `soundMuted`, `soundVolume`) and
+//! degrading gracefully to a silent no-op when no ALSA/PipeWire audio output device is present.
 
 use std::f32::consts::{PI, TAU};
 use std::num::NonZero;
@@ -20,11 +20,16 @@ pub const AUDIO_SAMPLE_RATE: u32 = 44_100;
 /// Minimum interval between consecutive `TypingTap` cues so rapid typing bursts never clip.
 pub const TYPING_TAP_MIN_INTERVAL: Duration = Duration::from_millis(22);
 
+/// Minimum interval between consecutive `Purr` cues so rapid petting clicks never stack/clip.
+pub const PURR_MIN_INTERVAL: Duration = Duration::from_millis(550);
+
 /// Procedural sound cues played by the resident daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SoundCue {
     /// Subtle soft PBT/wooden keycap tap on local typing.
     TypingTap,
+    /// Subtle crisp micro-switch click on global mouse button press.
+    MouseClick,
     /// Soft chirp/pop when booping nose or patting the pet.
     PetClick,
     /// Gentle melodic cat meow glide on tail tap or playful reaction.
@@ -33,15 +38,19 @@ pub enum SoundCue {
     KnockChime,
     /// Soft bubble pop when a speech or Visit chat bubble appears.
     BubblePop,
+    /// Gentle low-frequency cat purr rumble during petting or dozing (`idlePurrEnabled`).
+    Purr,
 }
 
 impl SoundCue {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::TypingTap,
+        Self::MouseClick,
         Self::PetClick,
         Self::PetMeow,
         Self::KnockChime,
         Self::BubblePop,
+        Self::Purr,
     ];
 }
 
@@ -78,7 +87,10 @@ impl AudioConfig {
         if !self.sound_enabled || self.sound_muted {
             return None;
         }
-        if cue == SoundCue::TypingTap && !self.typing_sound_enabled {
+        if matches!(cue, SoundCue::TypingTap | SoundCue::MouseClick) && !self.typing_sound_enabled {
+            return None;
+        }
+        if cue == SoundCue::Purr && !self.idle_purr_enabled {
             return None;
         }
         let vol = normalize_sound_volume(self.sound_volume) as f32;
@@ -122,10 +134,12 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
 
     let duration_secs = match cue {
         SoundCue::TypingTap => 0.034,
+        SoundCue::MouseClick => 0.028,
         SoundCue::PetClick => 0.055,
         SoundCue::PetMeow => 0.190,
         SoundCue::KnockChime => 0.250,
         SoundCue::BubblePop => 0.046,
+        SoundCue::Purr => 0.720,
     };
 
     let total_samples = ((duration_secs * sr).round() as usize).max(8);
@@ -149,6 +163,16 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
                 let transient_env = (-t * 420.0).exp();
                 0.18 * (0.78 * phase_primary.sin() * body_env
                     + 0.22 * phase_secondary.sin() * transient_env)
+            }
+            SoundCue::MouseClick => {
+                // Subtle micro-switch snap: 1120 -> 640 Hz crisp transient + 280 Hz soft shell resonance
+                let f_snap = 1120.0 - 480.0 * progress;
+                phase_primary = (phase_primary + TAU * f_snap / sr).rem_euclid(TAU);
+                phase_secondary = (phase_secondary + TAU * 280.0 / sr).rem_euclid(TAU);
+                let snap_env = (-t * 310.0).exp();
+                let body_env = (-t * 125.0).exp();
+                0.15 * (0.58 * phase_primary.sin() * snap_env
+                    + 0.42 * phase_secondary.sin() * body_env)
             }
             SoundCue::PetClick => {
                 // Cute rising boop chirp: 520 -> 880 Hz
@@ -191,6 +215,19 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
                 let env = (-t * 50.0).exp();
                 0.20 * phase_primary.sin() * env
             }
+            SoundCue::Purr => {
+                // Warm low-frequency cat purr: ~27 Hz laryngeal rumble + 2nd/3rd warm harmonics
+                // modulated by a 25 Hz rhythmic purr flutter and soft breath swell.
+                let f0 = 26.5 + 1.8 * (PI * progress).sin();
+                phase_primary = (phase_primary + TAU * f0 / sr).rem_euclid(TAU);
+                phase_secondary = (phase_secondary + TAU * (f0 * 2.0) / sr).rem_euclid(TAU);
+                let flutter = 0.56 + 0.44 * (0.5 * (1.0 - (TAU * 25.0 * t).cos()));
+                let swell = (PI * progress).sin().max(0.0).powf(0.55);
+                let rumble = 0.52 * phase_primary.sin()
+                    + 0.33 * phase_secondary.sin()
+                    + 0.15 * (phase_primary * 3.0).sin();
+                0.23 * rumble * flutter * swell
+            }
         };
 
         out.push((raw * win * vol).clamp(-1.0, 1.0));
@@ -203,8 +240,10 @@ pub fn synthesize_cue_samples(cue: SoundCue, volume: f32, sample_rate: u32) -> V
 pub struct AudioEngine {
     config: AudioConfig,
     sink: Option<MixerDeviceSink>,
-    unit_templates: [(SoundCue, Arc<[f32]>); 5],
+    unit_templates: [(SoundCue, Arc<[f32]>); 7],
     last_typing_tap: Option<Instant>,
+    last_mouse_click: Option<Instant>,
+    last_purr: Option<Instant>,
     played_count: u64,
 }
 
@@ -252,6 +291,8 @@ impl AudioEngine {
             sink,
             unit_templates,
             last_typing_tap: None,
+            last_mouse_click: None,
+            last_purr: None,
             played_count: 0,
         }
     }
@@ -279,6 +320,20 @@ impl AudioEngine {
                 }
             }
             self.last_typing_tap = Some(now);
+        } else if cue == SoundCue::MouseClick {
+            if let Some(prev) = self.last_mouse_click {
+                if now.saturating_duration_since(prev) < TYPING_TAP_MIN_INTERVAL {
+                    return None;
+                }
+            }
+            self.last_mouse_click = Some(now);
+        } else if cue == SoundCue::Purr {
+            if let Some(prev) = self.last_purr {
+                if now.saturating_duration_since(prev) < PURR_MIN_INTERVAL {
+                    return None;
+                }
+            }
+            self.last_purr = Some(now);
         }
 
         let template = self
@@ -418,5 +473,114 @@ mod tests {
             .prepare_samples(SoundCue::PetMeow, t0 + Duration::from_secs(3))
             .is_none());
         assert_eq!(engine.played_count(), 3);
+    }
+
+    #[test]
+    fn mouse_click_cue_honors_typing_sound_sound_enabled_and_mute_gates() {
+        let mut cfg = AudioConfig {
+            sound_enabled: true,
+            typing_sound_enabled: false,
+            idle_purr_enabled: false,
+            sound_muted: false,
+            sound_volume: 0.75,
+        };
+        let mut engine = AudioEngine::new_headless(cfg);
+        let t0 = Instant::now();
+
+        // Suppressed when typing_sound_enabled == false
+        assert!(engine.prepare_samples(SoundCue::MouseClick, t0).is_none());
+
+        // Audible when typing_sound_enabled && sound_enabled && !sound_muted
+        cfg.typing_sound_enabled = true;
+        engine.set_config(cfg);
+        assert!(engine.prepare_samples(SoundCue::MouseClick, t0).is_some());
+        // Rate-limited within 22ms burst
+        assert!(engine
+            .prepare_samples(SoundCue::MouseClick, t0 + Duration::from_millis(5))
+            .is_none());
+
+        // Suppressed when muted or master sound disabled
+        cfg.sound_muted = true;
+        engine.set_config(cfg);
+        assert!(engine
+            .prepare_samples(SoundCue::MouseClick, t0 + Duration::from_secs(1))
+            .is_none());
+
+        cfg.sound_muted = false;
+        cfg.sound_enabled = false;
+        engine.set_config(cfg);
+        assert!(engine
+            .prepare_samples(SoundCue::MouseClick, t0 + Duration::from_secs(2))
+            .is_none());
+    }
+
+    #[test]
+    fn procedural_purr_is_gentle_low_frequency_and_gated_by_idle_purr_enabled() {
+        let purr = synthesize_cue_samples(SoundCue::Purr, 1.0, AUDIO_SAMPLE_RATE);
+        assert!(
+            purr.len() >= 26_000,
+            "expected cozy ~0.65s+ purr waveform, got {} samples",
+            purr.len()
+        );
+        assert_eq!(purr.first().copied(), Some(0.0));
+        assert_eq!(purr.last().copied(), Some(0.0));
+
+        // Estimate fundamental/dominant frequency via zero crossings (< 180 Hz low-frequency rumble)
+        let mut zero_crossings = 0_usize;
+        for pair in purr.windows(2) {
+            if (pair[0] >= 0.0 && pair[1] < 0.0) || (pair[0] < 0.0 && pair[1] >= 0.0) {
+                zero_crossings += 1;
+            }
+        }
+        let duration_secs = purr.len() as f32 / AUDIO_SAMPLE_RATE as f32;
+        let est_hz = (zero_crossings as f32 * 0.5) / duration_secs;
+        assert!(
+            (20.0..180.0).contains(&est_hz),
+            "expected low-frequency purr rumble (20..180 Hz), got {est_hz:.1} Hz"
+        );
+
+        let peak = purr.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            (0.08..=0.40).contains(&peak),
+            "expected gentle purr amplitude in 0.08..=0.40, got {peak}"
+        );
+
+        // Default idle_purr_enabled = false -> SoundCue::Purr suppressed even when sound is enabled
+        let t0 = Instant::now();
+        let mut engine = AudioEngine::new_headless(AudioConfig::default());
+        assert!(!AudioConfig::default().idle_purr_enabled);
+        assert!(engine.prepare_samples(SoundCue::Purr, t0).is_none());
+
+        // Enabling idle_purr_enabled allows Purr, rate-limited by PURR_MIN_INTERVAL
+        engine.set_config(AudioConfig {
+            sound_enabled: true,
+            typing_sound_enabled: false,
+            idle_purr_enabled: true,
+            sound_muted: false,
+            sound_volume: 0.75,
+        });
+        assert!(engine.prepare_samples(SoundCue::Purr, t0).is_some());
+        assert!(engine
+            .prepare_samples(SoundCue::Purr, t0 + Duration::from_millis(120))
+            .is_none());
+        assert!(engine
+            .prepare_samples(
+                SoundCue::Purr,
+                t0 + PURR_MIN_INTERVAL + Duration::from_millis(20)
+            )
+            .is_some());
+        assert_eq!(engine.played_count(), 2);
+
+        // Muting or disabling master sound suppresses Purr immediately
+        engine.set_config(AudioConfig {
+            sound_enabled: true,
+            typing_sound_enabled: false,
+            idle_purr_enabled: true,
+            sound_muted: true,
+            sound_volume: 0.75,
+        });
+        assert!(engine
+            .prepare_samples(SoundCue::Purr, t0 + Duration::from_secs(3))
+            .is_none());
     }
 }

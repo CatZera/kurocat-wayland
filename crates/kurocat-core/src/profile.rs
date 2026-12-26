@@ -17,10 +17,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::breeds::DEFAULT_BREED_ID;
+use crate::breeds::{canonical_breed_id, CollarColor, DEFAULT_BREED_ID};
 
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const CLIENT_UID_FILE_NAME: &str = ".client-uid";
+pub const EXTRA_KEY_DESK_PERIPHERALS_HIDDEN: &str = "deskPeripheralsHidden";
+pub const EXTRA_KEY_COLLAR_COLOR: &str = "collarColor";
+pub const EXTRA_KEY_CAT_NAME_TAGS: &str = "catNameTags";
+pub const MAX_CAT_NAME_TAG_CHARS: usize = 16;
+
+/// Local-only `ProfileSettings.extra` key toggling 0-FPS hide when Niri Overview opens (default `true`).
+pub const EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW: &str = "hideOnNiriOverview";
+
+/// Local-only `ProfileSettings.extra` key listing case-insensitive Wayland `app_id`s that hide the pet on Niri.
+pub const EXTRA_KEY_NIRI_HIDE_APP_IDS: &str = "niriHideAppIds";
+
+/// Official `settings.json` extra key controlling hover-fade dimming (`"off"` / `"on"`).
+pub const EXTRA_KEY_HOVER_FADE_MODE: &str = "hoverFadeMode";
+
+/// Official `settings.json` extra key controlling login autostart (`bool`).
+pub const EXTRA_KEY_AUTOSTART: &str = "autostart";
+
+/// Standard XDG autostart desktop entry filename inside `<XDG_CONFIG_HOME or ~/.config>/autostart/`.
+pub const AUTOSTART_DESKTOP_FILE_NAME: &str = "com.kurocat.pet.desktop";
 
 /// Phase 2 profile files that Phase 1 must never read, modify, or delete (ADR 0002).
 pub const UNTOUCHED_PHASE2_FILES: &[&str] = &[
@@ -159,6 +178,50 @@ pub fn normalize_menu_height(raw: Option<f64>) -> Option<f64> {
         .map(|v| v.clamp(MENU_HEIGHT_MIN, MENU_HEIGHT_MAX))
 }
 
+/// Normalize optional `Output Affinity` monitor connector name (`displayId`),
+/// trimming whitespace and mapping blank strings to `None` (`Auto`).
+pub fn normalize_display_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Normalize an iterator of Niri auto-hide `app_id` entries: splits embedded commas/newlines,
+/// trims whitespace, drops empty items, and deduplicates case-insensitively while preserving display casing.
+pub fn normalize_niri_hide_app_ids<I, S>(items: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        for part in item.as_ref().split([',', '\n', '\r']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Parse a comma- or newline-separated user input string into normalized `niriHideAppIds`.
+pub fn parse_niri_hide_app_ids(raw: &str) -> Vec<String> {
+    normalize_niri_hide_app_ids(std::iter::once(raw))
+}
+
+/// Sanitize a per-breed `catNameTags.<breed>.name` string (collapsing whitespace and capping length).
+pub fn sanitize_cat_name_tag(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(MAX_CAT_NAME_TAG_CHARS).collect()
+}
+
 /// Lossless `Drop-In Profile` representation of `~/.config/kuro-cat-pet/settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +230,9 @@ pub struct ProfileSettings {
     pub x: Option<i32>,
     #[serde(default)]
     pub y: Option<i32>,
+    /// Optional persistent Wayland output connector binding (`None` = auto-follow focused output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
     #[serde(default = "default_scale")]
     pub scale: f64,
     #[serde(default = "default_opacity")]
@@ -231,6 +297,7 @@ impl Default for ProfileSettings {
         Self {
             x: None,
             y: None,
+            display_id: None,
             scale: default_scale(),
             opacity: default_opacity(),
             always_on_top: true,
@@ -266,6 +333,7 @@ impl ProfileSettings {
     /// Clamp numeric settings to valid bounds and repair empty strings in place
     /// without altering unknown `extra` fields or valid Phase 2 breed IDs.
     pub fn normalize(&mut self) {
+        self.display_id = normalize_display_id(self.display_id.as_deref());
         self.scale = normalize_scale(self.scale);
         self.opacity = normalize_opacity(self.opacity);
         self.sound_volume = normalize_sound_volume(self.sound_volume);
@@ -299,6 +367,270 @@ impl ProfileSettings {
     pub fn normalized(mut self) -> Self {
         self.normalize();
         self
+    }
+
+    /// Returns whether Niri `Compositor Awareness` should unmap the `Overlay Surface` while
+    /// Niri Overview is open (`settings.json` `extra["hideOnNiriOverview"]`, default `true`).
+    pub fn hide_on_niri_overview(&self) -> bool {
+        self.extra
+            .get(EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// Persist `hideOnNiriOverview` inside `ProfileSettings.extra` losslessly.
+    pub fn set_hide_on_niri_overview(&mut self, enabled: bool) {
+        self.extra.insert(
+            EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+    }
+
+    /// Return the normalized local `niriHideAppIds` list from `ProfileSettings.extra` (default empty).
+    pub fn niri_hide_app_ids(&self) -> Vec<String> {
+        match self.extra.get(EXTRA_KEY_NIRI_HIDE_APP_IDS) {
+            Some(serde_json::Value::Array(items)) => {
+                normalize_niri_hide_app_ids(items.iter().filter_map(serde_json::Value::as_str))
+            }
+            Some(serde_json::Value::String(raw)) => parse_niri_hide_app_ids(raw),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Persist normalized `niriHideAppIds` inside `ProfileSettings.extra` losslessly.
+    pub fn set_niri_hide_app_ids(&mut self, app_ids: Vec<String>) {
+        let normalized = normalize_niri_hide_app_ids(app_ids);
+        self.extra.insert(
+            EXTRA_KEY_NIRI_HIDE_APP_IDS.to_string(),
+            serde_json::Value::Array(
+                normalized
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    /// Returns `true` when `app_id` case-insensitively matches any configured entry in `niriHideAppIds`.
+    pub fn matches_niri_hide_app_id(&self, app_id: &str) -> bool {
+        let target = app_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        match self.extra.get(EXTRA_KEY_NIRI_HIDE_APP_IDS) {
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .flat_map(|s| s.split([',', '\n', '\r']))
+                .map(str::trim)
+                .any(|entry| !entry.is_empty() && entry.eq_ignore_ascii_case(target)),
+            Some(serde_json::Value::String(raw)) => raw
+                .split([',', '\n', '\r'])
+                .map(str::trim)
+                .any(|entry| !entry.is_empty() && entry.eq_ignore_ascii_case(target)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when peripheral-free `pure` desk mode (`deskPeripheralsHidden`) is enabled.
+    pub fn desk_peripherals_hidden(&self) -> bool {
+        self.extra
+            .get(EXTRA_KEY_DESK_PERIPHERALS_HIDDEN)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Persist peripheral-free `pure` desk mode (`deskPeripheralsHidden`) into `self.extra`.
+    pub fn set_desk_peripherals_hidden(&mut self, hidden: bool) {
+        self.extra.insert(
+            EXTRA_KEY_DESK_PERIPHERALS_HIDDEN.to_string(),
+            serde_json::Value::Bool(hidden),
+        );
+    }
+
+    /// Read configured `collarColor` from `self.extra` (defaulting to [`CollarColor::None`]).
+    pub fn collar_color(&self) -> CollarColor {
+        self.extra
+            .get(EXTRA_KEY_COLLAR_COLOR)
+            .and_then(serde_json::Value::as_str)
+            .map(CollarColor::from_wire_str)
+            .unwrap_or(CollarColor::None)
+    }
+
+    /// Persist `collarColor` (`"none" | "red" | "blue" | "pink" | "green"`) into `self.extra`.
+    pub fn set_collar_color(&mut self, color: CollarColor) {
+        self.extra.insert(
+            EXTRA_KEY_COLLAR_COLOR.to_string(),
+            serde_json::Value::String(color.as_wire_str().to_string()),
+        );
+    }
+
+    /// Read the raw configured `catNameTags.<breed>.name` string from `self.extra`
+    /// (regardless of whether `hidden` is set).
+    pub fn cat_name_tag_name(&self, breed_id: &str) -> String {
+        let Some(tags) = self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object)
+        else {
+            return String::new();
+        };
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+        let Some(entry) = tags
+            .get(raw_breed)
+            .or_else(|| tags.get(canonical))
+            .and_then(serde_json::Value::as_object)
+        else {
+            return String::new();
+        };
+        entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_cat_name_tag)
+            .unwrap_or_default()
+    }
+
+    /// Return the visible `catNameTags.<breed>.name` when `!hidden` and `name` is non-empty.
+    pub fn visible_cat_name_tag(&self, breed_id: &str) -> Option<String> {
+        let tags = self.extra.get(EXTRA_KEY_CAT_NAME_TAGS)?.as_object()?;
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+        let entry = tags
+            .get(raw_breed)
+            .or_else(|| tags.get(canonical))?
+            .as_object()?;
+        let hidden = entry
+            .get("hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if hidden {
+            return None;
+        }
+        let clean = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_cat_name_tag)?;
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    }
+
+    /// Update `catNameTags.<breed>.name` in place inside `self.extra`, preserving existing
+    /// `hidden`, `material`, unknown sub-fields, and all other breed entries losslessly.
+    ///
+    /// Returns `true` when `self.extra` changed.
+    pub fn set_cat_name_tag_name(&mut self, breed_id: &str, raw_name: &str) -> bool {
+        let clean_name = sanitize_cat_name_tag(raw_name);
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+
+        let existing_key = self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|tags| {
+                if !raw_breed.is_empty() && tags.contains_key(raw_breed) {
+                    Some(raw_breed.to_string())
+                } else if tags.contains_key(canonical) {
+                    Some(canonical.to_string())
+                } else {
+                    None
+                }
+            });
+
+        if existing_key.is_none() && clean_name.is_empty() {
+            return false;
+        }
+
+        if !self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .is_some_and(serde_json::Value::is_object)
+        {
+            self.extra.insert(
+                EXTRA_KEY_CAT_NAME_TAGS.to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
+
+        let Some(tags_map) = self
+            .extra
+            .get_mut(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return false;
+        };
+
+        let target_key = existing_key.unwrap_or_else(|| canonical.to_string());
+        if let Some(entry_obj) = tags_map
+            .get_mut(&target_key)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let prev = entry_obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if prev == clean_name {
+                return false;
+            }
+            entry_obj.insert("name".to_string(), serde_json::Value::String(clean_name));
+            true
+        } else {
+            let mut entry_obj = serde_json::Map::new();
+            entry_obj.insert("hidden".to_string(), serde_json::Value::Bool(false));
+            entry_obj.insert("name".to_string(), serde_json::Value::String(clean_name));
+            entry_obj.insert(
+                "material".to_string(),
+                serde_json::Value::String("silver".to_string()),
+            );
+            tags_map.insert(target_key, serde_json::Value::Object(entry_obj));
+            true
+        }
+    }
+
+    /// Returns `true` when `hoverFadeMode` in `self.extra` enables hover dimming (`"off"` by default).
+    pub fn hover_fade_enabled(&self) -> bool {
+        match self.extra.get(EXTRA_KEY_HOVER_FADE_MODE) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "on" | "fade" | "always" | "true" | "1" | "ctrl" | "locked"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Persist `hoverFadeMode` (`"locked"` or `"off"`) in `self.extra` so official KuroCat
+    /// preserves the setting instead of resetting unrecognized values to `"off"`.
+    pub fn set_hover_fade_enabled(&mut self, enabled: bool) {
+        let val = if enabled { "locked" } else { "off" };
+        self.extra.insert(
+            EXTRA_KEY_HOVER_FADE_MODE.to_string(),
+            serde_json::Value::String(val.to_string()),
+        );
+    }
+
+    /// Returns `true` when `autostart` in `self.extra` is enabled (`false` by default).
+    pub fn autostart_enabled(&self) -> bool {
+        match self.extra.get(EXTRA_KEY_AUTOSTART) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "on" | "yes"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Persist `autostart` (`bool`) in `self.extra`.
+    pub fn set_autostart_enabled(&mut self, enabled: bool) {
+        self.extra.insert(
+            EXTRA_KEY_AUTOSTART.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
     }
 }
 
@@ -669,6 +1001,145 @@ pub fn load_or_create_client_uid() -> Result<String, ProfileError> {
     load_or_create_client_uid_in(&default_profile_dir())
 }
 
+/// Resolve `<XDG_CONFIG_HOME or HOME/.config>/autostart/com.kurocat.pet.desktop`
+/// without touching any path outside user config (`None` when neither env var is set).
+pub fn resolve_autostart_desktop_path_from_env(
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(autostart_desktop_path_in(Path::new(xdg)));
+    }
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(autostart_desktop_path_in(
+            &Path::new(home_dir).join(".config"),
+        ));
+    }
+    None
+}
+
+/// Resolve the default user XDG autostart desktop entry path from process environment.
+pub fn default_autostart_desktop_path() -> Option<PathBuf> {
+    resolve_autostart_desktop_path_from_env(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Return `<config_home_dir>/autostart/com.kurocat.pet.desktop`.
+pub fn autostart_desktop_path_in(config_home_dir: &Path) -> PathBuf {
+    config_home_dir
+        .join("autostart")
+        .join(AUTOSTART_DESKTOP_FILE_NAME)
+}
+
+/// Strip any trailing Linux `/proc/self/exe` `" (deleted)"` suffix from an executable path
+/// (falling back to `"/usr/bin/kurocat-wayland"` if empty).
+pub fn sanitize_autostart_exec_path(exec_path: &Path) -> PathBuf {
+    let raw = exec_path.to_string_lossy();
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        PathBuf::from("/usr/bin/kurocat-wayland")
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+fn format_desktop_exec_arg(exec_path: &Path) -> String {
+    let sanitized = sanitize_autostart_exec_path(exec_path);
+    let raw = sanitized.to_string_lossy();
+    let clean = raw.as_ref();
+    let needs_quoting = clean.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+    });
+    if !needs_quoting {
+        return clean.to_string();
+    }
+    let mut escaped = String::with_capacity(clean.len() + 4);
+    escaped.push('"');
+    for ch in clean.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn build_autostart_desktop_entry(exec_path: &Path) -> String {
+    let exec_field = format_desktop_exec_arg(exec_path);
+    format!(
+        "[Desktop Entry]\n\
+         Name=KuroCat Wayland\n\
+         Name[zh_CN]=KuroCat 小黑猫 (Wayland)\n\
+         Comment=Pure-Rust Wayland-native desktop cat typing & online visit companion\n\
+         Comment[zh_CN]=纯 Rust 原生 Wayland 桌面打字伴侣猫（兼容官方联机串门）\n\
+         Exec={exec_field}\n\
+         Icon=org.kurocat.wayland\n\
+         Terminal=false\n\
+         Type=Application\n\
+         Categories=Utility;Amusement;\n\
+         StartupNotify=false\n\
+         StartupWMClass=org.kurocat.wayland\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// Atomically create or remove the XDG autostart desktop entry at an explicit `desktop_path`.
+pub fn sync_xdg_autostart_at(
+    desktop_path: &Path,
+    enabled: bool,
+    exec_path: &Path,
+) -> Result<(), ProfileError> {
+    if enabled {
+        let entry = build_autostart_desktop_entry(exec_path);
+        atomic_write_bytes(desktop_path, entry.as_bytes()).map_err(|source| ProfileError::Io {
+            path: desktop_path.to_path_buf(),
+            source,
+        })
+    } else {
+        match fs::remove_file(desktop_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ProfileError::Io {
+                path: desktop_path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+}
+
+/// Atomically create or remove `<config_home_dir>/autostart/com.kurocat.pet.desktop`.
+pub fn sync_xdg_autostart_in(
+    config_home_dir: &Path,
+    enabled: bool,
+    exec_path: &Path,
+) -> Result<PathBuf, ProfileError> {
+    let path = autostart_desktop_path_in(config_home_dir);
+    sync_xdg_autostart_at(&path, enabled, exec_path)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +1233,7 @@ mod tests {
         let mut loaded = load_settings_from_path(&settings_path).expect("load fixture");
         assert_eq!(loaded.x, Some(1420));
         assert_eq!(loaded.y, Some(860));
+        assert_eq!(loaded.display_id.as_deref(), Some("DP-2"));
         assert_eq!(loaded.scale, 1.35);
         assert_eq!(loaded.opacity, 0.92);
         assert!(loaded.yield_on_fullscreen);
@@ -971,5 +1443,339 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn display_id_normalizes_whitespace_omits_none_and_round_trips_losslessly() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        // 1. Whitespace-padded displayId trims cleanly and serializes as `"displayId"`
+        fs::write(
+            &settings_path,
+            r#"{"displayId": "  DP-2  ", "unknownField": "kept"}"#,
+        )
+        .unwrap();
+        let mut loaded = load_settings_from_path(&settings_path).expect("load displayId");
+        assert_eq!(loaded.display_id.as_deref(), Some("DP-2"));
+        assert!(!loaded.extra.contains_key("displayId"));
+
+        save_settings_to_path(&settings_path, &loaded).expect("save pinned displayId");
+        let saved_pinned: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved_pinned["displayId"], json!("DP-2"));
+        assert_eq!(saved_pinned["unknownField"], json!("kept"));
+
+        // 2. Clearing to None (`Auto`) omits `displayId` on save while preserving unknown fields
+        loaded.display_id = None;
+        save_settings_to_path(&settings_path, &loaded).expect("save auto displayId");
+        let saved_auto: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(saved_auto.get("displayId").is_none());
+        assert_eq!(saved_auto["unknownField"], json!("kept"));
+
+        // 3. Explicit null or blank string in JSON normalizes to None (`Auto`)
+        for blank in [r#"{"displayId": null}"#, r#"{"displayId": "   "}"#] {
+            fs::write(&settings_path, blank).unwrap();
+            let parsed = load_settings_from_path(&settings_path).expect("load blank displayId");
+            assert_eq!(parsed.display_id, None);
+        }
+    }
+
+    #[test]
+    fn niri_compositor_awareness_rules_round_trip_in_extra_with_case_insensitive_matching() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        // 1. Default profile omits local Niri keys on save while defaulting hideOnNiriOverview=true and niriHideAppIds=[]
+        let untouched_raw = r#"{"catBreed": "black", "unknownOfficialField": 42}"#;
+        fs::write(&settings_path, untouched_raw).unwrap();
+        let mut settings = load_settings_from_path(&settings_path).expect("load untouched");
+        assert!(settings.hide_on_niri_overview());
+        assert!(settings.niri_hide_app_ids().is_empty());
+        assert!(!settings.matches_niri_hide_app_id("mpv"));
+
+        save_settings_to_path(&settings_path, &settings).expect("save untouched");
+        let saved_untouched: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(saved_untouched
+            .get(EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW)
+            .is_none());
+        assert!(saved_untouched.get(EXTRA_KEY_NIRI_HIDE_APP_IDS).is_none());
+        assert_eq!(saved_untouched["unknownOfficialField"], json!(42));
+
+        // 2. Comma- and newline-separated parsing deduplicates case-insensitively while preserving display casing
+        let parsed = parse_niri_hide_app_ids("  mpv , Steam_App_730\nOBS\r\nmpv,  , obs  ");
+        assert_eq!(parsed, vec!["mpv", "Steam_App_730", "OBS"]);
+
+        // 3. Updating rules persists cleanly inside `extra` and matches case-insensitively
+        settings.set_hide_on_niri_overview(false);
+        settings.set_niri_hide_app_ids(parsed);
+        save_settings_to_path(&settings_path, &settings).expect("save niri rules");
+
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved_json["hideOnNiriOverview"], json!(false));
+        assert_eq!(
+            saved_json["niriHideAppIds"],
+            json!(["mpv", "Steam_App_730", "OBS"])
+        );
+        assert_eq!(saved_json["unknownOfficialField"], json!(42));
+
+        let reloaded = load_settings_from_path(&settings_path).expect("reload niri rules");
+        assert!(!reloaded.hide_on_niri_overview());
+        assert_eq!(
+            reloaded.niri_hide_app_ids(),
+            vec!["mpv", "Steam_App_730", "OBS"]
+        );
+        assert!(reloaded.matches_niri_hide_app_id("MPV"));
+        assert!(reloaded.matches_niri_hide_app_id("  steam_app_730 "));
+        assert!(reloaded.matches_niri_hide_app_id("obs"));
+        assert!(!reloaded.matches_niri_hide_app_id("foot"));
+        assert!(!reloaded.matches_niri_hide_app_id("   "));
+    }
+
+    #[test]
+    fn desk_peripherals_hidden_defaults_false_and_round_trips_losslessly_in_extra() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        fs::write(
+            &settings_path,
+            r#"{"catBreed": "calico", "unknownKeep": 42}"#,
+        )
+        .unwrap();
+        let mut loaded = load_settings_from_path(&settings_path).expect("load initial");
+        assert!(!loaded.desk_peripherals_hidden());
+
+        loaded.set_desk_peripherals_hidden(true);
+        assert!(loaded.desk_peripherals_hidden());
+        save_settings_to_path(&settings_path, &loaded).expect("save pure true");
+
+        let raw_true: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw_true["deskPeripheralsHidden"], json!(true));
+        assert_eq!(raw_true["unknownKeep"], json!(42));
+
+        let mut reloaded = load_settings_from_path(&settings_path).expect("reload pure true");
+        assert!(reloaded.desk_peripherals_hidden());
+
+        reloaded.set_desk_peripherals_hidden(false);
+        assert!(!reloaded.desk_peripherals_hidden());
+        save_settings_to_path(&settings_path, &reloaded).expect("save pure false");
+
+        let raw_false: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw_false["deskPeripheralsHidden"], json!(false));
+        assert_eq!(raw_false["unknownKeep"], json!(42));
+    }
+
+    #[test]
+    fn collar_color_and_per_breed_cat_name_tags_preserve_hidden_material_and_unknown_fields() {
+        use crate::breeds::CollarColor;
+
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        let initial_json = r#"{
+            "catBreed": "ragdoll",
+            "collarColor": "pink",
+            "catNameTags": {
+                "ragdoll": {
+                    "hidden": true,
+                    "name": "糯米",
+                    "material": "rose",
+                    "futureSubKey": "preserved"
+                },
+                "black": {
+                    "hidden": false,
+                    "name": "煤球",
+                    "material": "gold"
+                }
+            },
+            "futureTopLevel": { "nested": [1, 2, 3] }
+        }"#;
+        fs::write(&settings_path, initial_json).unwrap();
+
+        let mut settings = load_settings_from_path(&settings_path).expect("load fixture");
+        assert_eq!(settings.collar_color(), CollarColor::Pink);
+        assert_eq!(settings.cat_name_tag_name("ragdoll"), "糯米");
+        assert_eq!(settings.visible_cat_name_tag("ragdoll"), None);
+        assert_eq!(settings.cat_name_tag_name("black"), "煤球");
+        assert_eq!(
+            settings.visible_cat_name_tag("black").as_deref(),
+            Some("煤球")
+        );
+
+        // Editing ragdoll's name preserves hidden=true, material="rose", futureSubKey, and black's entry!
+        assert!(settings.set_cat_name_tag_name("ragdoll", "  糯米   团子  "));
+        assert!(!settings.set_cat_name_tag_name("ragdoll", "糯米 团子")); // idempotent no-op
+        assert_eq!(settings.cat_name_tag_name("ragdoll"), "糯米 团子");
+
+        // Creating a new breed tag initializes hidden=false, material="silver"; empty new breed is a no-op
+        assert!(!settings.set_cat_name_tag_name("siamese", "   "));
+        assert!(settings.set_cat_name_tag_name("calico", " 三花喵 "));
+        assert_eq!(
+            settings.visible_cat_name_tag("calico").as_deref(),
+            Some("三花喵")
+        );
+
+        // Changing collarColor updates extra losslessly
+        settings.set_collar_color(CollarColor::Blue);
+        assert_eq!(settings.collar_color(), CollarColor::Blue);
+
+        save_settings_to_path(&settings_path, &settings).expect("save mutated settings");
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+
+        assert_eq!(saved["collarColor"], json!("blue"));
+        assert_eq!(saved["catNameTags"]["ragdoll"]["hidden"], json!(true));
+        assert_eq!(saved["catNameTags"]["ragdoll"]["name"], json!("糯米 团子"));
+        assert_eq!(saved["catNameTags"]["ragdoll"]["material"], json!("rose"));
+        assert_eq!(
+            saved["catNameTags"]["ragdoll"]["futureSubKey"],
+            json!("preserved")
+        );
+        assert_eq!(saved["catNameTags"]["black"]["name"], json!("煤球"));
+        assert_eq!(saved["catNameTags"]["black"]["material"], json!("gold"));
+        assert_eq!(saved["catNameTags"]["calico"]["hidden"], json!(false));
+        assert_eq!(saved["catNameTags"]["calico"]["name"], json!("三花喵"));
+        assert_eq!(saved["catNameTags"]["calico"]["material"], json!("silver"));
+        assert!(saved["catNameTags"].get("siamese").is_none());
+        assert_eq!(saved["futureTopLevel"], json!({ "nested": [1, 2, 3] }));
+    }
+
+    #[test]
+    fn hover_fade_mode_and_autostart_round_trip_in_extra_losslessly() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        let defaults = ProfileSettings::default();
+        assert!(!defaults.hover_fade_enabled());
+        assert!(!defaults.autostart_enabled());
+
+        fs::write(
+            &settings_path,
+            r#"{"hoverFadeMode": "fade", "autostart": true, "customFlag": 42}"#,
+        )
+        .unwrap();
+        let mut loaded = load_settings_from_path(&settings_path).expect("load hover/autostart");
+        assert!(loaded.hover_fade_enabled());
+        assert!(loaded.autostart_enabled());
+
+        loaded.set_hover_fade_enabled(false);
+        loaded.set_autostart_enabled(false);
+        assert!(!loaded.hover_fade_enabled());
+        assert!(!loaded.autostart_enabled());
+        save_settings_to_path(&settings_path, &loaded).expect("save disabled");
+
+        let saved_off: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved_off["hoverFadeMode"], json!("off"));
+        assert_eq!(saved_off["autostart"], json!(false));
+        assert_eq!(saved_off["customFlag"], json!(42));
+
+        loaded.set_hover_fade_enabled(true);
+        loaded.set_autostart_enabled(true);
+        save_settings_to_path(&settings_path, &loaded).expect("save enabled");
+
+        let saved_on: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            saved_on["hoverFadeMode"],
+            json!("locked"),
+            "set_hover_fade_enabled(true) must persist official KuroCat value \"locked\""
+        );
+
+        let reloaded = load_settings_from_path(&settings_path).expect("reload enabled");
+        assert!(reloaded.hover_fade_enabled());
+        assert!(reloaded.autostart_enabled());
+        assert_eq!(reloaded.extra.get("customFlag"), Some(&json!(42)));
+
+        for accepted in ["on", "fade", "ctrl", "locked"] {
+            let mut s = ProfileSettings::default();
+            s.extra
+                .insert(EXTRA_KEY_HOVER_FADE_MODE.to_string(), json!(accepted));
+            assert!(
+                s.hover_fade_enabled(),
+                "hover_fade_enabled() must accept {accepted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xdg_autostart_creates_and_removes_desktop_entry_atomically_in_injected_config_dir() {
+        assert_eq!(
+            resolve_autostart_desktop_path_from_env(Some("/custom/xdg"), Some("/home/pigsy")),
+            Some(PathBuf::from(
+                "/custom/xdg/autostart/com.kurocat.pet.desktop"
+            ))
+        );
+        assert_eq!(
+            resolve_autostart_desktop_path_from_env(Some("   "), Some("/home/pigsy")),
+            Some(PathBuf::from(
+                "/home/pigsy/.config/autostart/com.kurocat.pet.desktop"
+            ))
+        );
+        assert_eq!(resolve_autostart_desktop_path_from_env(None, None), None);
+
+        let dir = tempdir().expect("temp xdg config dir");
+        let autostart_dir = dir.path().join("autostart");
+        fs::create_dir_all(&autostart_dir).unwrap();
+        let sibling_entry = autostart_dir.join("org.example.other.desktop");
+        fs::write(&sibling_entry, "[Desktop Entry]\nName=Other\n").unwrap();
+
+        let exec_with_space = Path::new("/opt/kuro cat/kurocat-wayland");
+        let created_path =
+            sync_xdg_autostart_in(dir.path(), true, exec_with_space).expect("create autostart");
+        assert_eq!(
+            created_path,
+            autostart_dir.join(AUTOSTART_DESKTOP_FILE_NAME)
+        );
+        assert!(created_path.exists(), "desktop entry should exist");
+
+        let content = fs::read_to_string(&created_path).unwrap();
+        assert!(content.contains("[Desktop Entry]"));
+        assert!(content.contains("Type=Application"));
+        assert!(content.contains("Exec=\"/opt/kuro cat/kurocat-wayland\""));
+        assert!(content.contains("Icon=org.kurocat.wayland"));
+        assert!(!content.contains("input-keyboard"));
+        assert!(!content.contains("Icon=com.kurocat.pet"));
+        assert!(!content.contains("--panel"));
+        assert!(content.contains("X-GNOME-Autostart-enabled=true"));
+
+        for entry in fs::read_dir(&autostart_dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
+        }
+
+        // Strip trailing Linux `/proc/self/exe` `" (deleted)"` suffix after in-place binary upgrade
+        let upgraded_exec = Path::new("/usr/bin/kurocat-wayland (deleted)");
+        sync_xdg_autostart_in(dir.path(), true, upgraded_exec).expect("create upgraded autostart");
+        let upgraded_content = fs::read_to_string(&created_path).unwrap();
+        assert!(
+            upgraded_content.contains("Exec=/usr/bin/kurocat-wayland\n"),
+            "expected stripped Exec=, got:\n{upgraded_content}"
+        );
+        assert!(!upgraded_content.contains("(deleted)"));
+
+        let upgraded_spaced = Path::new("/opt/kuro cat/kurocat-wayland (deleted)");
+        sync_xdg_autostart_in(dir.path(), true, upgraded_spaced)
+            .expect("create upgraded spaced autostart");
+        let upgraded_spaced_content = fs::read_to_string(&created_path).unwrap();
+        assert!(
+            upgraded_spaced_content.contains("Exec=\"/opt/kuro cat/kurocat-wayland\"\n"),
+            "expected stripped quoted Exec=, got:\n{upgraded_spaced_content}"
+        );
+
+        // Disable removes com.kurocat.pet.desktop cleanly and is idempotent while leaving sibling intact
+        sync_xdg_autostart_in(dir.path(), false, exec_with_space).expect("remove autostart");
+        assert!(!created_path.exists());
+        sync_xdg_autostart_in(dir.path(), false, exec_with_space)
+            .expect("idempotent second remove");
+        assert!(
+            sibling_entry.exists(),
+            "unrelated user autostart entry must never be touched"
+        );
     }
 }

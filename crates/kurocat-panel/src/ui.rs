@@ -14,15 +14,15 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Size, Subscription,
     Task, Theme,
 };
-use kurocat_core::breeds::{all_breeds, BreedPalette};
+use kurocat_core::breeds::{all_breeds, breed_palette, BreedPalette, CollarColor};
 use kurocat_core::ipc::{
-    PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
+    OverlayMode, PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
 };
 use kurocat_core::profile::{
     MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN,
     SCALE_MAX, SCALE_MIN, SOUND_VOLUME_MAX, SOUND_VOLUME_MIN,
 };
-use kurocat_core::state::GuestDockMode;
+use kurocat_core::state::{CompanionProp, GuestDockMode};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -31,8 +31,9 @@ use crate::ipc::{
     PanelIpcSender,
 };
 use crate::state::{
-    initial_panel_size, BannerTone, PanelEffect, PanelMessage, PanelModel, PanelTab,
-    PanelThemeMode, StatusBanner, PANEL_DOCK_MODES,
+    format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
+    PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
+    PANEL_EXPRESSIONS,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -553,6 +554,35 @@ fn render_settings_tab(
     );
     sections.push(breed_card);
 
+    // 2b. Quick Facial Expressions Card
+    let active_expr = model.snapshot.active_expression;
+    let expr_chips: Vec<Element<'_, PanelMessage>> = PANEL_EXPRESSIONS
+        .into_iter()
+        .map(|expr| {
+            let selected = active_expr == expr;
+            let label = if compact {
+                expr.name_zh().to_string()
+            } else {
+                format!("{} · {}", expr.name_zh(), expr.name_en())
+            };
+            button(text(label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::SelectExpression(expr))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+    sections.push(card_box(
+        pal,
+        column![
+            section_heading("快捷表情 · Quick Expressions", pal),
+            row(expr_chips).spacing(6).wrap(),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into(),
+    ));
+
     // 3. Scale & Opacity Sliders + Position Reset Card
     let s = &model.snapshot.settings;
     let scale_val = (s.scale as f32).clamp(SCALE_MIN as f32, SCALE_MAX as f32);
@@ -630,7 +660,18 @@ fn render_settings_tab(
         .into(),
     ));
 
-    // 4. Window, Keyboard & Hotkeys Card
+    // 3b. Monitor Selector Card (`Output Affinity` — ADR 0009)
+    sections.push(render_monitor_card(model, pal, compact));
+
+    // 3c. Optional Niri `Compositor Awareness` Card (shown only when `$NIRI_SOCKET` awareness is active)
+    if model.is_compositor_awareness_active() {
+        sections.push(render_compositor_awareness_card(model, pal, compact));
+    }
+
+    // 3d. Desk Peripherals, Collar & Per-Breed Name Tag Card
+    sections.push(render_desk_appearance_card(model, pal, compact));
+
+    // 4. Window & Hotkeys Card
     let active_pause_hk = if s.pause_hotkey.trim().is_empty() {
         "未启用 Off".to_string()
     } else {
@@ -655,7 +696,7 @@ fn render_settings_tab(
     let behavior_card = card_box(
         pal,
         column![
-            section_heading("窗口、外观与快捷键 · Window & Hotkeys", pal),
+            section_heading("窗口与快捷键 · Window & Hotkeys", pal),
             setting_toggle_row(
                 "置顶显示 · Always on Top",
                 s.always_on_top,
@@ -675,9 +716,15 @@ fn render_settings_tab(
                 pal,
             ),
             setting_toggle_row(
-                "白色键盘 · White Keyboard",
-                s.white_keyboard,
-                PanelMessage::ToggleWhiteKeyboard,
+                "悬停半透明避让 · Hover Fade (~25%)",
+                s.hover_fade_enabled(),
+                PanelMessage::ToggleHoverFadeMode,
+                pal,
+            ),
+            setting_toggle_row(
+                "开机自动启动 · Launch at Login",
+                s.autostart_enabled(),
+                PanelMessage::ToggleAutostart,
                 pal,
             ),
             setting_toggle_row(
@@ -746,6 +793,12 @@ fn render_settings_tab(
                 "打字音效 · Typing Sound",
                 s.typing_sound_enabled,
                 PanelMessage::ToggleTypingSound,
+                pal,
+            ),
+            setting_toggle_row(
+                "抚摸与打盹呼噜声 · Purr Sound",
+                s.idle_purr_enabled,
+                PanelMessage::ToggleIdlePurr,
                 pal,
             ),
             setting_toggle_row(
@@ -852,6 +905,28 @@ fn render_visit_tab(
     .align_y(Alignment::Center)
     .wrap();
 
+    let nick_input = text_input("串门昵称 (最多 16 字)…", &model.visit_nick_input)
+        .on_input(PanelMessage::VisitNickInputChanged)
+        .on_submit(PanelMessage::SubmitVisitNick)
+        .size(13)
+        .padding([5, 8])
+        .width(Length::Fill);
+    let nick_save_label = if compact { "保存" } else { "保存 · Save" };
+    let nick_save_btn = button(text(nick_save_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::SubmitVisitNick)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+    let nick_row = column![
+        text("我的昵称 · Visit Nickname")
+            .size(12)
+            .color(pal.text_secondary),
+        row![nick_input, nick_save_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+
     let door_chips: Vec<Element<'_, PanelMessage>> = DoorPolicy::ALL
         .into_iter()
         .map(|policy| {
@@ -873,6 +948,7 @@ fn render_visit_tab(
         section_heading("联机串门 · Online Visit", pal),
         status_header,
         uid_row,
+        nick_row,
         rule::horizontal(1),
         text("门禁策略 · Door Policy")
             .size(12)
@@ -943,8 +1019,9 @@ fn render_visit_tab(
         sections.push(outgoing_card.into());
     }
 
-    // 3. Active Visit Banner + Dock Mode Selector (beside / free / stack / stack-host-top) + Leave
+    // 3. Active Visit Banner + All 7 Dock Modes + Companion Prop Picker + Leave
     sections.push(render_active_visit_card(model, pal));
+    sections.push(render_companion_prop_card(model, pal, compact));
 
     // 3b. Pending Incoming UID Friend Requests Banner (when present)
     if !v.pending_friend_requests.is_empty() {
@@ -1050,6 +1127,31 @@ fn render_visit_tab(
         .on_press(PanelMessage::SubmitChat)
         .style(move |_theme, status| primary_button_style(pal, status));
 
+    let inline_host_label = if compact {
+        "💬 桌宠原位输入"
+    } else {
+        "💬 在桌宠唤起内联输入 · Inline Chat on Pet"
+    };
+    let mut inline_actions = row![button(text(inline_host_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::OpenInlineChat { guest: false })
+        .style(move |_theme, status| secondary_button_style(pal, status)),]
+    .spacing(6);
+    if model.has_active_visit() {
+        let inline_guest_label = if compact {
+            "💬 访客原位输入"
+        } else {
+            "💬 在访客唤起 · Inline Chat on Guest"
+        };
+        inline_actions = inline_actions.push(
+            button(text(inline_guest_label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::OpenInlineChat { guest: true })
+                .style(move |_theme, status| secondary_button_style(pal, status)),
+        );
+    }
+    let inline_actions = inline_actions.wrap();
+
     let chat_card = card_box(
         pal,
         column![
@@ -1057,9 +1159,12 @@ fn render_visit_tab(
             row![chat_input, send_btn]
                 .spacing(6)
                 .align_y(Alignment::Center),
-            text("回车或点击发送桌宠聊天气泡 · Press Enter or Send")
-                .size(11)
-                .color(pal.text_secondary),
+            inline_actions,
+            text(
+                "💡 提示：直接点击主桌宠或到访好友的键盘 / 名牌，也可在对应猫咪原位唤起内联输入框（回车发送 / Esc 关闭） · Tip: Click the pet's or guest's keyboard/name tag to open inline chat directly on that surface."
+            )
+            .size(11)
+            .color(pal.text_secondary),
         ]
         .spacing(7)
         .width(Length::Fill)
@@ -1086,7 +1191,9 @@ fn render_active_visit_card<'a>(
                 GuestDockMode::Free => "自由 free",
                 GuestDockMode::Stack => "叠猫猫 stack",
                 GuestDockMode::StackHostTop => "主猫在上 stack-host-top",
-                _ => mode.as_wire_str(),
+                GuestDockMode::CoType => "共敲键盘 co-type",
+                GuestDockMode::EdgeLeft => "靠左边缘 edge-left",
+                GuestDockMode::EdgeRight => "靠右边缘 edge-right",
             };
             button(text(label).size(12))
                 .padding([5, 9])
@@ -1151,6 +1258,50 @@ fn render_active_visit_card<'a>(
             .into(),
         )
     }
+}
+
+fn render_companion_prop_card<'a>(
+    model: &'a PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let active_prop = model.snapshot.visit.my_prop;
+    let prop_chips: Vec<Element<'_, PanelMessage>> = PANEL_COMPANION_PROPS
+        .into_iter()
+        .map(|prop| {
+            let selected = active_prop == prop;
+            let label = match (prop, compact) {
+                (CompanionProp::Cushion, true) => "软垫",
+                (CompanionProp::Cushion, false) => "软垫 · Cushion",
+                (CompanionProp::Pure, true) => "纯猫",
+                (CompanionProp::Pure, false) => "纯猫无道具 · Pure",
+                (CompanionProp::Keyboard, true) => "键盘",
+                (CompanionProp::Keyboard, false) => "小键盘 · Keyboard",
+                (CompanionProp::Book, true) => "书本",
+                (CompanionProp::Book, false) => "阅读书本 · Book",
+                (CompanionProp::Cafe, true) => "咖啡",
+                (CompanionProp::Cafe, false) => "咖啡下午茶 · Cafe",
+                (CompanionProp::Scratcher, true) => "猫抓板",
+                (CompanionProp::Scratcher, false) => "猫抓板 · Scratcher",
+            };
+            button(text(label).size(12))
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectCompanionProp(prop))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    card_box(
+        pal,
+        column![
+            section_heading("串门伴手道具 · Companion Prop", pal),
+            row(prop_chips).spacing(6).wrap(),
+        ]
+        .spacing(7)
+        .width(Length::Fill)
+        .into(),
+    )
 }
 
 fn render_pending_friend_request_row<'a>(
@@ -1291,6 +1442,331 @@ fn friend_display_label(friend: &VisitFriendSummary) -> String {
     } else {
         nick.to_string()
     }
+}
+
+fn render_desk_appearance_card(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let s = &model.snapshot.settings;
+    let active_collar = s.collar_color();
+    let cur_breed = breed_palette(model.active_breed_id());
+
+    let collar_chips: Vec<Element<'_, PanelMessage>> = CollarColor::ALL
+        .into_iter()
+        .map(|color| {
+            let selected = active_collar == color;
+            let (zh, en) = match color {
+                CollarColor::None => ("无", "None"),
+                CollarColor::Red => ("红", "Red"),
+                CollarColor::Blue => ("蓝", "Blue"),
+                CollarColor::Pink => ("粉", "Pink"),
+                CollarColor::Green => ("绿", "Green"),
+            };
+            let label = if compact {
+                zh.to_string()
+            } else {
+                format!("{zh} · {en}")
+            };
+            let content: Element<'_, PanelMessage> = if let Some((fill, _)) = color.strap_colors() {
+                let dot = Color::from_rgba8(fill[0], fill[1], fill[2], 1.0);
+                row![text("●").size(12).color(dot), text(label).size(12)]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                text(label).size(12).into()
+            };
+
+            button(content)
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectCollarColor(color))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let tag_heading = if compact {
+        format!("猫咪名牌 ({})", cur_breed.name_zh)
+    } else {
+        format!("猫咪名牌 · Name Tag ({})", cur_breed.name_zh)
+    };
+    let active_tag_badge = match s.visible_cat_name_tag(&s.cat_breed) {
+        Some(tag) => tag,
+        None if !s.cat_name_tag_name(&s.cat_breed).is_empty() => "已隐藏 Hidden".to_string(),
+        None => "未设置 Off".to_string(),
+    };
+    let tag_input = text_input("输入当前品种名牌 (留空不显示)…", &model.cat_name_tag_input)
+        .on_input(PanelMessage::CatNameTagInputChanged)
+        .on_submit(PanelMessage::SubmitCatNameTag)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
+
+    let apply_label = if compact { "保存" } else { "保存 · Save" };
+    let tag_save_btn = button(text(apply_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitCatNameTag)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    card_box(
+        pal,
+        column![
+            section_heading("桌面外设与外观 · Desk & Appearance", pal),
+            setting_toggle_row(
+                "纯净无外设模式 · Pure Desk Mode",
+                s.desk_peripherals_hidden(),
+                PanelMessage::TogglePureDeskMode,
+                pal,
+            ),
+            setting_toggle_row(
+                "触控板模式 · Trackpad Mode",
+                s.trackpad_enabled,
+                PanelMessage::ToggleTrackpadEnabled,
+                pal,
+            ),
+            setting_toggle_row(
+                "白色键盘与外设 · White Keyboard",
+                s.white_keyboard,
+                PanelMessage::ToggleWhiteKeyboard,
+                pal,
+            ),
+            setting_toggle_row(
+                "按键气泡提示 · Key Bubbles",
+                s.show_key_bubbles,
+                PanelMessage::ToggleShowKeyBubbles,
+                pal,
+            ),
+            rule::horizontal(1),
+            text("项圈颜色 · Collar Color")
+                .size(12)
+                .color(pal.text_secondary),
+            row(collar_chips).spacing(6).wrap(),
+            rule::horizontal(1),
+            row![
+                text(tag_heading).size(13).color(pal.text_primary),
+                space::horizontal(),
+                badge_pill(active_tag_badge, pal),
+            ]
+            .align_y(Alignment::Center),
+            row![tag_input, tag_save_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(9)
+        .width(Length::Fill)
+        .into(),
+    )
+}
+
+fn render_monitor_card(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let mut heading_row = row![section_heading("显示器绑定 · Monitor", pal)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    if let Some(active) = model
+        .snapshot
+        .active_output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let active_badge = if compact {
+            active.to_string()
+        } else {
+            format!("当前 · Active: {active}")
+        };
+        heading_row = heading_row
+            .push(space::horizontal())
+            .push(badge_pill(active_badge, pal));
+    }
+
+    let monitor_chips: Vec<Element<'_, PanelMessage>> = model
+        .monitor_options()
+        .into_iter()
+        .map(|opt| render_monitor_chip(opt, pal, compact))
+        .collect();
+
+    let mut col = column![heading_row, row(monitor_chips).spacing(6).wrap()]
+        .spacing(8)
+        .width(Length::Fill);
+
+    if let Some(offline_notice) = model.offline_output_notice() {
+        col = col.push(
+            container(text(offline_notice).size(11).color(pal.warning_fg))
+                .width(Length::Fill)
+                .padding([7, 9])
+                .style(move |_theme| tinted_banner_style(pal.warning_bg, pal.warning_border)),
+        );
+    }
+
+    if model.snapshot.overlay_mode == OverlayMode::GracefulFallback {
+        col = col.push(
+            text(
+                "当前为 xdg_toplevel 兼容窗口模式，屏幕位置由合成器管理（displayId 偏好仍会保存）",
+            )
+            .size(11)
+            .color(pal.text_secondary),
+        );
+    }
+
+    card_box(pal, col.into())
+}
+
+fn format_niri_app_count_badge(count: usize) -> String {
+    match count {
+        0 => "未配置 None".to_string(),
+        1 => "1 项 · 1 app".to_string(),
+        n => format!("{n} 项 · {n} apps"),
+    }
+}
+
+fn render_compositor_awareness_card(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let s = &model.snapshot.settings;
+    let app_ids = s.niri_hide_app_ids();
+    let heading_label = if compact {
+        "合成器感知 (Niri)"
+    } else {
+        "合成器感知 (Niri) · Compositor Awareness"
+    };
+    let status_badge = if compact {
+        "0 FPS".to_string()
+    } else {
+        "0 FPS 避让 · Active".to_string()
+    };
+
+    let heading_row = row![
+        section_heading(heading_label, pal),
+        space::horizontal(),
+        badge_pill(status_badge, pal),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let count_badge = format_niri_app_count_badge(app_ids.len());
+
+    let app_ids_input = text_input(
+        "输入 app_id，逗号或换行分隔 (如 mpv, obs)…",
+        &model.niri_hide_app_ids_input,
+    )
+    .on_input(PanelMessage::NiriHideAppIdsInputChanged)
+    .on_submit(PanelMessage::SubmitNiriHideAppIds)
+    .size(13)
+    .padding([6, 8])
+    .width(Length::Fill);
+
+    let apply_label = if compact { "应用" } else { "应用 · Apply" };
+    let apply_btn = button(text(apply_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitNiriHideAppIds)
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    let mut col = column![
+        heading_row,
+        setting_toggle_row(
+            "概览时隐藏 · Hide in Niri Overview",
+            s.hide_on_niri_overview(),
+            PanelMessage::ToggleHideOnNiriOverview,
+            pal,
+        ),
+        rule::horizontal(1),
+        row![
+            text("自动隐藏应用 · Auto-Hide App IDs")
+                .size(13)
+                .color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(count_badge, pal),
+        ]
+        .align_y(Alignment::Center),
+        row![app_ids_input, apply_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if !app_ids.is_empty() {
+        let chips: Vec<Element<'_, PanelMessage>> =
+            app_ids.into_iter().map(|id| badge_pill(id, pal)).collect();
+        col = col.push(row(chips).spacing(5).wrap());
+    }
+
+    col = col.push(
+        text(
+            "当 Niri 概览打开、当前屏幕全屏 (需开启全屏避让) 或匹配上述 app_id (大小写不敏感) 时自动 0 FPS 隐藏，结束后原位恢复",
+        )
+        .size(11)
+        .color(pal.text_secondary),
+    );
+
+    card_box(pal, col.into())
+}
+
+fn render_monitor_chip<'a>(
+    opt: MonitorOption,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let label = match &opt.display_id {
+        None => {
+            if compact {
+                "自动 Auto".to_string()
+            } else {
+                "自动 (跟随焦点) · Auto (Follow Focused)".to_string()
+            }
+        }
+        Some(name) if opt.offline => {
+            if compact {
+                format!("⚠ {name} (离线)")
+            } else {
+                format!("⚠ {name} (未连接 · Offline)")
+            }
+        }
+        Some(name) => match (opt.logical_size, opt.scale) {
+            (Some((w, h)), Some(scale)) => {
+                if compact {
+                    format!("{name} ({w}×{h})")
+                } else {
+                    format!("{name} ({w}×{h} · {})", format_output_scale(scale))
+                }
+            }
+            _ => name.clone(),
+        },
+    };
+
+    let selected = opt.selected;
+    let offline = opt.offline;
+    button(text(label).size(12))
+        .padding([6, 10])
+        .on_press(PanelMessage::SelectOutputAffinity(opt.display_id))
+        .style(move |_theme, status| {
+            if offline && selected {
+                button::Style {
+                    background: Some(Background::Color(pal.warning_bg)),
+                    text_color: pal.warning_fg,
+                    border: Border {
+                        color: pal.warning_border,
+                        width: 1.2,
+                        radius: 8.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            } else {
+                pill_button_style(pal, selected, status)
+            }
+        })
+        .into()
 }
 
 fn render_breed_chip<'a>(
@@ -1512,5 +1988,18 @@ fn pin_button_style(pal: UiPalette, pinned: bool, status: button::Status) -> but
         }
     } else {
         secondary_button_style(pal, status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_niri_app_count_badge_with_singular_and_plural_units() {
+        assert_eq!(format_niri_app_count_badge(0), "未配置 None");
+        assert_eq!(format_niri_app_count_badge(1), "1 项 · 1 app");
+        assert_eq!(format_niri_app_count_badge(2), "2 项 · 2 apps");
+        assert_eq!(format_niri_app_count_badge(5), "5 项 · 5 apps");
     }
 }

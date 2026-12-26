@@ -1,0 +1,40 @@
+# Maintainer: CatZera <https://github.com/CatZera>
+
+_pkgname=kurocat-wayland
+pkgname=kurocat-wayland-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Pure-Rust Wayland-native desktop typing companion — prebuilt binary (100% official KuroCat Visit & Drop-In Profile compatible)"
+arch=('x86_64')
+url="https://github.com/CatZera/kurocat-wayland"
+license=('MIT')
+provides=('kurocat-wayland' 'kurocat-pet')
+conflicts=('kurocat-wayland' 'kurocat-pet-bin' 'kurocat-pet')
+depends=(
+  'alsa-lib'
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libxkbcommon'
+  'wayland'
+)
+optdepends=(
+  'acl: Per-device read ACL grants on /dev/input/event* for global evdev input without re-login'
+  'fcitx5: Native Wayland zwp_text_input_v3 CJK IME for inline and panel chat'
+  'pipewire-alsa: Route procedural audio cues through PipeWire'
+)
+options=('!strip' '!debug')
+# Human-gated release step: replace 'SKIP' with the SHA256SUMS value published on the v${pkgver} GitHub Release.
+source=("${_pkgname}-v${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/${_pkgname}-v${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/bin/kurocat-wayland" \
+    "${pkgdir}/usr/bin/kurocat-wayland"
+  install -Dm644 "${srcdir}/share/applications/com.kurocat.pet.desktop" \
+    "${pkgdir}/usr/share/applications/com.kurocat.pet.desktop"
+  install -Dm644 "${srcdir}/share/icons/hicolor/scalable/apps/org.kurocat.wayland.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kurocat.wayland.svg"
+  install -Dm644 "${srcdir}/share/licenses/kurocat-wayland/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

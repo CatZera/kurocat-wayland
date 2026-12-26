@@ -24,6 +24,57 @@ pub enum BreedPattern {
     Siamese,
 }
 
+/// Official `collarColor` neck accessory color (`"none" | "red" | "blue" | "pink" | "green"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CollarColor {
+    #[default]
+    None,
+    Red,
+    Blue,
+    Pink,
+    Green,
+}
+
+impl CollarColor {
+    /// All selectable official `collarColor` options in UI display order.
+    pub const ALL: [Self; 5] = [Self::None, Self::Red, Self::Blue, Self::Pink, Self::Green];
+
+    /// Parse an official `collarColor` setting/wire string (falling back to [`CollarColor::None`]).
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "red" => Self::Red,
+            "blue" => Self::Blue,
+            "pink" => Self::Pink,
+            "green" => Self::Green,
+            _ => Self::None,
+        }
+    }
+
+    /// Official wire / `settings.json` string identifier.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Red => "red",
+            Self::Blue => "blue",
+            Self::Pink => "pink",
+            Self::Green => "green",
+        }
+    }
+
+    /// Returns `(strap_fill_rgba, strap_edge_rgba)` matching official KuroCat collar palettes,
+    /// or `Option::None` when no collar is worn.
+    pub const fn strap_colors(self) -> Option<(Rgba, Rgba)> {
+        match self {
+            Self::None => Option::None,
+            Self::Red => Some((rgba(0xC9, 0x38, 0x2E, 0xFF), rgba(0x8D, 0x1F, 0x18, 0xFF))),
+            Self::Blue => Some((rgba(0x47, 0x7C, 0xC0, 0xFF), rgba(0x2B, 0x54, 0x8A, 0xFF))),
+            Self::Pink => Some((rgba(0xE4, 0x7C, 0x99, 0xFF), rgba(0xB5, 0x50, 0x6D, 0xFF))),
+            Self::Green => Some((rgba(0x45, 0x8F, 0x5F, 0xFF), rgba(0x2A, 0x61, 0x3D, 0xFF))),
+        }
+    }
+}
+
 /// Complete `[u8; 4]` RGBA color palette and metadata for a KuroCat breed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BreedPalette {
@@ -240,6 +291,14 @@ pub fn breed_palette(breed_id: &str) -> BreedPalette {
 /// Normalize a user-selected breed alias to its canonical `catBreed` ID (falling back to `"black"`).
 pub fn canonical_breed_id(breed_id: &str) -> &'static str {
     breed_palette(breed_id).id
+}
+
+/// Return the next canonical `catBreed` ID in [`all_breeds()`] cycle order.
+pub fn next_breed_id(breed_id: &str) -> &'static str {
+    let cur = canonical_breed_id(breed_id);
+    let catalog = all_breeds();
+    let idx = catalog.iter().position(|b| b.id == cur).unwrap_or(0);
+    catalog[(idx + 1) % catalog.len()].id
 }
 
 #[cfg(test)]

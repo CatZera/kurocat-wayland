@@ -11,7 +11,10 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 
 use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand};
-use kurocat_core::profile::{normalize_menu_height, normalize_menu_width, ProfileSettings};
+use kurocat_core::profile::{
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
+    normalize_scale, normalize_sound_volume, ProfileSettings,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -239,6 +242,78 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
             }
             snapshot.settings.menu_pinned = *pinned;
         }
+        PanelToDaemon::Command(PanelCommand::SetOutputAffinity { display_id }) => {
+            snapshot.settings.display_id = normalize_display_id(display_id.as_deref());
+        }
+        PanelToDaemon::Command(PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview,
+            hide_app_ids,
+        }) => {
+            snapshot
+                .settings
+                .set_hide_on_niri_overview(*hide_on_overview);
+            snapshot
+                .settings
+                .set_niri_hide_app_ids(hide_app_ids.clone());
+        }
+        PanelToDaemon::Command(PanelCommand::SetBreed { breed }) => {
+            let clean = breed.trim();
+            if !clean.is_empty() {
+                snapshot.settings.cat_breed = clean.to_string();
+            }
+        }
+        PanelToDaemon::Command(PanelCommand::SetScale { scale }) => {
+            snapshot.settings.scale = normalize_scale(*scale);
+        }
+        PanelToDaemon::Command(PanelCommand::SetOpacity { opacity }) => {
+            snapshot.settings.opacity = normalize_opacity(*opacity);
+        }
+        PanelToDaemon::Command(PanelCommand::SetClickThroughLocked { locked }) => {
+            snapshot.settings.click_through_locked = *locked;
+        }
+        PanelToDaemon::Command(PanelCommand::SetHoverFadeMode { enabled }) => {
+            snapshot.settings.set_hover_fade_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetAutostart { enabled }) => {
+            snapshot.settings.set_autostart_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetPetVisible { visible }) => {
+            snapshot.pet_visible = *visible;
+        }
+        PanelToDaemon::Command(PanelCommand::SetExpression { expression }) => {
+            snapshot.active_expression = *expression;
+        }
+        PanelToDaemon::Command(PanelCommand::SetSoundConfig {
+            sound_enabled,
+            typing_sound_enabled,
+            idle_purr_enabled,
+            sound_muted,
+            sound_volume,
+        }) => {
+            snapshot.settings.sound_enabled = *sound_enabled;
+            snapshot.settings.typing_sound_enabled = *typing_sound_enabled;
+            snapshot.settings.idle_purr_enabled = *idle_purr_enabled;
+            snapshot.settings.sound_muted = *sound_muted;
+            snapshot.settings.sound_volume = normalize_sound_volume(*sound_volume);
+        }
+        PanelToDaemon::Command(PanelCommand::SetPauseHotkey { hotkey }) => {
+            snapshot.settings.pause_hotkey = hotkey.trim().to_string();
+        }
+        PanelToDaemon::Command(PanelCommand::SetVisitGuestShowTyping { enabled }) => {
+            snapshot.settings.visit_guest_show_typing = *enabled;
+        }
+        PanelToDaemon::Command(PanelCommand::VisitUpdateNick { nick }) => {
+            let clean: String = nick.trim().chars().take(16).collect();
+            if !clean.is_empty() {
+                snapshot.visit.my_nick = clean;
+            }
+        }
+        PanelToDaemon::Command(PanelCommand::VisitSetDockMode { mode }) => {
+            snapshot.visit.dock_mode = *mode;
+        }
+        PanelToDaemon::Command(PanelCommand::VisitSetProp { prop }) => {
+            snapshot.visit.my_prop = *prop;
+        }
         PanelToDaemon::Command(PanelCommand::UpdateSettings { settings }) => {
             snapshot.settings = (**settings).clone().normalized();
         }
@@ -442,6 +517,8 @@ struct ReceivedPanelMessage {
     command: PanelCommand,
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Unix domain socket IPC server hosted by the resident `kurocat-wayland` daemon.
 ///
 /// Safely removes stale socket files on startup, restricts socket permissions to `0600`,
@@ -470,7 +547,31 @@ impl PanelIpcServer {
         socket_path: impl Into<PathBuf>,
         initial_snapshot: DaemonSnapshot,
     ) -> Result<Self, IpcError> {
-        let socket_path = socket_path.into();
+        Self::bind_at_inner(socket_path.into(), initial_snapshot, None)
+    }
+
+    /// Bind the IPC server at an explicit Unix domain `socket_path` with an immediate wakeup callback
+    /// fired right after each incoming [`PanelToDaemon`] message is queued into the server channel.
+    pub fn bind_at_with_waker<F>(
+        socket_path: impl Into<PathBuf>,
+        initial_snapshot: DaemonSnapshot,
+        on_wake: F,
+    ) -> Result<Self, IpcError>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        Self::bind_at_inner(
+            socket_path.into(),
+            initial_snapshot,
+            Some(Arc::new(on_wake)),
+        )
+    }
+
+    fn bind_at_inner(
+        socket_path: PathBuf,
+        initial_snapshot: DaemonSnapshot,
+        on_wake: Option<WakeCallback>,
+    ) -> Result<Self, IpcError> {
         prepare_socket_path(&socket_path)?;
 
         let std_listener = StdUnixListener::bind(&socket_path).map_err(|source| IpcError::Io {
@@ -517,6 +618,7 @@ impl PanelIpcServer {
                 snap_for_worker,
                 bcast_for_worker,
                 inbound_tx,
+                on_wake,
                 clients_for_worker,
                 shutdown_rx,
             )
@@ -629,6 +731,7 @@ async fn run_server_accept_loop(
     latest_snapshot: Arc<RwLock<DaemonSnapshot>>,
     outbound_tx: broadcast::Sender<DaemonToPanel>,
     inbound_tx: mpsc::UnboundedSender<ReceivedPanelMessage>,
+    on_wake: Option<WakeCallback>,
     connected_clients: Arc<AtomicUsize>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -650,11 +753,12 @@ async fn run_server_accept_loop(
                         let snap = Arc::clone(&latest_snapshot);
                         let bcast_rx = outbound_tx.subscribe();
                         let in_tx = inbound_tx.clone();
+                        let wake = on_wake.clone();
                         let counter = Arc::clone(&connected_clients);
                         let client_shutdown = shutdown_rx.clone();
 
                         client_tasks.push(tokio::spawn(async move {
-                            handle_server_client(stream, snap, bcast_rx, in_tx, client_shutdown).await;
+                            handle_server_client(stream, snap, bcast_rx, in_tx, wake, client_shutdown).await;
                             counter.fetch_sub(1, Ordering::AcqRel);
                         }));
                     }
@@ -677,6 +781,7 @@ async fn handle_server_client(
     latest_snapshot: Arc<RwLock<DaemonSnapshot>>,
     mut bcast_rx: broadcast::Receiver<DaemonToPanel>,
     inbound_tx: mpsc::UnboundedSender<ReceivedPanelMessage>,
+    on_wake: Option<WakeCallback>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -739,10 +844,14 @@ async fn handle_server_client(
                                     (cmd, reply)
                                 };
 
-                                let _ = inbound_tx.send(ReceivedPanelMessage {
-                                    raw,
-                                    command,
-                                });
+                                if inbound_tx
+                                    .send(ReceivedPanelMessage { raw, command })
+                                    .is_ok()
+                                {
+                                    if let Some(wake) = &on_wake {
+                                        wake();
+                                    }
+                                }
 
                                 if let Some(snap) = reply_snapshot {
                                     if write_json_line(&mut write_half, &DaemonToPanel::snapshot(snap))

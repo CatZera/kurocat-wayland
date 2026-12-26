@@ -10,25 +10,30 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, PendingFriendRequest,
-    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
+    ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand,
+    PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
+    VisitStatusSummary,
 };
 use kurocat_core::profile::{
-    atomic_write_bytes, client_uid_path_in, default_profile_dir, generate_client_uid,
-    is_valid_visit_uid, load_or_create_client_uid_in, load_settings_or_default_in,
-    normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
-    normalize_sound_volume, normalize_visit_uid, normalize_visit_uid_input, save_settings_in,
-    ProfileSettings,
+    atomic_write_bytes, client_uid_path_in, default_autostart_desktop_path, default_profile_dir,
+    generate_client_uid, is_valid_visit_uid, load_or_create_client_uid_in,
+    load_settings_or_default_in, normalize_display_id, normalize_menu_height, normalize_menu_width,
+    normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
+    normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path, save_settings_in,
+    sync_xdg_autostart_at, ProfileSettings, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    EXTRA_KEY_NIRI_HIDE_APP_IDS,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
-use kurocat_core::{breed_palette, PawSide, PetExpression};
+use kurocat_core::{
+    breed_palette, next_breed_id, CollarColor, FpsPacingTier, PawSide, PetExpression,
+};
 use kurocat_input::{
     spawn_evdev_listener_with_callback, EvdevListenerConfig, GlobalInputEvent, InputAccessStatus,
 };
 use kurocat_panel::{default_socket_path, DoorPolicy, IpcError, PanelIpcServer, PanelToDaemon};
 use kurocat_render::{
-    GuestPetScene, HitZone, MainPetScene, RenderScene, TinySkia2dRenderer, DEFAULT_LOGICAL_HEIGHT,
-    DEFAULT_LOGICAL_WIDTH,
+    GuestPetScene, HitZone, MainPetScene, PetRenderer, RenderScene, TinySkia2dRenderer,
+    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
 };
 use kurocat_visit::{
     sanitize_friend_uids, EndpointPolicy, VisitCatAppearance, VisitClientConfig, VisitClientHandle,
@@ -36,9 +41,9 @@ use kurocat_visit::{
     VisitPetKind, VisitWireProp, DEFAULT_VISIT_WS_URL,
 };
 use kurocat_wayland::{
-    default_bottom_right_logical, scaled_logical_size, should_recover_origin, ShellCommand,
-    ShellWaker, SurfaceId, WaylandError, WaylandEvent, WaylandShell, WaylandShellConfig,
-    DEFAULT_BOTTOM_RIGHT_PADDING,
+    default_bottom_right_logical, scaled_logical_size, should_recover_origin,
+    spawn_niri_awareness_from_env, CompositorAwarenessState, ShellCommand, ShellWaker, SurfaceId,
+    WaylandError, WaylandEvent, WaylandShell, WaylandShellConfig, DEFAULT_BOTTOM_RIGHT_PADDING,
 };
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -46,15 +51,42 @@ use thiserror::Error;
 use crate::audio::{AudioConfig, AudioEngine, SoundCue};
 use crate::tray::{TrayAction, TrayController, TrayState};
 
-/// Frame tick interval (~30 Hz) when driving procedural animations; `WaylandShell` automatically
-/// skips rasterization whenever surfaces are clean or occluded (`wl_surface.frame` throttle).
-const DAEMON_FRAME_INTERVAL: Duration = Duration::from_millis(33);
-
 /// Interval between polls of `EvdevListenerHandle::status()` to reflect live hotplug/ACL grants.
 const INPUT_STATUS_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Minimum cooldown (seconds) between outbound `v_key` typing frames during fast typing bursts.
 const OUTBOUND_KEY_PULSE_COOLDOWN_SECS: f32 = 0.035;
+
+/// Target opacity multiplier (~25%) while pointer hovers over an `Overlay Surface` with `hoverFadeMode` enabled.
+pub const HOVER_FADE_OPACITY_MULTIPLIER: f32 = 0.25;
+
+/// Exponential hover-fade smoothing rate (`1/s`).
+const HOVER_FADE_RATE: f32 = 14.0;
+
+/// Interval (seconds) between gentle procedural purr cues while the pet is dozing (`idlePurrEnabled`).
+const DOZE_PURR_INTERVAL_SECS: f32 = 6.5;
+
+/// Maximum animation `dt_secs` step per main-loop wakeup (`>= 0.25s` so 4 Hz `FpsPacingTier::Sleep`
+/// runs at true 1.0x real-time while bounding lag spikes).
+pub const MAX_MAIN_LOOP_DT_SECS: f32 = 0.30;
+
+/// Compute the simulation `dt_secs` passed to [`DaemonCore::on_tick`] for a main-loop wakeup.
+///
+/// Active/Idle/Sleep animation steps clamp at [`MAX_MAIN_LOOP_DT_SECS`] (`0.30s`) so 250ms 4 Hz
+/// sleep frames run at 1.0x real-time; `DeepSleepStatic` advances only non-rendering timers
+/// (such as periodic dozing purr) up to `DOZE_PURR_INTERVAL_SECS`.
+#[inline]
+pub fn compute_tick_dt_secs(elapsed: Duration, pacing: FpsPacingTier) -> f32 {
+    let raw = elapsed.as_secs_f32();
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    if pacing == FpsPacingTier::DeepSleepStatic {
+        raw.min(DOZE_PURR_INTERVAL_SECS)
+    } else {
+        raw.min(MAX_MAIN_LOOP_DT_SECS)
+    }
+}
 
 /// `ProfileSettings.extra` keys storing local Visit metadata while preserving unknown fields.
 pub const EXTRA_KEY_VISIT_NICK: &str = "visitNick";
@@ -81,6 +113,7 @@ pub enum DaemonEffect {
     Visit(Box<VisitCommand>),
     PlaySound(SoundCue),
     SyncAudioConfig(AudioConfig),
+    SyncAutostart(bool),
     SetPauseHotkey(String),
     SetExpressionHotkeys(bool),
     SaveSettings,
@@ -108,6 +141,40 @@ pub fn door_policy_to_wire(policy: DoorPolicy) -> VisitDoorPolicy {
         DoorPolicy::Open => VisitDoorPolicy::All,
         DoorPolicy::Friends => VisitDoorPolicy::Friends,
         DoorPolicy::Closed => VisitDoorPolicy::Dnd,
+    }
+}
+
+#[inline]
+fn higher_pacing_tier(a: FpsPacingTier, b: FpsPacingTier) -> FpsPacingTier {
+    if a.target_fps() >= b.target_fps() {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn step_hover_factor(current: f32, target: f32, dt_secs: f32) -> f32 {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return current;
+    }
+    let alpha = 1.0 - (-HOVER_FADE_RATE * dt_secs).exp();
+    let next = current + (target - current) * alpha;
+    if (next - target).abs() <= 0.004 {
+        target
+    } else {
+        next.clamp(HOVER_FADE_OPACITY_MULTIPLIER, 1.0)
+    }
+}
+
+#[inline]
+fn map_visit_collar(collar: VisitCollarColor) -> CollarColor {
+    match collar {
+        VisitCollarColor::None => CollarColor::None,
+        VisitCollarColor::Red => CollarColor::Red,
+        VisitCollarColor::Blue => CollarColor::Blue,
+        VisitCollarColor::Pink => CollarColor::Pink,
+        VisitCollarColor::Green => CollarColor::Green,
     }
 }
 
@@ -220,16 +287,27 @@ pub struct DaemonCore {
     pub settings: ProfileSettings,
     pub pet: PetState,
     pub guest: Option<GuestPetState>,
+    pub pet_visible: bool,
+    pub main_hovered: bool,
+    pub guest_hovered: bool,
     pub overlay_mode: OverlayMode,
     pub grab_coordinate_mode: GrabCoordinateMode,
+    pub connected_outputs: Vec<ConnectedOutput>,
+    pub active_output: Option<String>,
     pub output_logical_size: Option<(u32, u32)>,
+    pub compositor_state: CompositorAwarenessState,
+    compositor_hidden: bool,
     pub input_status: InputAccessStatus,
     pub virtual_cursor: [f32; 2],
+    held_mouse_buttons: std::collections::BTreeSet<kurocat_input::MouseBtn>,
     pub visit: VisitStatusSummary,
     pub door_policy: DoorPolicy,
     pub pending_incoming_knock: Option<VisitIncomingKnock>,
     pub outgoing_knock_target: Option<String>,
     key_pulse_cooldown_secs: f32,
+    main_hover_opacity_factor: f32,
+    guest_hover_opacity_factor: f32,
+    purr_doze_cooldown_secs: f32,
 }
 
 impl DaemonCore {
@@ -280,17 +358,78 @@ impl DaemonCore {
             settings,
             pet,
             guest: None,
+            pet_visible: true,
+            main_hovered: false,
+            guest_hovered: false,
             overlay_mode: OverlayMode::OverlaySurface,
             grab_coordinate_mode: GrabCoordinateMode::Unprobed,
+            connected_outputs: Vec::new(),
+            active_output: None,
             output_logical_size: None,
+            compositor_state: CompositorAwarenessState::unavailable(),
+            compositor_hidden: false,
             input_status,
             virtual_cursor: [0.5, 0.5],
+            held_mouse_buttons: std::collections::BTreeSet::new(),
             visit,
             door_policy,
             pending_incoming_knock: None,
             outgoing_knock_target: None,
             key_pulse_cooldown_secs: 0.0,
+            main_hover_opacity_factor: 1.0,
+            guest_hover_opacity_factor: 1.0,
+            purr_doze_cooldown_secs: 0.0,
         }
+    }
+
+    #[inline]
+    fn main_hover_target_factor(&self) -> f32 {
+        if self.settings.hover_fade_enabled() && self.main_hovered {
+            HOVER_FADE_OPACITY_MULTIPLIER
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    fn guest_hover_target_factor(&self) -> f32 {
+        if self.settings.hover_fade_enabled() && self.guest.is_some() && self.guest_hovered {
+            HOVER_FADE_OPACITY_MULTIPLIER
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    fn is_hover_fade_animating(&self) -> bool {
+        (self.main_hover_opacity_factor - self.main_hover_target_factor()).abs() > 0.004
+            || (self.guest.is_some()
+                && (self.guest_hover_opacity_factor - self.guest_hover_target_factor()).abs()
+                    > 0.004)
+    }
+
+    #[inline]
+    fn is_purr_audible(&self) -> bool {
+        AudioConfig::from_profile(&self.settings)
+            .effective_volume(SoundCue::Purr)
+            .is_some()
+    }
+
+    #[inline]
+    fn is_pet_dozing(&self) -> bool {
+        !self.pet.paused
+            && !self.pet.rig.is_dragging
+            && (self.pet.rig.sleep_amount >= 0.45 || self.pet.expression == PetExpression::Sleepy)
+    }
+
+    /// Effective opacity (`0.05..=1.0`) applied to `SurfaceId::Main` after hover-fade multiplier.
+    pub fn effective_main_opacity(&self) -> f32 {
+        (self.pet.opacity * self.main_hover_opacity_factor).clamp(0.05, 1.0)
+    }
+
+    /// Effective opacity (`0.05..=1.0`) applied to `SurfaceId::VisitGuest` after hover-fade multiplier.
+    pub fn effective_guest_opacity(&self) -> f32 {
+        (self.pet.opacity * self.guest_hover_opacity_factor).clamp(0.05, 1.0)
     }
 
     /// Build the live [`DaemonSnapshot`] pushed to connected `--panel` clients.
@@ -298,9 +437,14 @@ impl DaemonCore {
         DaemonSnapshot {
             settings: self.settings.clone(),
             paused: self.pet.paused,
+            pet_visible: self.pet_visible,
+            active_expression: self.pet.expression,
             overlay_mode: self.overlay_mode,
             grab_coordinate_mode: self.grab_coordinate_mode,
             global_input_active: self.input_status.is_active(),
+            connected_outputs: self.connected_outputs.clone(),
+            active_output: self.active_output.clone(),
+            compositor_awareness_active: self.compositor_state.available,
             status_notice: status_notice_for_input(&self.input_status),
             visit: self.visit.clone(),
         }
@@ -308,14 +452,16 @@ impl DaemonCore {
 
     /// Build the initial [`RenderScene`] for `SurfaceId::Main`.
     pub fn build_main_scene(&self) -> RenderScene {
-        RenderScene::main_with_profile(self.pet.clone(), &self.settings)
+        let mut pet = self.pet.clone();
+        pet.opacity = self.effective_main_opacity();
+        RenderScene::main_with_profile(pet, &self.settings)
     }
 
     /// Build the [`RenderScene`] for `SurfaceId::VisitGuest`.
     pub fn build_guest_scene(&self, guest: &GuestPetState) -> RenderScene {
         RenderScene::Guest(
             GuestPetScene::new(guest.clone())
-                .with_opacity(self.pet.opacity)
+                .with_opacity(self.effective_guest_opacity())
                 .with_white_keyboard(self.settings.white_keyboard),
         )
     }
@@ -347,6 +493,166 @@ impl DaemonCore {
         }
         self.input_status = next;
         vec![DaemonEffect::BroadcastSnapshot]
+    }
+
+    /// Returns `true` when pet surfaces are currently unmapped at 0 FPS by `Compositor Awareness`.
+    #[inline]
+    pub fn is_compositor_hidden(&self) -> bool {
+        self.compositor_hidden
+    }
+
+    /// Returns `true` when pet surfaces should be mapped on screen (`user_pet_visible && !compositor_hidden`).
+    #[inline]
+    pub fn effective_visible(&self) -> bool {
+        self.pet_visible && !self.is_compositor_hidden()
+    }
+
+    /// Process a normalized [`CompositorAwarenessState`] snapshot (e.g. from `$NIRI_SOCKET`).
+    pub fn on_compositor_event(&mut self, state: CompositorAwarenessState) -> Vec<DaemonEffect> {
+        let prev_available = self.compositor_state.available;
+        if self.compositor_state == state {
+            return Vec::new();
+        }
+        self.compositor_state = state;
+        let mut effects = Vec::new();
+        self.sync_compositor_visibility(&mut effects);
+        if prev_available != self.compositor_state.available {
+            effects.push(DaemonEffect::BroadcastSnapshot);
+        }
+        effects
+    }
+
+    fn effective_active_output_name(&self) -> Option<&str> {
+        self.active_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.settings
+                    .display_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    fn should_hide_by_compositor(&self) -> bool {
+        if !self.compositor_state.available {
+            return false;
+        }
+
+        if self.settings.hide_on_niri_overview() && self.compositor_state.overview_open {
+            return true;
+        }
+
+        if self.settings.yield_on_fullscreen {
+            if let Some(active_out) = self.effective_active_output_name() {
+                if self
+                    .compositor_state
+                    .fullscreen_outputs
+                    .contains(active_out)
+                {
+                    return true;
+                }
+            } else if self.connected_outputs.len() <= 1
+                && !self.compositor_state.fullscreen_outputs.is_empty()
+            {
+                return true;
+            }
+        }
+
+        if self
+            .compositor_state
+            .focused_app_id
+            .as_deref()
+            .is_some_and(|app_id| self.settings.matches_niri_hide_app_id(app_id))
+        {
+            return true;
+        }
+
+        if let Some(active_out) = self.effective_active_output_name() {
+            if self
+                .compositor_state
+                .active_output_app_ids
+                .get(active_out)
+                .is_some_and(|ids| {
+                    ids.iter()
+                        .any(|app_id| self.settings.matches_niri_hide_app_id(app_id))
+                })
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn emit_effective_visibility_transition(
+        &self,
+        prev_effective: bool,
+        effects: &mut Vec<DaemonEffect>,
+    ) -> bool {
+        let next_effective = self.effective_visible();
+        if prev_effective == next_effective {
+            return false;
+        }
+
+        if next_effective {
+            effects.push(self.update_main_scene_effect());
+            effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }));
+            if let Some(guest_ref) = &self.guest {
+                let guest_scene = self.build_guest_scene(guest_ref);
+                effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                    surface: SurfaceId::VisitGuest,
+                    scene: Box::new(guest_scene),
+                }));
+                effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                    surface: SurfaceId::VisitGuest,
+                    visible: true,
+                }));
+            }
+        } else {
+            effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }));
+            if self.guest.is_some() {
+                effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                    surface: SurfaceId::VisitGuest,
+                    visible: false,
+                }));
+            }
+        }
+        true
+    }
+
+    fn sync_compositor_visibility(&mut self, effects: &mut Vec<DaemonEffect>) -> bool {
+        let should_hide = self.should_hide_by_compositor();
+        if self.compositor_hidden == should_hide {
+            return false;
+        }
+        let prev_effective = self.effective_visible();
+        self.compositor_hidden = should_hide;
+        if should_hide {
+            self.main_hovered = false;
+            self.guest_hovered = false;
+            self.main_hover_opacity_factor = 1.0;
+            self.guest_hover_opacity_factor = 1.0;
+        }
+        tracing::debug!(
+            "Compositor Awareness visibility changed: compositor_hidden={} user_pet_visible={} effective_visible={} (overview_open={}, fullscreen_outputs={:?}, focused_app_id={:?})",
+            self.compositor_hidden,
+            self.pet_visible,
+            self.effective_visible(),
+            self.compositor_state.overview_open,
+            self.compositor_state.fullscreen_outputs,
+            self.compositor_state.focused_app_id
+        );
+
+        self.emit_effective_visibility_transition(prev_effective, effects)
     }
 
     fn friend_uids(&self) -> Vec<String> {
@@ -396,6 +702,15 @@ impl DaemonCore {
         DaemonEffect::shell(ShellCommand::UpdateScene {
             surface: SurfaceId::Main,
             scene: Box::new(self.build_main_scene()),
+        })
+    }
+
+    fn update_guest_scene_effect(&self) -> Option<DaemonEffect> {
+        self.guest.as_ref().map(|guest_ref| {
+            DaemonEffect::shell(ShellCommand::UpdateScene {
+                surface: SurfaceId::VisitGuest,
+                scene: Box::new(self.build_guest_scene(guest_ref)),
+            })
         })
     }
 
@@ -478,6 +793,8 @@ impl DaemonCore {
         self.visit.active_guest_nick = None;
         self.visit.active_guest_breed = None;
         self.visit.guest_prop = CompanionProp::Cushion;
+        self.guest_hovered = false;
+        self.guest_hover_opacity_factor = 1.0;
     }
 
     fn reset_position(&mut self) -> Vec<DaemonEffect> {
@@ -534,10 +851,10 @@ impl DaemonCore {
             return Vec::new();
         }
         self.pet.show_default_bubble(trimmed);
-        let mut effects = vec![
-            DaemonEffect::PlaySound(SoundCue::BubblePop),
-            self.update_main_scene_effect(),
-        ];
+        let mut effects = vec![DaemonEffect::PlaySound(SoundCue::BubblePop)];
+        if self.effective_visible() {
+            effects.push(self.update_main_scene_effect());
+        }
         if self.visit.phase == VisitSessionPhase::Visiting {
             effects.push(DaemonEffect::visit(VisitCommand::SendBubble {
                 text: trimmed.to_string(),
@@ -547,14 +864,94 @@ impl DaemonCore {
         effects
     }
 
-    /// Advance host and guest animation timelines by `dt_secs`.
+    /// Recommended multi-tier FPS pacing tier across host and attached guest pets.
+    pub fn pacing_tier(&self) -> FpsPacingTier {
+        if !self.effective_visible() {
+            return FpsPacingTier::DeepSleepStatic;
+        }
+        if self.is_hover_fade_animating() {
+            return FpsPacingTier::Active;
+        }
+        let host_tier = self.pet.pacing_tier();
+        let Some(guest) = &self.guest else {
+            return host_tier;
+        };
+        higher_pacing_tier(host_tier, guest.pacing_tier())
+    }
+
+    /// Recommended Wayland render frame interval (`None` when frozen in `DeepSleepStatic`
+    /// or suspended at 0 FPS while hidden manually or by `Compositor Awareness`).
+    pub fn recommended_frame_interval(&self) -> Option<Duration> {
+        if !self.effective_visible() {
+            return None;
+        }
+        self.pacing_tier().frame_interval()
+    }
+
+    /// Recommended main-loop poll timeout combining `recommended_frame_interval()` with
+    /// `fallback_poll` and any active `DeepSleepStatic` dozing purr timer (0 Hz rendering).
+    pub fn recommended_poll_timeout(&self, fallback_poll: Duration) -> Option<Duration> {
+        if let Some(frame_iv) = self.recommended_frame_interval() {
+            return Some(frame_iv);
+        }
+        if self.effective_visible() && self.is_pet_dozing() && self.is_purr_audible() {
+            let purr_wait = Duration::from_secs_f32(
+                self.purr_doze_cooldown_secs
+                    .clamp(0.05, DOZE_PURR_INTERVAL_SECS),
+            );
+            return Some(fallback_poll.min(purr_wait));
+        }
+        Some(fallback_poll)
+    }
+
+    fn tick_doze_purr(&mut self, dt_secs: f32, effects: &mut Vec<DaemonEffect>) {
+        if dt_secs.is_finite()
+            && dt_secs > 0.0
+            && self.effective_visible()
+            && self.is_pet_dozing()
+            && self.is_purr_audible()
+        {
+            self.purr_doze_cooldown_secs = (self.purr_doze_cooldown_secs - dt_secs).max(0.0);
+            if self.purr_doze_cooldown_secs <= 0.0 {
+                effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                self.purr_doze_cooldown_secs = DOZE_PURR_INTERVAL_SECS;
+            }
+        } else {
+            self.purr_doze_cooldown_secs = 0.0;
+        }
+    }
+
+    /// Advance host and guest animation timelines by `dt_secs` (skipped at 0 FPS while hidden;
+    /// in `DeepSleepStatic`, advances only non-rendering dozing purr without waking 30Hz rendering).
     pub fn on_tick(&mut self, dt_secs: f32) -> Vec<DaemonEffect> {
         if dt_secs.is_finite() && dt_secs > 0.0 {
             self.key_pulse_cooldown_secs = (self.key_pulse_cooldown_secs - dt_secs).max(0.0);
         }
+        if !self.effective_visible() {
+            self.purr_doze_cooldown_secs = 0.0;
+            return Vec::new();
+        }
+        if self.pacing_tier() == FpsPacingTier::DeepSleepStatic {
+            let mut effects = Vec::new();
+            self.tick_doze_purr(dt_secs, &mut effects);
+            return effects;
+        }
 
-        let mut effects = Vec::with_capacity(2);
+        self.main_hover_opacity_factor = step_hover_factor(
+            self.main_hover_opacity_factor,
+            self.main_hover_target_factor(),
+            dt_secs,
+        );
+        self.guest_hover_opacity_factor = step_hover_factor(
+            self.guest_hover_opacity_factor,
+            self.guest_hover_target_factor(),
+            dt_secs,
+        );
+
+        let mut effects = Vec::with_capacity(3);
         self.pet.tick(dt_secs);
+        self.tick_doze_purr(dt_secs, &mut effects);
+
         effects.push(self.update_main_scene_effect());
 
         if self.guest.is_some() {
@@ -593,6 +990,69 @@ impl DaemonCore {
             WaylandEvent::OutputLogicalSizeChanged { width, height } => {
                 self.output_logical_size = Some((width, height));
             }
+            WaylandEvent::OutputsChanged {
+                outputs,
+                active_output,
+            } => {
+                if self.connected_outputs != outputs || self.active_output != active_output {
+                    self.connected_outputs = outputs;
+                    self.active_output = active_output;
+                    self.sync_compositor_visibility(&mut effects);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            WaylandEvent::SurfaceDragStarted {
+                surface: SurfaceId::Main,
+            } => {
+                self.pet.on_drag_start();
+                effects.push(self.update_main_scene_effect());
+            }
+            WaylandEvent::SurfaceDragStarted {
+                surface: SurfaceId::VisitGuest,
+            } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.rig.on_drag_start();
+                }
+                if let Some(fx) = self.update_guest_scene_effect() {
+                    effects.push(fx);
+                }
+            }
+            WaylandEvent::SurfaceDragged {
+                surface: SurfaceId::Main,
+                vx,
+                vy,
+            } => {
+                self.pet.on_drag_move(vx, vy);
+                effects.push(self.update_main_scene_effect());
+            }
+            WaylandEvent::SurfaceDragged {
+                surface: SurfaceId::VisitGuest,
+                vx,
+                vy,
+            } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.rig.on_drag_move(vx, vy);
+                }
+                if let Some(fx) = self.update_guest_scene_effect() {
+                    effects.push(fx);
+                }
+            }
+            WaylandEvent::SurfaceDragEnded {
+                surface: SurfaceId::Main,
+            } => {
+                self.pet.on_drag_end();
+                effects.push(self.update_main_scene_effect());
+            }
+            WaylandEvent::SurfaceDragEnded {
+                surface: SurfaceId::VisitGuest,
+            } => {
+                if let Some(guest) = &mut self.guest {
+                    guest.rig.on_drag_end();
+                }
+                if let Some(fx) = self.update_guest_scene_effect() {
+                    effects.push(fx);
+                }
+            }
             WaylandEvent::SurfaceMoved {
                 surface: SurfaceId::Main,
                 x,
@@ -616,6 +1076,7 @@ impl DaemonCore {
                 logical_x,
                 logical_y,
             } => {
+                self.main_hovered = true;
                 if !self.pet.paused {
                     let (lw, lh) = scaled_logical_size(
                         DEFAULT_LOGICAL_WIDTH,
@@ -630,28 +1091,63 @@ impl DaemonCore {
             }
             WaylandEvent::PointerMoved {
                 surface: SurfaceId::VisitGuest,
-                ..
+                logical_x,
+                logical_y,
+            } => {
+                self.guest_hovered = true;
+                if let Some(guest) = &mut self.guest {
+                    let (lw, lh) = scaled_logical_size(
+                        DEFAULT_LOGICAL_WIDTH,
+                        DEFAULT_LOGICAL_HEIGHT,
+                        self.settings.scale,
+                    );
+                    let nx = (logical_x as f32 / lw.max(1) as f32).clamp(0.0, 1.0);
+                    let ny = (logical_y as f32 / lh.max(1) as f32).clamp(0.0, 1.0);
+                    guest.rig.set_cursor_target(nx, ny);
+                }
             }
-            | WaylandEvent::PointerLeft { .. } => {}
+            WaylandEvent::PointerLeft {
+                surface: SurfaceId::Main,
+            } => {
+                self.main_hovered = false;
+            }
+            WaylandEvent::PointerLeft {
+                surface: SurfaceId::VisitGuest,
+            } => {
+                self.guest_hovered = false;
+            }
             WaylandEvent::SurfaceClicked {
                 surface: SurfaceId::Main,
                 zone,
             } => match zone {
                 HitZone::Nose => {
                     self.pet.trigger_nose_click();
-                    self.pet.set_timed_expression(PetExpression::Happy, 1.2);
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    effects.push(self.update_main_scene_effect());
+                }
+                HitZone::Chin => {
+                    self.pet.trigger_chin_click();
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if self.is_purr_audible() {
+                        effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                    }
                     effects.push(self.update_main_scene_effect());
                 }
                 HitZone::Tail => {
                     self.pet.trigger_tail_click();
-                    self.pet.set_timed_expression(PetExpression::Surprised, 1.2);
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
                     effects.push(self.update_main_scene_effect());
                 }
+                HitZone::Head => {
+                    self.pet.trigger_head_click();
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if self.is_purr_audible() {
+                        effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                    }
+                    effects.push(self.update_main_scene_effect());
+                }
                 HitZone::Body => {
-                    self.pet.trigger_blink();
-                    self.pet.set_timed_expression(PetExpression::Happy, 1.0);
+                    self.pet.trigger_body_click();
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
                     effects.push(self.update_main_scene_effect());
                 }
@@ -668,15 +1164,59 @@ impl DaemonCore {
                 zone,
             } => match zone {
                 HitZone::Nose => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.trigger_nose_click();
+                    }
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendBoop));
+                    }
+                }
+                HitZone::Chin => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.trigger_chin_click();
+                    }
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if self.is_purr_audible() {
+                        effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                    }
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
                     if self.visit.phase == VisitSessionPhase::Visiting {
                         effects.push(DaemonEffect::visit(VisitCommand::SendPet {
                             kind: VisitPetKind::Chin,
                         }));
                     }
                 }
-                HitZone::Body => {
+                HitZone::Head => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.trigger_head_click();
+                    }
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if self.is_purr_audible() {
+                        effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                    }
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                            kind: VisitPetKind::Head,
+                        }));
+                    }
+                }
+                HitZone::Body => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.trigger_body_click();
+                    }
+                    effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
                     if self.visit.phase == VisitSessionPhase::Visiting {
                         effects.push(DaemonEffect::visit(VisitCommand::SendPet {
                             kind: VisitPetKind::Head,
@@ -684,16 +1224,22 @@ impl DaemonCore {
                     }
                 }
                 HitZone::Tail => {
+                    if let Some(guest) = &mut self.guest {
+                        guest.trigger_tail_click();
+                    }
                     effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
                     if self.visit.phase == VisitSessionPhase::Visiting {
-                        effects.push(DaemonEffect::visit(VisitCommand::SendPet {
-                            kind: VisitPetKind::Chin,
+                        effects.push(DaemonEffect::visit(VisitCommand::SendTail {
+                            escalated: false,
                         }));
                     }
                 }
                 HitZone::Keyboard | HitZone::NameTag => {
                     effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
-                        surface: SurfaceId::Main,
+                        surface: SurfaceId::VisitGuest,
                         active: true,
                     }));
                 }
@@ -707,6 +1253,16 @@ impl DaemonCore {
             }
             WaylandEvent::InlineChatClosed { .. } => {}
             WaylandEvent::OverlaySurfaceClosed { surface } => {
+                match surface {
+                    SurfaceId::Main => {
+                        self.main_hovered = false;
+                        self.main_hover_opacity_factor = 1.0;
+                    }
+                    SurfaceId::VisitGuest => {
+                        self.guest_hovered = false;
+                        self.guest_hover_opacity_factor = 1.0;
+                    }
+                }
                 tracing::info!(
                     "Overlay Surface {:?} unmapped during output hotplug/DPMS; keeping daemon and Visit session alive",
                     surface
@@ -739,14 +1295,20 @@ impl DaemonCore {
 
         match event {
             GlobalInputEvent::PauseHotkeyTriggered => {
-                self.pet.toggle_paused();
-                effects.push(self.update_main_scene_effect());
+                if self.pet.toggle_paused() {
+                    self.held_mouse_buttons.clear();
+                }
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             GlobalInputEvent::ExpressionHotkeyTriggered(slot) => {
                 if let Some(expr) = map_expression_slot(slot) {
                     self.pet.set_expression(expr);
-                    effects.push(self.update_main_scene_effect());
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -773,14 +1335,16 @@ impl DaemonCore {
                             let zone = classify_visit_key_zone(trimmed, is_left_hand);
                             effects.push(DaemonEffect::visit(VisitCommand::SendKeyPulse { zone }));
                         }
-                        effects.push(self.update_main_scene_effect());
+                        if self.effective_visible() {
+                            effects.push(self.update_main_scene_effect());
+                        }
                     }
                 }
             }
             GlobalInputEvent::KeyUp { key_id } => {
                 let had = self.pet.pressed_keys.contains(key_id.trim());
                 self.pet.on_key_up(&key_id);
-                if had {
+                if had && self.effective_visible() {
                     effects.push(self.update_main_scene_effect());
                 }
             }
@@ -795,7 +1359,28 @@ impl DaemonCore {
                     self.pet.set_cursor_target(nx, ny);
                 }
             }
-            GlobalInputEvent::MouseButton { .. } => {}
+            GlobalInputEvent::MouseButton {
+                button,
+                pressed: true,
+            } => {
+                if !self.pet.paused {
+                    self.held_mouse_buttons.insert(button);
+                    self.pet.set_mouse_button_held(true);
+                    self.pet.on_mouse_click();
+                    effects.push(DaemonEffect::PlaySound(SoundCue::MouseClick));
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                }
+            }
+            GlobalInputEvent::MouseButton {
+                button,
+                pressed: false,
+            } => {
+                self.held_mouse_buttons.remove(&button);
+                self.pet
+                    .set_mouse_button_held(!self.held_mouse_buttons.is_empty());
+            }
         }
 
         effects
@@ -805,6 +1390,16 @@ impl DaemonCore {
     pub fn on_tray_action(&mut self, action: TrayAction) -> Vec<DaemonEffect> {
         match action {
             TrayAction::OpenPanel => vec![DaemonEffect::OpenPanel],
+            TrayAction::TogglePetVisible => self.on_panel_command(PanelCommand::SetPetVisible {
+                visible: !self.pet_visible,
+            }),
+            TrayAction::ToggleMuted => self.on_panel_command(PanelCommand::SetSoundConfig {
+                sound_enabled: self.settings.sound_enabled,
+                typing_sound_enabled: self.settings.typing_sound_enabled,
+                idle_purr_enabled: self.settings.idle_purr_enabled,
+                sound_muted: !self.settings.sound_muted,
+                sound_volume: self.settings.sound_volume,
+            }),
             TrayAction::TogglePaused => self.on_panel_command(PanelCommand::SetPaused {
                 paused: !self.pet.paused,
             }),
@@ -825,6 +1420,18 @@ impl DaemonCore {
                     DaemonEffect::SaveSettings,
                     DaemonEffect::BroadcastSnapshot,
                 ]
+            }
+            TrayAction::CycleBreed => self.on_panel_command(PanelCommand::SetBreed {
+                breed: next_breed_id(&self.settings.cat_breed).to_string(),
+            }),
+            TrayAction::SetBreed(breed) => self.on_panel_command(PanelCommand::SetBreed {
+                breed: breed.to_string(),
+            }),
+            TrayAction::CycleExpression => self.on_panel_command(PanelCommand::SetExpression {
+                expression: self.pet.expression.next(),
+            }),
+            TrayAction::SetExpression(expression) => {
+                self.on_panel_command(PanelCommand::SetExpression { expression })
             }
             TrayAction::ResetPosition => self.reset_position(),
             TrayAction::Quit => vec![DaemonEffect::Shutdown],
@@ -873,6 +1480,8 @@ impl DaemonCore {
                     EXTRA_KEY_VISIT_DOCK_MODE,
                     EXTRA_KEY_VISIT_PROP,
                     EXTRA_KEY_VISIT_TOKEN,
+                    EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+                    EXTRA_KEY_NIRI_HIDE_APP_IDS,
                 ] {
                     if !next.extra.contains_key(key) {
                         if let Some(existing) = self.settings.extra.get(key) {
@@ -882,6 +1491,7 @@ impl DaemonCore {
                 }
 
                 let prev = self.settings.clone();
+                let prev_appearance = self.local_visit_appearance();
                 let next_door_policy = DoorPolicy::from_settings(&next);
                 let position_was_reset = prev.x.is_some() && next.x.is_none() && next.y.is_none();
 
@@ -939,6 +1549,12 @@ impl DaemonCore {
                     }
                 }
 
+                if prev.display_id != self.settings.display_id {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                        display_id: self.settings.display_id.clone(),
+                    }));
+                }
+
                 if prev.always_on_top != self.settings.always_on_top
                     || prev.yield_on_fullscreen != self.settings.yield_on_fullscreen
                 {
@@ -972,6 +1588,17 @@ impl DaemonCore {
                     effects.push(DaemonEffect::SyncAudioConfig(next_audio));
                 }
 
+                if !self.settings.hover_fade_enabled() {
+                    self.main_hover_opacity_factor = 1.0;
+                    self.guest_hover_opacity_factor = 1.0;
+                }
+
+                if prev.autostart_enabled() != self.settings.autostart_enabled() {
+                    effects.push(DaemonEffect::SyncAutostart(
+                        self.settings.autostart_enabled(),
+                    ));
+                }
+
                 if prev.visit_guest_show_typing != self.settings.visit_guest_show_typing {
                     if let Some(guest) = &mut self.guest {
                         guest.set_show_guest_typing(self.settings.visit_guest_show_typing);
@@ -983,9 +1610,12 @@ impl DaemonCore {
                         nick: self.visit.my_nick.clone(),
                         breed: self.settings.cat_breed.clone(),
                     }));
-                    if self.visit.phase == VisitSessionPhase::Visiting {
+                }
+                if self.visit.phase == VisitSessionPhase::Visiting {
+                    let next_appearance = self.local_visit_appearance();
+                    if prev_appearance != next_appearance {
                         effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
-                            appearance: self.local_visit_appearance(),
+                            appearance: next_appearance,
                         }));
                     }
                 }
@@ -998,16 +1628,46 @@ impl DaemonCore {
                     }));
                 }
 
-                effects.push(self.update_main_scene_effect());
-                if let Some(guest_ref) = &self.guest {
-                    let guest_scene = self.build_guest_scene(guest_ref);
-                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                        surface: SurfaceId::VisitGuest,
-                        scene: Box::new(guest_scene),
-                    }));
+                let vis_transitioned = self.sync_compositor_visibility(&mut effects);
+                if !vis_transitioned && self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                    if let Some(guest_ref) = &self.guest {
+                        let guest_scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(guest_scene),
+                        }));
+                    }
                 }
                 effects.push(DaemonEffect::SaveSettings);
                 effects.push(DaemonEffect::BroadcastSnapshot);
+            }
+            PanelCommand::SetOutputAffinity { display_id } => {
+                let normalized = normalize_display_id(display_id.as_deref());
+                if self.settings.display_id != normalized {
+                    self.settings.display_id = normalized.clone();
+                    effects.push(DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                        display_id: normalized,
+                    }));
+                    self.sync_compositor_visibility(&mut effects);
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetNiriAwarenessConfig {
+                hide_on_overview,
+                hide_app_ids,
+            } => {
+                let normalized_ids = normalize_niri_hide_app_ids(hide_app_ids);
+                if self.settings.hide_on_niri_overview() != hide_on_overview
+                    || self.settings.niri_hide_app_ids() != normalized_ids
+                {
+                    self.settings.set_hide_on_niri_overview(hide_on_overview);
+                    self.settings.set_niri_hide_app_ids(normalized_ids);
+                    self.sync_compositor_visibility(&mut effects);
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
             }
             PanelCommand::SetBreed { breed } => {
                 let clean = breed.trim();
@@ -1023,7 +1683,9 @@ impl DaemonCore {
                             appearance: self.local_visit_appearance(),
                         }));
                     }
-                    effects.push(self.update_main_scene_effect());
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
@@ -1047,7 +1709,9 @@ impl DaemonCore {
                             height: lh,
                         }));
                     }
-                    effects.push(self.update_main_scene_effect());
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
@@ -1057,13 +1721,15 @@ impl DaemonCore {
                 if (self.settings.opacity - clamped).abs() > f64::EPSILON {
                     self.settings.opacity = clamped;
                     self.pet.apply_profile(&self.settings);
-                    effects.push(self.update_main_scene_effect());
-                    if let Some(guest_ref) = &self.guest {
-                        let guest_scene = self.build_guest_scene(guest_ref);
-                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                            surface: SurfaceId::VisitGuest,
-                            scene: Box::new(guest_scene),
-                        }));
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                        if let Some(guest_ref) = &self.guest {
+                            let guest_scene = self.build_guest_scene(guest_ref);
+                            effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                                surface: SurfaceId::VisitGuest,
+                                scene: Box::new(guest_scene),
+                            }));
+                        }
                     }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
@@ -1071,8 +1737,13 @@ impl DaemonCore {
             }
             PanelCommand::SetPaused { paused } => {
                 if self.pet.paused != paused {
+                    if paused {
+                        self.held_mouse_buttons.clear();
+                    }
                     self.pet.set_paused(paused);
-                    effects.push(self.update_main_scene_effect());
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -1141,20 +1812,82 @@ impl DaemonCore {
                     if let Some(guest) = &mut self.guest {
                         guest.set_show_guest_typing(enabled);
                     }
-                    if let Some(guest_ref) = &self.guest {
-                        let scene = self.build_guest_scene(guest_ref);
-                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                            surface: SurfaceId::VisitGuest,
-                            scene: Box::new(scene),
-                        }));
+                    if self.effective_visible() {
+                        if let Some(guest_ref) = &self.guest {
+                            let scene = self.build_guest_scene(guest_ref);
+                            effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                                surface: SurfaceId::VisitGuest,
+                                scene: Box::new(scene),
+                            }));
+                        }
                     }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
+            PanelCommand::SetHoverFadeMode { enabled } => {
+                if self.settings.hover_fade_enabled() != enabled {
+                    self.settings.set_hover_fade_enabled(enabled);
+                    if !enabled {
+                        self.main_hover_opacity_factor = 1.0;
+                        self.guest_hover_opacity_factor = 1.0;
+                    }
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                        if let Some(fx) = self.update_guest_scene_effect() {
+                            effects.push(fx);
+                        }
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetAutostart { enabled } => {
+                if self.settings.autostart_enabled() != enabled {
+                    self.settings.set_autostart_enabled(enabled);
+                    effects.push(DaemonEffect::SyncAutostart(enabled));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetPetVisible { visible } => {
+                if self.pet_visible != visible {
+                    let prev_effective = self.effective_visible();
+                    self.pet_visible = visible;
+                    if !visible {
+                        self.main_hovered = false;
+                        self.guest_hovered = false;
+                        self.main_hover_opacity_factor = 1.0;
+                        self.guest_hover_opacity_factor = 1.0;
+                    }
+                    self.emit_effective_visibility_transition(prev_effective, &mut effects);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::OpenInlineChat { guest } => {
+                let target_surface = if guest && self.guest.is_some() {
+                    SurfaceId::VisitGuest
+                } else {
+                    SurfaceId::Main
+                };
+                if !self.pet_visible {
+                    let prev_effective = self.effective_visible();
+                    self.pet_visible = true;
+                    self.emit_effective_visibility_transition(prev_effective, &mut effects);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+                if self.effective_visible() {
+                    effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
+                        surface: target_surface,
+                        active: true,
+                    }));
+                }
+            }
             PanelCommand::SetExpression { expression } => {
                 self.pet.set_expression(expression);
-                effects.push(self.update_main_scene_effect());
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             PanelCommand::VisitConnect => {
@@ -1513,7 +2246,9 @@ impl DaemonCore {
                 self.pet
                     .show_default_bubble(format!("🔔 {who} 来敲门串门啦！"));
                 effects.push(DaemonEffect::PlaySound(SoundCue::KnockChime));
-                effects.push(self.update_main_scene_effect());
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             VisitEvent::KnockSent {
@@ -1566,6 +2301,9 @@ impl DaemonCore {
                     guest_breed,
                     self.settings.visit_guest_show_typing,
                 );
+                if let Some(app) = &peer_appearance {
+                    guest.collar_color = map_visit_collar(app.collar);
+                }
                 guest.dock_mode = self.visit.dock_mode;
                 guest.set_prop(self.visit.guest_prop);
 
@@ -1588,6 +2326,7 @@ impl DaemonCore {
                     logical_size: Some(logical_size),
                     position: None,
                     dock_mode: self.visit.dock_mode,
+                    visible: self.effective_visible(),
                 }));
                 effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
                     appearance: self.local_visit_appearance(),
@@ -1606,11 +2345,13 @@ impl DaemonCore {
                 if let Some(guest_ref) = &self.guest {
                     self.visit.active_guest_nick = Some(peer.nick);
                     self.visit.active_guest_breed = Some(peer.breed);
-                    let scene = self.build_guest_scene(guest_ref);
-                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                        surface: SurfaceId::VisitGuest,
-                        scene: Box::new(scene),
-                    }));
+                    if self.effective_visible() {
+                        let scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(scene),
+                        }));
+                    }
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -1623,32 +2364,39 @@ impl DaemonCore {
                 if had_guest {
                     effects.push(DaemonEffect::shell(ShellCommand::DetachGuest));
                 }
-                effects.push(self.update_main_scene_effect());
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             VisitEvent::RemoteKeyPulse { .. } => {
                 if let Some(guest) = &mut self.guest {
                     guest.on_remote_key_pulse();
                 }
-                if let Some(guest_ref) = &self.guest {
-                    let scene = self.build_guest_scene(guest_ref);
-                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                        surface: SurfaceId::VisitGuest,
-                        scene: Box::new(scene),
-                    }));
+                if self.effective_visible() {
+                    if let Some(guest_ref) = &self.guest {
+                        let scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(scene),
+                        }));
+                    }
                 }
             }
             VisitEvent::RemoteSkin { appearance } => {
                 if let (Some(guest), Some(app)) = (&mut self.guest, appearance) {
                     guest.breed = app.skin.id;
+                    guest.collar_color = map_visit_collar(app.collar);
                     self.visit.active_guest_breed = Some(guest.breed.clone());
                 }
                 if let Some(guest_ref) = &self.guest {
-                    let scene = self.build_guest_scene(guest_ref);
-                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                        surface: SurfaceId::VisitGuest,
-                        scene: Box::new(scene),
-                    }));
+                    if self.effective_visible() {
+                        let scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(scene),
+                        }));
+                    }
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -1662,12 +2410,14 @@ impl DaemonCore {
                 if let Some(guest) = &mut self.guest {
                     guest.set_prop(mapped);
                 }
-                if let Some(guest_ref) = &self.guest {
-                    let scene = self.build_guest_scene(guest_ref);
-                    effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                        surface: SurfaceId::VisitGuest,
-                        scene: Box::new(scene),
-                    }));
+                if self.effective_visible() {
+                    if let Some(guest_ref) = &self.guest {
+                        let scene = self.build_guest_scene(guest_ref);
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                            surface: SurfaceId::VisitGuest,
+                            scene: Box::new(scene),
+                        }));
+                    }
                 }
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
@@ -1677,38 +2427,65 @@ impl DaemonCore {
                         guest.show_default_chat_bubble(&text);
                     }
                     if let Some(guest_ref) = &self.guest {
-                        let scene = self.build_guest_scene(guest_ref);
                         effects.push(DaemonEffect::PlaySound(SoundCue::BubblePop));
-                        effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
-                            surface: SurfaceId::VisitGuest,
-                            scene: Box::new(scene),
-                        }));
+                        if self.effective_visible() {
+                            let scene = self.build_guest_scene(guest_ref);
+                            effects.push(DaemonEffect::shell(ShellCommand::UpdateScene {
+                                surface: SurfaceId::VisitGuest,
+                                scene: Box::new(scene),
+                            }));
+                        }
                     }
                 }
             }
             VisitEvent::BubbleModerated { text, muted, .. } => {
                 if !muted && !text.trim().is_empty() {
                     self.pet.show_default_bubble(&text);
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                }
+            }
+            VisitEvent::RemotePet { kind } => {
+                match kind {
+                    VisitPetKind::Head => self.pet.trigger_head_click(),
+                    VisitPetKind::Chin => self.pet.trigger_chin_click(),
+                }
+                self.pet.set_timed_expression(PetExpression::Love, 1.4);
+                effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                if self.is_purr_audible() {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                }
+                if self.effective_visible() {
                     effects.push(self.update_main_scene_effect());
                 }
             }
-            VisitEvent::RemotePet { .. } | VisitEvent::RemotePat => {
-                self.pet.trigger_nose_click();
+            VisitEvent::RemotePat => {
+                self.pet.trigger_head_click();
                 self.pet.set_timed_expression(PetExpression::Love, 1.4);
                 effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
-                effects.push(self.update_main_scene_effect());
+                if self.is_purr_audible() {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                }
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
             }
             VisitEvent::RemoteBoop => {
                 self.pet.trigger_nose_click();
                 self.pet.set_timed_expression(PetExpression::Surprised, 1.2);
                 effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
-                effects.push(self.update_main_scene_effect());
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
             }
             VisitEvent::RemoteTail { .. } => {
                 self.pet.trigger_tail_click();
                 self.pet.set_timed_expression(PetExpression::Happy, 1.4);
                 effects.push(DaemonEffect::PlaySound(SoundCue::PetMeow));
-                effects.push(self.update_main_scene_effect());
+                if self.effective_visible() {
+                    effects.push(self.update_main_scene_effect());
+                }
             }
             VisitEvent::UidFriendPending { requests } => {
                 self.visit.pending_friend_requests.clear();
@@ -2047,6 +2824,82 @@ fn persist_client_uid_safely(profile_dir: &Path, uid: &str) {
     }
 }
 
+fn sync_default_xdg_autostart(enabled: bool) {
+    let Some(desktop_path) = default_autostart_desktop_path() else {
+        tracing::warn!("cannot sync XDG autostart: neither XDG_CONFIG_HOME nor HOME is set");
+        return;
+    };
+    let raw_exec =
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/kurocat-wayland"));
+    let exec_path = sanitize_autostart_exec_path(&raw_exec);
+    if let Err(err) = sync_xdg_autostart_at(&desktop_path, enabled, &exec_path) {
+        tracing::warn!(
+            "failed syncing XDG autostart entry at {}: {err}",
+            desktop_path.display()
+        );
+    }
+}
+
+trait DaemonShellDriver<R: PetRenderer> {
+    fn should_exit(&self) -> bool;
+    fn step(
+        &mut self,
+        renderer: &mut R,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<WaylandEvent>, WaylandError>;
+    fn shutdown(&mut self, renderer: &mut R);
+}
+
+impl<R: PetRenderer> DaemonShellDriver<R> for WaylandShell {
+    #[inline]
+    fn should_exit(&self) -> bool {
+        WaylandShell::should_exit(self)
+    }
+
+    #[inline]
+    fn step(
+        &mut self,
+        renderer: &mut R,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<WaylandEvent>, WaylandError> {
+        WaylandShell::step(self, renderer, timeout)
+    }
+
+    #[inline]
+    fn shutdown(&mut self, renderer: &mut R) {
+        WaylandShell::shutdown(self, renderer);
+    }
+}
+
+fn run_shell_loop_with_teardown<S, R, StepFn>(
+    shell: &mut S,
+    renderer: &mut R,
+    shutdown_requested: &AtomicBool,
+    mut on_events: StepFn,
+) -> Result<(), DaemonError>
+where
+    S: DaemonShellDriver<R>,
+    R: PetRenderer,
+    StepFn: FnMut(&mut S, Vec<WaylandEvent>, bool) -> Option<Duration>,
+{
+    let loop_result = (|| -> Result<(), DaemonError> {
+        let initial_wl_events = shell.step(renderer, Some(Duration::ZERO))?;
+        let mut next_timeout = on_events(shell, initial_wl_events, true);
+
+        while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
+            let wl_events = shell.step(renderer, next_timeout)?;
+            next_timeout = on_events(shell, wl_events, false);
+        }
+        Ok(())
+    })();
+
+    // ADR 0007 invariant: PetRenderer::release_surface() MUST run before WlSurface teardown
+    // across every exit path (SIGINT/SIGTERM, TrayAction::Quit, PanelCommand::QuitDaemon,
+    // SurfaceClosed, or compositor disconnect).
+    shell.shutdown(renderer);
+    loop_result
+}
+
 fn spawn_signal_watcher(
     rt_handle: &tokio::runtime::Handle,
     shutdown_flag: Arc<AtomicBool>,
@@ -2121,11 +2974,12 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     let _rt_enter = rt.enter();
 
     // 1. Connect Wayland shell (`Overlay Surface` or automatic `xdg_toplevel` `Graceful Fallback`)
+    //    `renderer` is declared BEFORE `shell` so even stack-drop ordering outlives `WlSurface`.
+    let mut renderer = TinySkia2dRenderer::new();
     let boot_pet = PetState::from_profile(&settings);
     let initial_main_scene = RenderScene::main_with_profile(boot_pet, &settings);
     let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
     let mut shell = WaylandShell::connect(shell_cfg)?;
-    let mut renderer = TinySkia2dRenderer::new();
     let shell_waker = shell.waker();
 
     // 2. Start read-only `evdev` + `xkbcommon` global input listener (non-fatal on PermissionDenied)
@@ -2145,11 +2999,20 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
     // 3. Initialize pure daemon state machine + Unix domain socket IPC server
     let mut core = DaemonCore::new(settings, client_uid, initial_input_status);
+    if core.settings.autostart_enabled() {
+        sync_default_xdg_autostart(true);
+    }
     core.overlay_mode = shell.overlay_mode();
     core.grab_coordinate_mode = shell.grab_coordinate_mode();
+    core.connected_outputs = shell.connected_outputs();
+    core.active_output = shell.active_output();
     core.output_logical_size = shell.output_logical_size();
 
-    let mut ipc_server = PanelIpcServer::bind_at(&socket_path, core.snapshot())?;
+    let ipc_waker = shell_waker.clone();
+    let mut ipc_server =
+        PanelIpcServer::bind_at_with_waker(&socket_path, core.snapshot(), move || {
+            ipc_waker.wake();
+        })?;
     let mut panel_mgr = PanelProcessManager::new(socket_path);
 
     // 4. Initialize lightweight procedural audio engine (`rodio`, silent fallback if no device)
@@ -2200,7 +3063,15 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
             }
         };
 
-    // 7. Register SIGINT / SIGTERM clean shutdown signal watcher
+    // 7. Start optional Niri `$NIRI_SOCKET` Compositor Awareness listener (silent no-op elsewhere)
+    let (compositor_tx, compositor_rx) = mpsc::channel::<CompositorAwarenessState>();
+    let niri_waker = shell_waker.clone();
+    let niri_handle = spawn_niri_awareness_from_env(move |state| {
+        let _ = compositor_tx.send(state);
+        niri_waker.wake();
+    });
+
+    // 8. Register SIGINT / SIGTERM clean shutdown signal watcher
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     spawn_signal_watcher(
         &rt_handle,
@@ -2241,6 +3112,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 DaemonEffect::SyncAudioConfig(cfg) => {
                     audio.set_config(cfg);
                 }
+                DaemonEffect::SyncAutostart(enabled) => {
+                    sync_default_xdg_autostart(enabled);
+                }
                 DaemonEffect::SetPauseHotkey(spec) => {
                     if let Err(err) = evdev_handle.set_pause_hotkey(&spec) {
                         tracing::warn!("ignoring invalid pauseHotkey {spec:?}: {err}");
@@ -2280,81 +3154,98 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         }
     };
 
-    // Initial non-blocking Wayland presentation pass
-    let initial_wl_events = shell.step(&mut renderer, Some(Duration::ZERO))?;
-    let mut boot_effects = Vec::new();
-    for ev in initial_wl_events {
-        boot_effects.extend(core.on_wayland_event(ev));
-    }
-    dispatch_effects(
-        boot_effects,
-        &mut core,
+    // Main event loop (dynamically paced by CatRig: 30Hz Active -> 15Hz Idle -> 4Hz Sleep -> static;
+    // suspended at 0 FPS while hidden by Compositor Awareness).
+    // `run_shell_loop_with_teardown` guarantees `shell.shutdown(&mut renderer)` runs strictly BEFORE
+    // any `WlSurface` teardown on SIGINT/SIGTERM, TrayAction::Quit, PanelCommand::QuitDaemon, or compositor exit.
+    let loop_result = run_shell_loop_with_teardown(
         &mut shell,
-        &visit_handle,
-        &mut audio,
-        &evdev_handle,
-        &ipc_server,
-        &mut tray,
-        &mut panel_mgr,
+        &mut renderer,
         &shutdown_requested,
+        |shell, wl_events, is_initial| {
+            if is_initial {
+                let mut boot_effects = Vec::new();
+                for ev in wl_events {
+                    boot_effects.extend(core.on_wayland_event(ev));
+                }
+                dispatch_effects(
+                    boot_effects,
+                    &mut core,
+                    shell,
+                    &visit_handle,
+                    &mut audio,
+                    &evdev_handle,
+                    &ipc_server,
+                    &mut tray,
+                    &mut panel_mgr,
+                    &shutdown_requested,
+                );
+                return core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL);
+            }
+
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(last_tick);
+            last_tick = now;
+
+            panel_mgr.reap_if_exited();
+
+            let mut frame_effects = Vec::new();
+
+            for ev in wl_events {
+                frame_effects.extend(core.on_wayland_event(ev));
+            }
+            while let Ok(comp_state) = compositor_rx.try_recv() {
+                frame_effects.extend(core.on_compositor_event(comp_state));
+            }
+            while let Ok(in_ev) = input_rx.try_recv() {
+                frame_effects.extend(core.on_input_event(in_ev));
+            }
+            while let Ok(tray_act) = tray_rx.try_recv() {
+                frame_effects.extend(core.on_tray_action(tray_act));
+            }
+            while let Some(panel_msg) = ipc_server.try_recv_message() {
+                frame_effects.extend(core.on_panel_message(panel_msg));
+            }
+            while let Ok(v_ev) = visit_event_rx.try_recv() {
+                frame_effects.extend(core.on_visit_event(v_ev));
+            }
+
+            if now.saturating_duration_since(last_input_status_check) >= INPUT_STATUS_SYNC_INTERVAL
+            {
+                last_input_status_check = now;
+                frame_effects.extend(core.sync_input_status(evdev_handle.status()));
+            }
+
+            let tick_dt = compute_tick_dt_secs(elapsed, core.pacing_tier());
+            if tick_dt > 0.0 {
+                frame_effects.extend(core.on_tick(tick_dt));
+            }
+
+            dispatch_effects(
+                frame_effects,
+                &mut core,
+                shell,
+                &visit_handle,
+                &mut audio,
+                &evdev_handle,
+                &ipc_server,
+                &mut tray,
+                &mut panel_mgr,
+                &shutdown_requested,
+            );
+            core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL)
+        },
     );
-
-    // Main event loop
-    while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
-        let wl_events = shell.step(&mut renderer, Some(DAEMON_FRAME_INTERVAL))?;
-        let now = Instant::now();
-        let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
-        last_tick = now;
-
-        panel_mgr.reap_if_exited();
-
-        let mut frame_effects = Vec::new();
-
-        for ev in wl_events {
-            frame_effects.extend(core.on_wayland_event(ev));
-        }
-        while let Ok(in_ev) = input_rx.try_recv() {
-            frame_effects.extend(core.on_input_event(in_ev));
-        }
-        while let Ok(tray_act) = tray_rx.try_recv() {
-            frame_effects.extend(core.on_tray_action(tray_act));
-        }
-        while let Some(panel_msg) = ipc_server.try_recv_message() {
-            frame_effects.extend(core.on_panel_message(panel_msg));
-        }
-        while let Ok(v_ev) = visit_event_rx.try_recv() {
-            frame_effects.extend(core.on_visit_event(v_ev));
-        }
-
-        if now.saturating_duration_since(last_input_status_check) >= INPUT_STATUS_SYNC_INTERVAL {
-            last_input_status_check = now;
-            frame_effects.extend(core.sync_input_status(evdev_handle.status()));
-        }
-
-        if dt_secs > 0.0 {
-            frame_effects.extend(core.on_tick(dt_secs));
-        }
-
-        dispatch_effects(
-            frame_effects,
-            &mut core,
-            &mut shell,
-            &visit_handle,
-            &mut audio,
-            &evdev_handle,
-            &ipc_server,
-            &mut tray,
-            &mut panel_mgr,
-            &shutdown_requested,
-        );
-    }
 
     // Deterministic clean teardown:
     // 1. Close & reap `--panel` child process (zero zombies)
     panel_mgr.shutdown(&ipc_server);
     // 2. Close & unlink Unix domain socket IPC server
     ipc_server.shutdown();
-    // 3. Stop & join `evdev` global input thread
+    // 3. Stop & join optional Niri Compositor Awareness listener and `evdev` global input thread
+    if let Some(nh) = niri_handle {
+        nh.shutdown();
+    }
     evdev_handle.shutdown();
     // 4. Unregister D-Bus StatusNotifierItem tray
     tray.shutdown();
@@ -2363,7 +3254,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         let _ = rt.block_on(vh.shutdown());
     }
 
-    Ok(())
+    loop_result
 }
 
 #[cfg(test)]
@@ -2743,5 +3634,1519 @@ mod tests {
         );
         assert_eq!(core.visit.friends.len(), 1);
         assert!(core.visit.pending_friend_requests.is_empty());
+    }
+
+    #[test]
+    fn output_affinity_orchestrates_pin_hot_unplug_fallback_reconnect_and_auto_losslessly() {
+        use kurocat_core::ipc::ConnectedOutput;
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        let edp1 = ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Internal 14\"".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.6667,
+        };
+        let dp2 = ConnectedOutput {
+            name: "DP-2".to_string(),
+            description: Some("External 27\"".to_string()),
+            logical_width: 2560,
+            logical_height: 1440,
+            scale: 1.5,
+        };
+
+        // 1. Wayland advertises two connected outputs with eDP-1 initially active
+        let init_fx = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert_eq!(init_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert_eq!(core.snapshot().connected_outputs.len(), 2);
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("eDP-1"));
+        assert!(!core.snapshot().is_saved_output_offline());
+
+        // 2. Pin Output Affinity to DP-2 -> emits ShellCommand::SetOutputAffinity + SaveSettings + BroadcastSnapshot
+        let pin_fx = core.on_panel_command(PanelCommand::SetOutputAffinity {
+            display_id: Some("  DP-2  ".to_string()),
+        });
+        assert_eq!(core.settings.display_id.as_deref(), Some("DP-2"));
+        assert!(
+            pin_fx.contains(&DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                display_id: Some("DP-2".to_string()),
+            }))
+        );
+        assert!(pin_fx.contains(&DaemonEffect::SaveSettings));
+        assert!(pin_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // Verify disk round-trip writes `"displayId": "DP-2"` and preserves unknown extra fields
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save pinned settings");
+        let on_disk = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert_eq!(on_disk.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(
+            on_disk.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
+        );
+
+        let _ = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("DP-2".to_string()),
+        });
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("DP-2"));
+        assert!(!core.snapshot().is_saved_output_offline());
+
+        // 3. Hot-unplug DP-2 -> falls back to eDP-1 WITHOUT overwriting saved displayId!
+        let unplug_fx = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone()],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert_eq!(unplug_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert!(
+            !unplug_fx.contains(&DaemonEffect::SaveSettings),
+            "hot-unplug must not overwrite saved displayId on disk"
+        );
+        assert_eq!(core.settings.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("eDP-1"));
+        assert!(core.snapshot().is_saved_output_offline());
+
+        // 4. Reconnect DP-2 -> active_output migrates back to DP-2 and clears offline indicator
+        let reconnect_fx = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("DP-2".to_string()),
+        });
+        assert_eq!(reconnect_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert_eq!(core.settings.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(core.snapshot().active_output.as_deref(), Some("DP-2"));
+        assert!(!core.snapshot().is_saved_output_offline());
+
+        // 5. Selecting Auto clears displayId and tells WaylandShell to follow focused output
+        let auto_fx = core.on_panel_command(PanelCommand::SetOutputAffinity { display_id: None });
+        assert_eq!(core.settings.display_id, None);
+        assert!(
+            auto_fx.contains(&DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                display_id: None,
+            }))
+        );
+        assert!(auto_fx.contains(&DaemonEffect::SaveSettings));
+
+        // 6. UpdateSettings changing display_id also emits ShellCommand::SetOutputAffinity
+        let mut updated_settings = core.settings.clone();
+        updated_settings.display_id = Some("eDP-1".to_string());
+        let upd_fx = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(updated_settings),
+        });
+        assert_eq!(core.settings.display_id.as_deref(), Some("eDP-1"));
+        assert!(
+            upd_fx.contains(&DaemonEffect::shell(ShellCommand::SetOutputAffinity {
+                display_id: Some("eDP-1".to_string()),
+            }))
+        );
+    }
+
+    #[test]
+    fn daemon_wires_scruff_drag_shake_dizzy_five_hit_zones_mouse_clicks_and_dynamic_fps_pacing() {
+        use kurocat_input::MouseBtn;
+
+        let mut core = sample_core_with_extra();
+        assert_eq!(core.pacing_tier(), FpsPacingTier::Active);
+        assert_eq!(
+            core.recommended_frame_interval(),
+            Some(Duration::from_millis(33))
+        );
+
+        // 1. All 5 cat HitZones on Main trigger distinct CatPose reactions & audio cues
+        let nose_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Nose,
+        });
+        let _ = core.on_tick(0.05);
+        assert!(core.pet.pose().boop_sneeze_amount > 0.6);
+        assert!(nose_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        let chin_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Chin,
+        });
+        let _ = core.on_tick(0.08);
+        assert!(core.pet.pose().chin_scratch_amount > 0.6);
+        assert!(chin_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        let tail_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Tail,
+        });
+        let _ = core.on_tick(0.05);
+        assert!(core.pet.pose().tail_yowl_amount > 0.6);
+        assert!(tail_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetMeow)));
+
+        let head_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Head,
+        });
+        let _ = core.on_tick(0.08);
+        assert!(core.pet.pose().head_pet_amount > 0.6);
+        assert!(head_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        let body_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Body,
+        });
+        let _ = core.on_tick(0.04);
+        assert!(core.pet.pose().squash > 0.08);
+        assert!(body_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+
+        // 2. Global mouse button click triggers mouse_click_impulse and subtle click audio cue
+        let click_fx = core.on_input_event(GlobalInputEvent::MouseButton {
+            button: MouseBtn::Left,
+            pressed: true,
+        });
+        assert!(click_fx.contains(&DaemonEffect::PlaySound(SoundCue::MouseClick)));
+        let _ = core.on_tick(0.02);
+        assert!(core.pet.pose().mouse_click_impulse > 0.5);
+
+        // Button release and paused state do not trigger click cue or reset impulse
+        assert!(core
+            .on_input_event(GlobalInputEvent::MouseButton {
+                button: MouseBtn::Left,
+                pressed: false,
+            })
+            .is_empty());
+        let _ = core.on_panel_command(PanelCommand::SetPaused { paused: true });
+        assert!(core
+            .on_input_event(GlobalInputEvent::MouseButton {
+                button: MouseBtn::Right,
+                pressed: true,
+            })
+            .is_empty());
+        let _ = core.on_panel_command(PanelCommand::SetPaused { paused: false });
+
+        // 3. Wayland drag start -> rapid back-and-forth shake -> drag end triggers scruff, dizzy, and landing bounce
+        let _ = core.on_wayland_event(WaylandEvent::SurfaceDragStarted {
+            surface: SurfaceId::Main,
+        });
+        for dir in [1.0_f32, -1.0, 1.0, -1.0, 1.0] {
+            for _ in 0..3 {
+                let _ = core.on_wayland_event(WaylandEvent::SurfaceDragged {
+                    surface: SurfaceId::Main,
+                    vx: dir * 1300.0,
+                    vy: 0.0,
+                });
+                let _ = core.on_tick(0.03);
+            }
+        }
+        assert!(core.pet.pose().scruff_amount > 0.6);
+        assert!(core.pet.pose().dizzy_amount > 0.65);
+
+        let _ = core.on_wayland_event(WaylandEvent::SurfaceDragEnded {
+            surface: SurfaceId::Main,
+        });
+        let _ = core.on_tick(0.06);
+        assert!(!core.pet.rig.is_dragging);
+
+        // 4. Multi-tier FPS pacing steps down automatically over idle periods:
+        // Active (33ms) -> Idle (66ms) -> Sleep (250ms) -> DeepSleepStatic (None)
+        let mut saw_idle = false;
+        let mut saw_sleep = false;
+        for _ in 0..950 {
+            let _ = core.on_tick(0.1);
+            match core.recommended_frame_interval() {
+                Some(d) if d == Duration::from_millis(66) => saw_idle = true,
+                Some(d) if d == Duration::from_millis(250) => saw_sleep = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_idle,
+            "expected daemon pacing to step down to Idle (66ms)"
+        );
+        assert!(
+            saw_sleep,
+            "expected daemon pacing to step down to Sleep (250ms)"
+        );
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        assert_eq!(core.recommended_frame_interval(), None);
+
+        // Wakes immediately back to Active (33ms) on input
+        let _ = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "j".to_string(),
+            is_left_hand: false,
+        });
+        assert_eq!(
+            core.recommended_frame_interval(),
+            Some(Duration::from_millis(33))
+        );
+    }
+
+    #[test]
+    fn compositor_awareness_hides_and_restores_at_0_fps_preserving_position_display_id_and_visit_guest(
+    ) {
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use std::collections::{BTreeMap, BTreeSet};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        core.settings.x = Some(720);
+        core.settings.y = Some(460);
+        core.settings.display_id = Some("eDP-1".to_string());
+        core.settings.yield_on_fullscreen = true;
+
+        let edp1 = ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Internal".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.6667,
+        };
+        let dp2 = ConnectedOutput {
+            name: "DP-2".to_string(),
+            description: Some("External".to_string()),
+            logical_width: 2560,
+            logical_height: 1440,
+            scale: 1.5,
+        };
+        let _ = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1.clone(), dp2.clone()],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert!(!core.snapshot().compositor_awareness_active);
+
+        // 1. Niri socket connects (no hide conditions active) -> broadcasts compositor_awareness_active=true
+        let boot_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["foot".to_string()],
+            )]),
+        });
+        assert!(core.snapshot().compositor_awareness_active);
+        assert!(!core.is_compositor_hidden());
+        assert_eq!(boot_fx, vec![DaemonEffect::BroadcastSnapshot]);
+
+        // 2. Fullscreen on OTHER monitor (DP-2) does NOT hide pet pinned on eDP-1
+        let other_fs_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::from(["DP-2".to_string()]),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([
+                ("eDP-1".to_string(), vec!["foot".to_string()]),
+                ("DP-2".to_string(), vec!["mpv".to_string()]),
+            ]),
+        });
+        assert!(other_fs_fx.is_empty());
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            !core.on_tick(0.033).is_empty(),
+            "visible pet must tick normally"
+        );
+
+        // 2b. Fullscreen on active output when yield_on_fullscreen=false stays visible until yield_on_fullscreen is enabled
+        core.settings.yield_on_fullscreen = false;
+        let no_yield_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::from(["eDP-1".to_string()]),
+            focused_app_id: Some("mpv".to_string()),
+            active_output_app_ids: BTreeMap::from([("eDP-1".to_string(), vec!["mpv".to_string()])]),
+        });
+        assert!(no_yield_fx.is_empty());
+        assert!(!core.is_compositor_hidden());
+
+        // Enabling yield_on_fullscreen via UpdateSettings while eDP-1 is already fullscreen hides immediately!
+        let mut enable_yield = core.settings.clone();
+        enable_yield.yield_on_fullscreen = true;
+        let fs_hide_fx = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(enable_yield),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            fs_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // Zero render ticks (0 FPS) and suspended dynamic tick interval while hidden!
+        assert_eq!(
+            core.recommended_frame_interval(),
+            None,
+            "dynamic tick interval must suspend while hidden by Compositor Awareness"
+        );
+        let _ = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "k".to_string(),
+            is_left_hand: false,
+        });
+        let _ = core.on_input_event(GlobalInputEvent::KeyUp {
+            key_id: "k".to_string(),
+        });
+        assert_eq!(
+            core.recommended_frame_interval(),
+            None,
+            "dynamic tick interval must stay suspended while hidden even during global input"
+        );
+        assert!(
+            core.on_tick(0.033).is_empty(),
+            "daemon must skip all render ticks at 0 FPS while hidden"
+        );
+
+        // If a Visit guest joins while hidden, VisitGuest is ALSO immediately hidden at 0 FPS!
+        let room = VisitRoomInfo {
+            room_id: "room-niri".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let join_while_hidden_fx = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+        assert!(
+            join_while_hidden_fx.iter().any(|e| matches!(
+                e,
+                DaemonEffect::Shell(cmd)
+                    if matches!(cmd.as_ref(), ShellCommand::AttachGuest { visible: false, .. })
+            )),
+            "AttachGuest while hidden must pass visible: false directly"
+        );
+        assert!(
+            !join_while_hidden_fx.contains(&DaemonEffect::shell(
+                ShellCommand::SetSurfaceVisible {
+                    surface: SurfaceId::VisitGuest,
+                    visible: false,
+                }
+            )),
+            "AttachGuest with visible: false must not emit transient map + SetSurfaceVisible(false)"
+        );
+        assert!(core.on_tick(0.033).is_empty());
+
+        // 4. Clearing fullscreen restores BOTH Main and VisitGuest without losing saved (x, y) or displayId!
+        let fs_restore_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["foot".to_string()],
+            )]),
+        });
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            fs_restore_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(
+            fs_restore_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: true,
+            }))
+        );
+        assert_eq!((core.settings.x, core.settings.y), (Some(720), Some(460)));
+        assert_eq!(core.settings.display_id.as_deref(), Some("eDP-1"));
+        assert_eq!(
+            core.recommended_frame_interval(),
+            Some(Duration::from_millis(33)),
+            "dynamic tick interval must restore cleanly on unhide"
+        );
+        assert!(
+            !core.on_tick(0.033).is_empty(),
+            "render ticks resume on restore"
+        );
+
+        // 5. Niri Overview open hides by default (hideOnNiriOverview=true), and toggling it off via PanelCommand restores immediately
+        let ov_hide_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: true,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: None,
+            active_output_app_ids: BTreeMap::new(),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            ov_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+        assert!(
+            ov_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: false,
+            }))
+        );
+
+        // Configure hideOnNiriOverview=false + niriHideAppIds=["Steam_App_730", "OBS"] via SetNiriAwarenessConfig
+        let cfg_fx = core.on_panel_command(PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: false,
+            hide_app_ids: vec!["Steam_App_730".to_string(), "OBS".to_string()],
+        });
+        assert!(
+            !core.is_compositor_hidden(),
+            "disabling hideOnNiriOverview while in Overview must restore immediately"
+        );
+        assert!(
+            cfg_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(cfg_fx.contains(&DaemonEffect::SaveSettings));
+
+        // 6. Case-insensitive niriHideAppIds match hides on focused window, and restores on focus switch
+        let app_hide_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("steam_app_730".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["steam_app_730".to_string()],
+            )]),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            app_hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // 6b. Unfocused hidden app active on DP-2 hides pet only when pet is on DP-2, not when on eDP-1
+        let unfocused_dp2_obs = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([
+                ("eDP-1".to_string(), vec!["foot".to_string()]),
+                ("DP-2".to_string(), vec!["obs".to_string()]),
+            ]),
+        });
+        assert!(
+            !core.is_compositor_hidden(),
+            "OBS on DP-2 must not hide pet while pet is on eDP-1 and foot is focused"
+        );
+        assert!(unfocused_dp2_obs.contains(&DaemonEffect::shell(
+            ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }
+        )));
+
+        // Moving active_output to DP-2 hides pet because OBS is active on DP-2!
+        let move_to_dp2 = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1, dp2],
+            active_output: Some("DP-2".to_string()),
+        });
+        assert!(core.is_compositor_hidden());
+        assert!(
+            move_to_dp2.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // 7. Non-Niri / socket disconnect (available=false) immediately restores visibility so pet is never stuck hidden
+        let disconnect_fx = core.on_compositor_event(CompositorAwarenessState::unavailable());
+        assert!(!core.snapshot().compositor_awareness_active);
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            disconnect_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(disconnect_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // 8. Verify settings.json lossless persistence (no Visit wire changes, extra fields preserved)
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save settings");
+        let reloaded = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert!(!reloaded.hide_on_niri_overview());
+        assert_eq!(reloaded.niri_hide_app_ids(), vec!["Steam_App_730", "OBS"]);
+        assert_eq!(
+            reloaded.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
+        );
+    }
+
+    #[test]
+    fn desk_settings_update_live_scene_bubbles_visit_skin_and_round_trip_losslessly() {
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        core.settings.extra.insert(
+            "catNameTags".to_string(),
+            json!({
+                "black": { "hidden": false, "name": "小黑", "material": "gold" }
+            }),
+        );
+        core.visit.phase = VisitSessionPhase::Visiting;
+
+        // Mutate all desk settings as PanelModel does via UpdateSettings
+        let mut next = core.settings.clone();
+        next.trackpad_enabled = true;
+        next.show_key_bubbles = false;
+        next.set_desk_peripherals_hidden(true);
+        next.set_collar_color(CollarColor::Red);
+        assert!(next.set_cat_name_tag_name("black", "煤球大王"));
+
+        let fx = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(next),
+        });
+        assert!(fx.contains(&DaemonEffect::SaveSettings));
+        assert!(fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. })
+            )),
+            "changing collarColor/catNameTags during active Visit must sync v_skin"
+        );
+
+        // PetState::show_key_bubbles updated live -> typing spawns zero key_bubbles
+        assert!(!core.pet.show_key_bubbles);
+        let _ = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "a".to_string(),
+            is_left_hand: true,
+        });
+        assert!(core.pet.key_bubbles.is_empty());
+
+        // MainPetScene reflects pure mode, trackpad, collar, and updated name tag
+        match core.build_main_scene() {
+            RenderScene::Main(main) => {
+                assert!(main.trackpad_enabled);
+                assert!(main.desk_peripherals_hidden);
+                assert!(!main.show_key_bubbles);
+                assert_eq!(main.collar_color, CollarColor::Red);
+                assert_eq!(main.name_tag.as_deref(), Some("煤球大王"));
+            }
+            other => panic!("expected Main scene, got {other:?}"),
+        }
+
+        // Lossless Drop-In Profile disk round-trip preserves material="gold" and futurePhase2Field
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save settings");
+        let reloaded = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert!(reloaded.trackpad_enabled);
+        assert!(reloaded.desk_peripherals_hidden());
+        assert!(!reloaded.show_key_bubbles);
+        assert_eq!(reloaded.collar_color(), CollarColor::Red);
+        assert_eq!(reloaded.cat_name_tag_name("black"), "煤球大王");
+        assert_eq!(
+            reloaded.extra["catNameTags"]["black"]["material"],
+            json!("gold")
+        );
+        assert_eq!(
+            reloaded.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
+        );
+    }
+
+    #[test]
+    fn hover_fade_mode_smoothly_fades_and_restores_main_and_guest_surfaces_keeping_interaction() {
+        let mut core = sample_core_with_extra();
+        core.settings.opacity = 0.8;
+        core.pet.apply_profile(&core.settings);
+
+        // Attach a guest cat as well
+        let room = VisitRoomInfo {
+            room_id: "room-hover".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+
+        // 1. Default hoverFadeMode is off -> hovering Main or VisitGuest does not dim opacity
+        assert!(!core.settings.hover_fade_enabled());
+        let _ = core.on_wayland_event(WaylandEvent::PointerMoved {
+            surface: SurfaceId::Main,
+            logical_x: 120.0,
+            logical_y: 140.0,
+        });
+        let _ = core.on_tick(0.2);
+        assert!((core.effective_main_opacity() - 0.8).abs() < 1e-4);
+        let _ = core.on_wayland_event(WaylandEvent::PointerLeft {
+            surface: SurfaceId::Main,
+        });
+
+        // 2. Enable hoverFadeMode -> persists official "hoverFadeMode": "locked" in extra
+        let en_fx = core.on_panel_command(PanelCommand::SetHoverFadeMode { enabled: true });
+        assert!(core.settings.hover_fade_enabled());
+        assert_eq!(
+            core.settings.extra.get("hoverFadeMode"),
+            Some(&json!("locked"))
+        );
+        assert!(en_fx.contains(&DaemonEffect::SaveSettings));
+        assert!(en_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // 3. Even if settled in DeepSleepStatic, PointerMoved wakes pacing to Active to animate fade
+        for _ in 0..950 {
+            let _ = core.on_tick(0.1);
+        }
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+
+        let _ = core.on_wayland_event(WaylandEvent::PointerMoved {
+            surface: SurfaceId::Main,
+            logical_x: 150.0,
+            logical_y: 160.0,
+        });
+        assert_eq!(core.pacing_tier(), FpsPacingTier::Active);
+
+        // First tick steps smoothly (intermediate opacity, not an abrupt snap!)
+        let _ = core.on_tick(0.033);
+        let mid_opacity = core.effective_main_opacity();
+        assert!(
+            mid_opacity < 0.78 && mid_opacity > 0.25,
+            "expected smooth intermediate hover-fade opacity, got {mid_opacity}"
+        );
+
+        // Continued ticks converge smoothly to ~0.25 * 0.8 = 0.20, while click_through_locked stays false!
+        for _ in 0..20 {
+            let _ = core.on_tick(0.033);
+        }
+        assert!(
+            (core.effective_main_opacity() - 0.20).abs() < 0.01,
+            "expected ~0.20 effective opacity (0.8 * 0.25), got {}",
+            core.effective_main_opacity()
+        );
+        assert!(!core.settings.click_through_locked);
+        match core.build_main_scene() {
+            RenderScene::Main(scene) => assert!((scene.pet.opacity - 0.20).abs() < 0.01),
+            other => panic!("expected Main scene, got {other:?}"),
+        }
+
+        // PointerLeft smoothly restores back to 0.8
+        let _ = core.on_wayland_event(WaylandEvent::PointerLeft {
+            surface: SurfaceId::Main,
+        });
+        let _ = core.on_tick(0.033);
+        assert!(core.effective_main_opacity() > 0.22 && core.effective_main_opacity() < 0.78);
+        for _ in 0..20 {
+            let _ = core.on_tick(0.033);
+        }
+        assert!((core.effective_main_opacity() - 0.80).abs() < 0.01);
+
+        // 4. Hovering VisitGuest also smoothly dims GuestPetScene to ~25% multiplier and restores on PointerLeft
+        let _ = core.on_wayland_event(WaylandEvent::PointerMoved {
+            surface: SurfaceId::VisitGuest,
+            logical_x: 140.0,
+            logical_y: 150.0,
+        });
+        for _ in 0..20 {
+            let _ = core.on_tick(0.033);
+        }
+        assert!((core.effective_guest_opacity() - 0.20).abs() < 0.01);
+        match core.build_guest_scene(core.guest.as_ref().unwrap()) {
+            RenderScene::Guest(scene) => assert!((scene.opacity - 0.20).abs() < 0.01),
+            other => panic!("expected Guest scene, got {other:?}"),
+        }
+        let _ = core.on_wayland_event(WaylandEvent::PointerLeft {
+            surface: SurfaceId::VisitGuest,
+        });
+        for _ in 0..20 {
+            let _ = core.on_tick(0.033);
+        }
+        assert!((core.effective_guest_opacity() - 0.80).abs() < 0.01);
+    }
+
+    #[test]
+    fn idle_purr_triggers_on_head_chin_petting_and_dozing_only_when_enabled_and_unmuted() {
+        let mut core = sample_core_with_extra();
+        assert!(!core.settings.idle_purr_enabled);
+
+        // 1. Disabled by default: Head / Chin petting and Sleepy dozing never emit SoundCue::Purr
+        let head_off = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Head,
+        });
+        assert!(!head_off.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+
+        let _ = core.on_panel_command(PanelCommand::SetExpression {
+            expression: PetExpression::Sleepy,
+        });
+        let tick_off = core.on_tick(0.1);
+        assert!(!tick_off.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+        let _ = core.on_panel_command(PanelCommand::SetExpression {
+            expression: PetExpression::Neutral,
+        });
+
+        // 2. Enable idle_purr_enabled via SetSoundConfig
+        let _ = core.on_panel_command(PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: true,
+            idle_purr_enabled: true,
+            sound_muted: false,
+            sound_volume: 0.8,
+        });
+
+        // Head & Chin petting emit Purr; Nose & Tail do NOT emit Purr
+        let head_on = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Head,
+        });
+        assert!(head_on.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+
+        let chin_on = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Chin,
+        });
+        assert!(chin_on.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+
+        let nose_on = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Nose,
+        });
+        assert!(!nose_on.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+
+        let tail_on = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Tail,
+        });
+        assert!(!tail_on.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+
+        // 3. Dozing (idle -> sleep loaf) emits Purr on cooldown without spamming every tick
+        let mut purr_ticks = 0_usize;
+        for _ in 0..350 {
+            let fx = core.on_tick(0.1);
+            if fx.contains(&DaemonEffect::PlaySound(SoundCue::Purr)) {
+                purr_ticks += 1;
+            }
+        }
+        assert!(
+            (1..=3).contains(&purr_ticks),
+            "expected gentle periodic purr during dozing (1..=3 times over 26..35s), got {purr_ticks}"
+        );
+
+        // 4. Muting suppresses Purr even when idle_purr_enabled is true
+        let _ = core.on_panel_command(PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: true,
+            idle_purr_enabled: true,
+            sound_muted: true,
+            sound_volume: 0.8,
+        });
+        let muted_head = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Head,
+        });
+        assert!(!muted_head.contains(&DaemonEffect::PlaySound(SoundCue::Purr)));
+    }
+
+    #[test]
+    fn autostart_command_emits_sync_autostart_and_persists_losslessly() {
+        use kurocat_core::profile::{load_settings_from_path, settings_path_in};
+        use tempfile::tempdir;
+
+        let mut core = sample_core_with_extra();
+        assert!(!core.settings.autostart_enabled());
+
+        let on_fx = core.on_panel_command(PanelCommand::SetAutostart { enabled: true });
+        assert!(core.settings.autostart_enabled());
+        assert!(on_fx.contains(&DaemonEffect::SyncAutostart(true)));
+        assert!(on_fx.contains(&DaemonEffect::SaveSettings));
+        assert!(on_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        let dir = tempdir().expect("temp profile dir");
+        save_settings_in(dir.path(), &core.settings).expect("save settings");
+        let on_disk = load_settings_from_path(&settings_path_in(dir.path())).expect("reload");
+        assert!(on_disk.autostart_enabled());
+        assert_eq!(
+            on_disk.extra.get("futurePhase2Field"),
+            Some(&json!({ "intact": true }))
+        );
+
+        let off_fx = core.on_panel_command(PanelCommand::SetAutostart { enabled: false });
+        assert!(!core.settings.autostart_enabled());
+        assert!(off_fx.contains(&DaemonEffect::SyncAutostart(false)));
+    }
+
+    #[test]
+    fn guest_surface_clicks_trigger_local_visual_reactions_and_open_inline_chat_on_guest_surface() {
+        let mut core = sample_core_with_extra();
+        let room = VisitRoomInfo {
+            room_id: "room-guest-ux".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+
+        // 1. Nose boop -> SendBoop (v_boop), Chin scratch -> SendPet(Chin), Tail poke -> SendTail(escalated: false), Head pet -> SendPet(Head)
+        let nose_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::VisitGuest,
+            zone: HitZone::Nose,
+        });
+        let _ = core.on_tick(0.05);
+        assert!(core.guest.as_ref().unwrap().pose().boop_sneeze_amount > 0.6);
+        assert!(nose_fx.contains(&DaemonEffect::visit(VisitCommand::SendBoop)));
+        assert!(
+            !nose_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+                kind: VisitPetKind::Chin,
+            }))
+        );
+
+        let chin_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::VisitGuest,
+            zone: HitZone::Chin,
+        });
+        let _ = core.on_tick(0.08);
+        assert!(core.guest.as_ref().unwrap().pose().chin_scratch_amount > 0.6);
+        assert!(
+            chin_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+                kind: VisitPetKind::Chin,
+            }))
+        );
+
+        let tail_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::VisitGuest,
+            zone: HitZone::Tail,
+        });
+        let _ = core.on_tick(0.05);
+        assert!(core.guest.as_ref().unwrap().pose().tail_yowl_amount > 0.6);
+        assert!(
+            tail_fx.contains(&DaemonEffect::visit(VisitCommand::SendTail {
+                escalated: false,
+            }))
+        );
+        assert!(
+            !tail_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+                kind: VisitPetKind::Chin,
+            }))
+        );
+
+        let head_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::VisitGuest,
+            zone: HitZone::Head,
+        });
+        let _ = core.on_tick(0.08);
+        assert!(core.guest.as_ref().unwrap().pose().head_pet_amount > 0.6);
+        assert!(
+            head_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+                kind: VisitPetKind::Head,
+            }))
+        );
+
+        // 2. Clicking Keyboard or NameTag on VisitGuest opens inline chat on SurfaceId::VisitGuest (NOT Main!)
+        for zone in [HitZone::Keyboard, HitZone::NameTag] {
+            let chat_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+                surface: SurfaceId::VisitGuest,
+                zone,
+            });
+            assert!(
+                chat_fx.contains(&DaemonEffect::shell(ShellCommand::SetInlineChat {
+                    surface: SurfaceId::VisitGuest,
+                    active: true,
+                })),
+                "expected clicking {zone:?} on VisitGuest to open inline chat on VisitGuest, got {chat_fx:?}"
+            );
+            assert!(
+                !chat_fx.contains(&DaemonEffect::shell(ShellCommand::SetInlineChat {
+                    surface: SurfaceId::Main,
+                    active: true,
+                }))
+            );
+        }
+
+        // While clicking NameTag on Main continues opening inline chat on SurfaceId::Main
+        let main_chat_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::NameTag,
+        });
+        assert!(
+            main_chat_fx.contains(&DaemonEffect::shell(ShellCommand::SetInlineChat {
+                surface: SurfaceId::Main,
+                active: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn tray_actions_orchestrate_show_hide_mute_breed_expression_while_right_click_opens_panel() {
+        let mut core = sample_core_with_extra();
+
+        // Right-clicking pet Overlay Surface continues opening Panel Process
+        let right_click_fx = core.on_wayland_event(WaylandEvent::OpenPanelRequested {
+            surface: SurfaceId::Main,
+        });
+        assert_eq!(right_click_fx, vec![DaemonEffect::OpenPanel]);
+
+        // Attach a guest to verify Show/Hide unmaps & restores both Main and VisitGuest at 0 FPS
+        let room = VisitRoomInfo {
+            room_id: "room-tray".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+
+        // 1. TogglePetVisible hides Main & VisitGuest and drops pacing to 0 FPS (DeepSleepStatic)
+        let hide_fx = core.on_tray_action(TrayAction::TogglePetVisible);
+        assert!(!core.pet_visible);
+        assert!(!core.snapshot().pet_visible);
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(
+            hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+        assert!(
+            hide_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: false,
+            }))
+        );
+
+        let show_fx = core.on_tray_action(TrayAction::TogglePetVisible);
+        assert!(core.pet_visible);
+        assert!(
+            show_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+        assert!(
+            show_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::VisitGuest,
+                visible: true,
+            }))
+        );
+
+        // 2. ToggleMuted flips sound_muted, syncs AudioConfig, and saves settings
+        assert!(!core.settings.sound_muted);
+        let mute_fx = core.on_tray_action(TrayAction::ToggleMuted);
+        assert!(core.settings.sound_muted);
+        assert!(TrayState::from_snapshot(&core.snapshot()).sound_muted);
+        assert!(mute_fx.iter().any(|e| matches!(
+            e,
+            DaemonEffect::SyncAudioConfig(cfg) if cfg.sound_muted
+        )));
+        assert!(mute_fx.contains(&DaemonEffect::SaveSettings));
+
+        // 3. CycleBreed & SetBreed update breed, profile, and Visit v_skin
+        let cycle_breed_fx = core.on_tray_action(TrayAction::CycleBreed);
+        assert_eq!(core.settings.cat_breed, "ragdoll");
+        assert!(cycle_breed_fx.contains(&DaemonEffect::SaveSettings));
+
+        let set_breed_fx = core.on_tray_action(TrayAction::SetBreed("siamese"));
+        assert_eq!(core.settings.cat_breed, "siamese");
+        assert!(set_breed_fx.iter().any(
+            |e| matches!(e, DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. }))
+        ));
+
+        // 4. CycleExpression & SetExpression update active expression and broadcast snapshot
+        let cycle_expr_fx = core.on_tray_action(TrayAction::CycleExpression);
+        assert_eq!(core.pet.expression, PetExpression::Happy);
+        assert_eq!(core.snapshot().active_expression, PetExpression::Happy);
+        assert!(cycle_expr_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        let _ = core.on_tray_action(TrayAction::SetExpression(PetExpression::Wink));
+        assert_eq!(core.pet.expression, PetExpression::Wink);
+        assert_eq!(
+            TrayState::from_snapshot(&core.snapshot()).expression,
+            PetExpression::Wink
+        );
+    }
+
+    #[test]
+    fn tray_manual_hide_and_niri_compositor_hide_combine_as_effective_visible_invariant() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut core = sample_core_with_extra();
+        core.settings.yield_on_fullscreen = true;
+        let _ = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![ConnectedOutput {
+                name: "eDP-1".to_string(),
+                description: Some("Internal".to_string()),
+                logical_width: 1440,
+                logical_height: 900,
+                scale: 2.0,
+            }],
+            active_output: Some("eDP-1".to_string()),
+        });
+
+        let room = VisitRoomInfo {
+            room_id: "room-vis-invariant".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+
+        let has_update_scene = |fx: &[DaemonEffect]| {
+            fx.iter().any(|e| {
+                matches!(
+                    e,
+                    DaemonEffect::Shell(cmd) if matches!(cmd.as_ref(), ShellCommand::UpdateScene { .. })
+                )
+            })
+        };
+        let has_set_visible = |fx: &[DaemonEffect], surface: SurfaceId, visible: bool| {
+            fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface,
+                visible,
+            }))
+        };
+
+        assert!(core.pet_visible);
+        assert!(!core.is_compositor_hidden());
+        assert!(core.effective_visible());
+        assert!(core.recommended_frame_interval().is_some());
+
+        // Scenario 1: User hides pet from tray first; opening & closing Niri Overview/fullscreen MUST NOT unhide it!
+        let tray_hide_fx = core.on_tray_action(TrayAction::TogglePetVisible);
+        assert!(!core.pet_visible);
+        assert!(!core.is_compositor_hidden());
+        assert!(!core.effective_visible());
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(core.on_tick(0.033).is_empty());
+        assert!(has_set_visible(&tray_hide_fx, SurfaceId::Main, false));
+        assert!(has_set_visible(&tray_hide_fx, SurfaceId::VisitGuest, false));
+
+        // Mutations while !effective_visible must skip render updates (UpdateScene)
+        let hidden_key_fx = core.on_input_event(GlobalInputEvent::KeyDown {
+            key_id: "a".to_string(),
+            is_left_hand: true,
+        });
+        assert!(!has_update_scene(&hidden_key_fx));
+        let hidden_breed_fx = core.on_panel_command(PanelCommand::SetBreed {
+            breed: "calico".to_string(),
+        });
+        assert!(!has_update_scene(&hidden_breed_fx));
+        let hidden_vkey_fx = core.on_visit_event(VisitEvent::RemoteKeyPulse { zone: 1 });
+        assert!(!has_update_scene(&hidden_vkey_fx));
+
+        // Niri Overview opens while already manually hidden
+        let niri_open_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: true,
+            fullscreen_outputs: BTreeSet::from(["eDP-1".to_string()]),
+            focused_app_id: Some("mpv".to_string()),
+            active_output_app_ids: BTreeMap::new(),
+        });
+        assert!(!core.pet_visible);
+        assert!(core.is_compositor_hidden());
+        assert!(!core.effective_visible());
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(!has_set_visible(&niri_open_fx, SurfaceId::Main, true));
+
+        // Niri Overview & fullscreen close -> MUST NOT accidentally unhide manually-hidden pet!
+        let niri_close_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::new(),
+        });
+        assert!(!core.pet_visible);
+        assert!(!core.is_compositor_hidden());
+        assert!(!core.effective_visible());
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(core.on_tick(0.033).is_empty());
+        assert!(
+            !has_set_visible(&niri_close_fx, SurfaceId::Main, true),
+            "closing Niri Overview/fullscreen must never unhide a tray-hidden pet"
+        );
+        assert!(!has_set_visible(
+            &niri_close_fx,
+            SurfaceId::VisitGuest,
+            true
+        ));
+        assert!(!has_update_scene(&niri_close_fx));
+
+        // User unhides from tray -> now both user_pet_visible && !compositor_hidden are true, so it unhides!
+        let tray_show_fx = core.on_tray_action(TrayAction::TogglePetVisible);
+        assert!(core.pet_visible);
+        assert!(!core.is_compositor_hidden());
+        assert!(core.effective_visible());
+        assert!(has_set_visible(&tray_show_fx, SurfaceId::Main, true));
+        assert!(has_set_visible(&tray_show_fx, SurfaceId::VisitGuest, true));
+        assert!(has_update_scene(&tray_show_fx));
+        assert!(core.recommended_frame_interval().is_some());
+        assert!(!core.on_tick(0.033).is_empty());
+
+        // Scenario 2: Niri hides pet first; tray Show/Hide while Niri is hiding must wait for BOTH conditions!
+        let niri_hide_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: true,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: None,
+            active_output_app_ids: BTreeMap::new(),
+        });
+        assert!(core.pet_visible);
+        assert!(core.snapshot().pet_visible);
+        assert!(core.is_compositor_hidden());
+        assert!(!core.effective_visible());
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(core.on_tick(0.033).is_empty());
+        assert!(has_set_visible(&niri_hide_fx, SurfaceId::Main, false));
+        assert!(has_set_visible(&niri_hide_fx, SurfaceId::VisitGuest, false));
+
+        // User hides pet via tray while Niri Overview is open -> user_pet_visible becomes false
+        let tray_hide_during_niri = core.on_tray_action(TrayAction::TogglePetVisible);
+        assert!(!core.pet_visible);
+        assert!(!core.snapshot().pet_visible);
+        assert!(core.is_compositor_hidden());
+        assert!(!core.effective_visible());
+        assert!(!has_set_visible(
+            &tray_hide_during_niri,
+            SurfaceId::Main,
+            true
+        ));
+
+        // User clicks Show Pet in tray while Niri Overview is STILL open -> user_pet_visible=true,
+        // but compositor_hidden is still true so it MUST NOT unhide yet!
+        let tray_show_during_niri = core.on_tray_action(TrayAction::TogglePetVisible);
+        assert!(core.pet_visible);
+        assert!(core.snapshot().pet_visible);
+        assert!(core.is_compositor_hidden());
+        assert!(!core.effective_visible());
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(core.on_tick(0.033).is_empty());
+        assert!(
+            !has_set_visible(&tray_show_during_niri, SurfaceId::Main, true),
+            "must not unhide while compositor_hidden is still true"
+        );
+        assert!(!has_update_scene(&tray_show_during_niri));
+
+        // Now Niri Overview closes while user_pet_visible == true -> unhides cleanly!
+        let niri_unhide_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::new(),
+        });
+        assert!(core.pet_visible);
+        assert!(!core.is_compositor_hidden());
+        assert!(core.effective_visible());
+        assert!(has_set_visible(&niri_unhide_fx, SurfaceId::Main, true));
+        assert!(has_set_visible(
+            &niri_unhide_fx,
+            SurfaceId::VisitGuest,
+            true
+        ));
+        assert!(has_update_scene(&niri_unhide_fx));
+        assert!(core.recommended_frame_interval().is_some());
+        assert!(!core.on_tick(0.033).is_empty());
+    }
+
+    #[test]
+    fn inbound_remote_pet_head_and_chin_trigger_matching_reactions_instead_of_nose_boop() {
+        use kurocat_core::ClickTarget;
+
+        let mut core = sample_core_with_extra();
+        let _ = core.on_visit_event(VisitEvent::RemotePet {
+            kind: VisitPetKind::Head,
+        });
+        assert_eq!(core.pet.last_click_target, Some(ClickTarget::Head));
+        let _ = core.on_tick(0.08);
+        assert!(core.pet.pose().head_pet_amount > 0.6);
+        assert_eq!(core.pet.pose().boop_sneeze_amount, 0.0);
+
+        let mut core_chin = sample_core_with_extra();
+        let _ = core_chin.on_visit_event(VisitEvent::RemotePet {
+            kind: VisitPetKind::Chin,
+        });
+        assert_eq!(core_chin.pet.last_click_target, Some(ClickTarget::Chin));
+        let _ = core_chin.on_tick(0.08);
+        assert!(core_chin.pet.pose().chin_scratch_amount > 0.6);
+        assert_eq!(core_chin.pet.pose().boop_sneeze_amount, 0.0);
+    }
+
+    #[test]
+    fn sleep_4hz_dt_clamp_runs_at_realtime_and_deep_sleep_static_purrs_without_rendering() {
+        assert!(
+            (compute_tick_dt_secs(Duration::from_millis(250), FpsPacingTier::Sleep) - 0.25).abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_tick_dt_secs(Duration::from_millis(800), FpsPacingTier::Active)
+                - MAX_MAIN_LOOP_DT_SECS)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_tick_dt_secs(Duration::from_secs(2), FpsPacingTier::DeepSleepStatic) - 2.0)
+                .abs()
+                < 1e-5
+        );
+
+        let mut core = sample_core_with_extra();
+        let _ = core.on_panel_command(PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: true,
+            idle_purr_enabled: true,
+            sound_muted: false,
+            sound_volume: 0.8,
+        });
+
+        // Stepping at 4 Hz Sleep cadence (0.25s) reaches DeepSleepStatic at ~80s (328 steps = 82s), NOT 0.4x slow-mo!
+        for _ in 0..328 {
+            let dt = compute_tick_dt_secs(Duration::from_millis(250), core.pacing_tier());
+            let _ = core.on_tick(dt);
+        }
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+        assert_eq!(core.recommended_frame_interval(), None);
+
+        // In DeepSleepStatic, periodic dozing purr still triggers cleanly every ~6.5s with ZERO UpdateScene renders!
+        let mut purr_count = 0_usize;
+        for _ in 0..10 {
+            let dt = compute_tick_dt_secs(Duration::from_secs(2), core.pacing_tier());
+            let fx = core.on_tick(dt);
+            assert!(
+                !fx.iter().any(|e| matches!(
+                    e,
+                    DaemonEffect::Shell(cmd) if matches!(cmd.as_ref(), ShellCommand::UpdateScene { .. })
+                )),
+                "DeepSleepStatic dozing purr must never wake 30Hz rendering or emit UpdateScene, got {fx:?}"
+            );
+            assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+            if fx.contains(&DaemonEffect::PlaySound(SoundCue::Purr)) {
+                purr_count += 1;
+            }
+        }
+        assert!(
+            (2..=4).contains(&purr_count),
+            "expected ~3 periodic purrs across 20s of DeepSleepStatic, got {purr_count}"
+        );
+
+        // Muting or hiding immediately stops DeepSleepStatic purring
+        let _ = core.on_panel_command(PanelCommand::SetSoundConfig {
+            sound_enabled: true,
+            typing_sound_enabled: true,
+            idle_purr_enabled: true,
+            sound_muted: true,
+            sound_volume: 0.8,
+        });
+        for _ in 0..5 {
+            assert!(core.on_tick(2.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn daemon_shell_loop_always_invokes_shutdown_before_surface_drop_on_every_exit_reason() {
+        use kurocat_render::{PetRenderer, PresentSurfaceId, RenderSurface, RenderedFrame};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct RecordingRenderer {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl PetRenderer for RecordingRenderer {
+            fn render_frame(
+                &mut self,
+                scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> RenderedFrame {
+                let (lw, lh) =
+                    kurocat_render::logical_size_from_physical(physical_w, physical_h, scale);
+                RenderedFrame {
+                    surface: RenderSurface::new(physical_w, physical_h),
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                    hit_mask: self.hit_mask(scene, lw, lh),
+                }
+            }
+
+            fn release_surface(&mut self, surface_id: PresentSurfaceId) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("release_surface:{}", surface_id.0));
+            }
+        }
+
+        struct FakeMappedWlSurface {
+            id: PresentSurfaceId,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for FakeMappedWlSurface {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("drop_wl_surface:{}", self.id.0));
+            }
+        }
+
+        struct FakeShell {
+            mapped: Option<FakeMappedWlSurface>,
+            exit_flag: bool,
+            fail_on_iter: bool,
+        }
+
+        impl DaemonShellDriver<RecordingRenderer> for FakeShell {
+            fn should_exit(&self) -> bool {
+                self.exit_flag
+            }
+
+            fn step(
+                &mut self,
+                _renderer: &mut RecordingRenderer,
+                timeout: Option<Duration>,
+            ) -> Result<Vec<WaylandEvent>, WaylandError> {
+                if timeout != Some(Duration::ZERO) && self.fail_on_iter {
+                    return Err(WaylandError::InsertWaylandSource(
+                        "compositor disconnected".to_string(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+
+            fn shutdown(&mut self, renderer: &mut RecordingRenderer) {
+                if let Some(surf) = self.mapped.take() {
+                    renderer.release_surface(surf.id);
+                    drop(surf);
+                }
+            }
+        }
+
+        // 1. SIGINT / SIGTERM / TrayAction::Quit / PanelCommand::QuitDaemon (`shutdown_requested = true`)
+        let log1 = Rc::new(RefCell::new(Vec::new()));
+        let mut renderer1 = RecordingRenderer {
+            log: Rc::clone(&log1),
+        };
+        let mut shell1 = FakeShell {
+            mapped: Some(FakeMappedWlSurface {
+                id: PresentSurfaceId(11),
+                log: Rc::clone(&log1),
+            }),
+            exit_flag: false,
+            fail_on_iter: false,
+        };
+        let shutdown_flag1 = AtomicBool::new(false);
+        run_shell_loop_with_teardown(
+            &mut shell1,
+            &mut renderer1,
+            &shutdown_flag1,
+            |_s, _events, is_initial| {
+                if !is_initial {
+                    shutdown_flag1.store(true, Ordering::SeqCst);
+                }
+                Some(Duration::from_millis(33))
+            },
+        )
+        .expect("clean quit exit");
+        drop(shell1);
+        assert_eq!(
+            *log1.borrow(),
+            vec![
+                "release_surface:11".to_string(),
+                "drop_wl_surface:11".to_string(),
+            ]
+        );
+
+        // 2. Compositor disconnect error during step -> STILL runs shutdown before returning Err!
+        let log2 = Rc::new(RefCell::new(Vec::new()));
+        let mut renderer2 = RecordingRenderer {
+            log: Rc::clone(&log2),
+        };
+        let mut shell2 = FakeShell {
+            mapped: Some(FakeMappedWlSurface {
+                id: PresentSurfaceId(22),
+                log: Rc::clone(&log2),
+            }),
+            exit_flag: false,
+            fail_on_iter: true,
+        };
+        let shutdown_flag2 = AtomicBool::new(false);
+        let res2 = run_shell_loop_with_teardown(
+            &mut shell2,
+            &mut renderer2,
+            &shutdown_flag2,
+            |_s, _events, _is_initial| Some(Duration::from_millis(33)),
+        );
+        assert!(res2.is_err());
+        drop(shell2);
+        assert_eq!(
+            *log2.borrow(),
+            vec![
+                "release_surface:22".to_string(),
+                "drop_wl_surface:22".to_string(),
+            ]
+        );
     }
 }

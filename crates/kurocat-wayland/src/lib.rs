@@ -2,20 +2,31 @@
 //! `wp_fractional_scale_v1`, `zwp_text_input_v3`, and auto-probed `Grab Coordinate Mode` dragging.
 
 pub mod geometry;
+pub mod niri;
+pub mod output;
 pub mod shell;
 pub mod text_input;
 
 pub use kurocat_core::{GrabCoordinateMode, OverlayMode};
+pub use niri::{
+    resolve_niri_socket_path, resolve_niri_socket_path_from_env, spawn_niri_awareness_from_env,
+    spawn_niri_awareness_listener, CompositorAwarenessState, NiriListenerConfig,
+    NiriListenerHandle, NiriStateTracker, FULLSCREEN_SIZE_TOLERANCE_PX, NIRI_SOCKET_ENV,
+};
 
 pub use geometry::{
     absolute_layer_drag_pos, clamp_layer_margins, classify_drag_coord_mode,
     default_bottom_right_logical, effective_input_region, fractional_physical_size,
     guest_dock_position, layer_for_pet, layers_for_visit_stack, output_logical_size_from_mode,
     scale_factor_from_120, scaled_logical_size, should_recover_origin, DragStepOutcome,
-    LayerDragSession, SurfaceId, SurfaceLayer, BESIDE_DOCK_GAP_LOGICAL_PX,
+    DragVelocityEstimator, LayerDragSession, SurfaceId, SurfaceLayer, BESIDE_DOCK_GAP_LOGICAL_PX,
     DRAG_THRESHOLD_LOGICAL_PX, EDGE_DOCK_PADDING_LOGICAL_PX, FRACTIONAL_SCALE_DENOMINATOR,
     MAIN_SURFACE_NAMESPACE, MIN_EDGE_PEEK_LOGICAL_PX, MIN_EDGE_PEEK_RATIO,
     VISIT_GUEST_SURFACE_NAMESPACE,
+};
+pub use output::{
+    derive_output_logical_size_and_scale, should_rebind_layer_surface, OutputAffinityTracker,
+    OutputBinding, ResolvedOutputAffinity, TrackedOutput,
 };
 pub use shell::{
     ShellCommand, ShellCommandSender, ShellWaker, WaylandError, WaylandEvent, WaylandShell,

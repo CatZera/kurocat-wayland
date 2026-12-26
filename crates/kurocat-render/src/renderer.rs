@@ -1,14 +1,17 @@
-//! `PetRenderer` trait, frame/surface buffers, scene descriptors, and interactive hit zones.
+//! Presentation-capable `PetRenderer` boundary, `SurfacePresenter` target, frame/surface buffers,
+//! scene descriptors, and interactive hit zones (ADR 0007).
 //!
-//! Keeps rendering completely decoupled from Wayland presentation (`wl_shm` / `smithay-client-toolkit`)
-//! per ADR 0003 so Phase 2 can add a `wgpu` 3D backend without altering `kurocat-wayland`.
+//! Decouples CPU **Analytic Hit-Mask** click-through and Wayland shell lifecycle from backing
+//! surface presentation (`tiny-skia` `wl_shm` in 2D, `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 
-use kurocat_core::{GuestPetState, PetState, ProfileSettings};
+use kurocat_core::{CollarColor, GuestPetState, PetState, ProfileSettings};
+use thiserror::Error;
 
 use crate::cat_draw::{
-    guest_typing_badge_logical_rect, hit_test_scene, CANONICAL_LOGICAL_HEIGHT,
-    CANONICAL_LOGICAL_WIDTH,
+    guest_typing_badge_logical_rect, hit_test_guest, hit_test_main, hit_test_scene,
+    CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH,
 };
+use crate::hit_mask::compute_analytic_hit_mask;
 
 /// Fade-out window (seconds) at the end of a `Guest Typing Feedback` badge pulse.
 pub const GUEST_TYPING_BADGE_FADE_OUT_SECS: f32 = 0.35;
@@ -231,7 +234,7 @@ impl RenderSurface {
     }
 }
 
-/// Complete output of `PetRenderer::render_frame`: physical premultiplied surface + compact logical hit-mask.
+/// Complete output of `PetRenderer::render_frame`: physical premultiplied surface + compact logical **Analytic Hit-Mask**.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedFrame {
     pub surface: RenderSurface,
@@ -352,6 +355,12 @@ pub struct MainPetScene {
     pub white_keyboard: bool,
     /// Render Magic Trackpad instead of mini wireless mouse (`ProfileSettings::trackpad_enabled`).
     pub trackpad_enabled: bool,
+    /// Hide the 65% keyboard and mouse/trackpad in peripheral-free `pure` desk mode (`deskPeripheralsHidden`).
+    pub desk_peripherals_hidden: bool,
+    /// Render rising/fading floating keycap pop-up bubbles on keystrokes (`ProfileSettings::show_key_bubbles`).
+    pub show_key_bubbles: bool,
+    /// Optional collar strap color (`ProfileSettings::extra["collarColor"]`).
+    pub collar_color: CollarColor,
     /// Optional visible pet name tag pill below the desk.
     pub name_tag: Option<String>,
     /// Optional active inline-chat composer bar (`zwp_text_input_v3`).
@@ -361,23 +370,32 @@ pub struct MainPetScene {
 impl MainPetScene {
     /// Construct a default `MainPetScene` around `pet`.
     pub fn new(pet: PetState) -> Self {
+        let show_key_bubbles = pet.show_key_bubbles;
         Self {
             pet,
             white_keyboard: false,
             trackpad_enabled: false,
+            desk_peripherals_hidden: false,
+            show_key_bubbles,
+            collar_color: CollarColor::None,
             name_tag: None,
             inline_chat: None,
         }
     }
 
     /// Construct a `MainPetScene` populated from `ProfileSettings` (`whiteKeyboard`, `trackpadEnabled`,
-    /// and optional `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
+    /// `deskPeripheralsHidden`, `showKeyBubbles`, `collarColor`, and optional `catNameTags.<breed>`
+    /// preserved in `ProfileSettings::extra`).
     pub fn from_profile(pet: PetState, settings: &ProfileSettings) -> Self {
-        let name_tag = extract_profile_name_tag(settings, pet.palette().id, &pet.breed);
+        let name_tag = settings.visible_cat_name_tag(&pet.breed);
+        let collar_color = settings.collar_color();
         Self {
             pet,
             white_keyboard: settings.white_keyboard,
             trackpad_enabled: settings.trackpad_enabled,
+            desk_peripherals_hidden: settings.desk_peripherals_hidden(),
+            show_key_bubbles: settings.show_key_bubbles,
+            collar_color,
             name_tag,
             inline_chat: None,
         }
@@ -392,6 +410,24 @@ impl MainPetScene {
     /// Set trackpad vs mini wireless mouse desk peripheral mode.
     pub fn with_trackpad_enabled(mut self, trackpad_enabled: bool) -> Self {
         self.trackpad_enabled = trackpad_enabled;
+        self
+    }
+
+    /// Toggle peripheral-free `pure` desk mode (`deskPeripheralsHidden`).
+    pub fn with_desk_peripherals_hidden(mut self, hidden: bool) -> Self {
+        self.desk_peripherals_hidden = hidden;
+        self
+    }
+
+    /// Toggle rising/fading floating keycap pop-up bubbles (`showKeyBubbles`).
+    pub fn with_show_key_bubbles(mut self, enabled: bool) -> Self {
+        self.show_key_bubbles = enabled;
+        self
+    }
+
+    /// Set local collar strap color (`none` / `red` / `blue` / `pink` / `green`).
+    pub fn with_collar_color(mut self, collar_color: CollarColor) -> Self {
+        self.collar_color = collar_color;
         self
     }
 
@@ -420,42 +456,7 @@ impl MainPetScene {
         logical_w: f32,
         logical_h: f32,
     ) -> HitZone {
-        hit_test_scene(
-            &RenderScene::Main(self.clone()),
-            logical_x,
-            logical_y,
-            logical_w,
-            logical_h,
-        )
-    }
-}
-
-/// Extract optional visible `catNameTags[breed]` from lossless `ProfileSettings::extra`.
-///
-/// Official `settings.json` `catNameTags` entries use `{ hidden: bool, name: String, material: String }`
-/// where `hidden` defaults to `false` (shown whenever `!hidden` and `name` is non-empty).
-fn extract_profile_name_tag(
-    settings: &ProfileSettings,
-    canonical_breed: &str,
-    raw_breed: &str,
-) -> Option<String> {
-    let tags = settings.extra.get("catNameTags")?.as_object()?;
-    let entry = tags
-        .get(raw_breed.trim())
-        .or_else(|| tags.get(canonical_breed))?
-        .as_object()?;
-    let hidden = entry
-        .get("hidden")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if hidden {
-        return None;
-    }
-    let name = entry.get("name")?.as_str()?.trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
+        hit_test_main(self, logical_x, logical_y, logical_w, logical_h)
     }
 }
 
@@ -485,10 +486,10 @@ impl GuestPetScene {
         }
     }
 
-    /// Set overall guest surface opacity (`0.2..=1.0`).
+    /// Set overall guest surface opacity (`0.05..=1.0`).
     pub fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = if opacity.is_finite() {
-            opacity.clamp(0.2, 1.0)
+            opacity.clamp(0.05, 1.0)
         } else {
             1.0
         };
@@ -526,13 +527,7 @@ impl GuestPetScene {
         logical_w: f32,
         logical_h: f32,
     ) -> HitZone {
-        hit_test_scene(
-            &RenderScene::Guest(self.clone()),
-            logical_x,
-            logical_y,
-            logical_w,
-            logical_h,
-        )
+        hit_test_guest(self, logical_x, logical_y, logical_w, logical_h)
     }
 }
 
@@ -600,9 +595,11 @@ impl From<GuestPetScene> for RenderScene {
 /// Interactive zone identified by `hit_test(logical_x, logical_y, logical_w, logical_h)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitZone {
-    Body,
     Nose,
+    Chin,
     Tail,
+    Head,
+    Body,
     Keyboard,
     NameTag,
     None,
@@ -638,12 +635,89 @@ pub fn logical_size_from_physical(physical_w: u32, physical_h: u32, scale: f32) 
     (lw, lh)
 }
 
-/// Trait separating procedural 2D (`tiny-skia`) or future 3D (`wgpu`) pet rendering and
-/// pixel-alpha hit-mask extraction from Wayland buffer presentation (ADR 0003).
+/// Opaque unique token identifying a mapped surface instance across [`PetRenderer::present_frame`]
+/// calls until [`PetRenderer::release_surface`] runs on unmap/teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentSurfaceId(pub u64);
+
+/// Physical and logical target dimensions for a single [`PetRenderer::present_frame`] pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresentGeometry {
+    pub surface_id: PresentSurfaceId,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub logical_width: i32,
+    pub logical_height: i32,
+    pub scale: f32,
+}
+
+impl PresentGeometry {
+    /// Derive [`PresentGeometry`] from physical pixel dimensions and fractional `scale`.
+    pub fn from_physical(
+        surface_id: PresentSurfaceId,
+        physical_width: u32,
+        physical_height: u32,
+        scale: f32,
+    ) -> Self {
+        let clean_scale = sanitize_scale(scale);
+        let (logical_width, logical_height) =
+            logical_size_from_physical(physical_width, physical_height, clean_scale);
+        Self {
+            surface_id,
+            physical_width,
+            physical_height,
+            logical_width,
+            logical_height,
+            scale: clean_scale,
+        }
+    }
+}
+
+/// Error returned when presenting a rendered frame onto a [`SurfacePresenter`] fails.
+#[derive(Debug, Error)]
+#[error("surface presentation failed: {0}")]
+pub struct PresentError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
+
+impl PresentError {
+    /// Wrap an arbitrary underlying presentation error.
+    pub fn new<E>(err: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self(Box::new(err))
+    }
+}
+
+/// Surface-side presentation adapter owned by `WaylandShell` (or a headless test harness) per ADR 0007.
+///
+/// Coordinates backing buffer presentation and the single atomic `wl_surface.commit()` after the
+/// shell has staged pending double-buffered surface state (`set_input_region`, `wp_viewport`,
+/// `buffer_scale`, `window_geometry`, and `wl_surface.frame` callback).
+pub trait SurfacePresenter {
+    /// Present a `WL_SHM_FORMAT_ARGB8888` (`[B, G, R, A]` little-endian premultiplied) buffer
+    /// of `physical_w * physical_h * 4` bytes, attach and damage it on the target surface,
+    /// and execute the single atomic surface commit for this frame.
+    fn present_shm_argb8888(
+        &mut self,
+        physical_w: u32,
+        physical_h: u32,
+        fill_argb_le: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), PresentError>;
+}
+
+/// Presentation-capable rendering boundary (ADR 0007) decoupling CPU **Analytic Hit-Mask**
+/// click-through and Wayland shell orchestration from backing surface presentation
+/// (`tiny-skia` `wl_shm` in 2D, direct `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 pub trait PetRenderer {
-    /// Render `scene` at `(physical_w, physical_h)` physical pixels and fractional `scale`,
+    /// Compute the compact, disjoint logical click-through **Analytic Hit-Mask** for `scene`
+    /// inside `(logical_w, logical_h)` purely from analytic geometry (< 10 µs, zero pixel readback).
+    fn hit_mask(&self, scene: &RenderScene, logical_w: i32, logical_h: i32) -> Vec<LogicalRect> {
+        compute_analytic_hit_mask(scene, logical_w, logical_h)
+    }
+
+    /// Render `scene` headlessly at `(physical_w, physical_h)` physical pixels and fractional `scale`,
     /// returning premultiplied RGBA8 pixels on a 100% transparent background along with
-    /// compact logical `wl_surface.set_input_region` hit-mask rectangles.
+    /// compact logical `wl_surface.set_input_region` **Analytic Hit-Mask** rectangles.
     fn render_frame(
         &mut self,
         scene: &RenderScene,
@@ -651,6 +725,36 @@ pub trait PetRenderer {
         physical_h: u32,
         scale: f32,
     ) -> RenderedFrame;
+
+    /// Render and present `scene` onto `presenter` for `geometry`, delegating backing buffer
+    /// attachment and the single atomic surface commit without redundant commits.
+    fn present_frame(
+        &mut self,
+        scene: &RenderScene,
+        geometry: PresentGeometry,
+        presenter: &mut dyn SurfacePresenter,
+    ) -> Result<(), PresentError> {
+        if geometry.physical_width == 0 || geometry.physical_height == 0 {
+            return Ok(());
+        }
+        let frame = self.render_frame(
+            scene,
+            geometry.physical_width,
+            geometry.physical_height,
+            geometry.scale,
+        );
+        presenter.present_shm_argb8888(
+            geometry.physical_width,
+            geometry.physical_height,
+            &mut |dst| {
+                copy_rgba_to_argb8888_le(frame.surface.as_bytes(), dst);
+            },
+        )
+    }
+
+    /// Release any per-surface renderer resources (such as `v0.2.0` `wl_egl_window` / `EGLSurface`)
+    /// strictly before the shell destroys the underlying Wayland surface.
+    fn release_surface(&mut self, _surface_id: PresentSurfaceId) {}
 
     /// Classify a logical pointer coordinate `(logical_x, logical_y)` within `(logical_w, logical_h)`.
     fn hit_test(
@@ -662,5 +766,41 @@ pub trait PetRenderer {
         logical_h: f32,
     ) -> HitZone {
         scene.hit_test(logical_x, logical_y, logical_w, logical_h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_main_and_guest_hit_test_match_render_scene_across_all_zones() {
+        let main = MainPetScene::new(PetState::new("ragdoll")).with_name_tag("小黑");
+        let main_wrapped = RenderScene::Main(main.clone());
+        let mut guest_state = GuestPetState::new("KC-7K9M3P2", "糯米", "calico", true);
+        guest_state.set_prop(kurocat_core::CompanionProp::Keyboard);
+        let guest = GuestPetScene::new(guest_state);
+        let guest_wrapped = RenderScene::Guest(guest.clone());
+
+        let mut saw_nose = false;
+        let mut saw_tail = false;
+        let mut saw_kb = false;
+        let mut saw_tag = false;
+        for y in (0..=330).step_by(10) {
+            for x in (0..=315).step_by(15) {
+                let fx = x as f32;
+                let fy = y as f32;
+                let mz = main.hit_test(fx, fy, 315.0, 330.0);
+                assert_eq!(mz, main_wrapped.hit_test(fx, fy, 315.0, 330.0));
+                saw_nose |= mz == HitZone::Nose;
+                saw_tail |= mz == HitZone::Tail;
+                saw_kb |= mz == HitZone::Keyboard;
+                saw_tag |= mz == HitZone::NameTag;
+
+                let gz = guest.hit_test(fx, fy, 315.0, 330.0);
+                assert_eq!(gz, guest_wrapped.hit_test(fx, fy, 315.0, 330.0));
+            }
+        }
+        assert!(saw_nose && saw_tail && saw_kb && saw_tag);
     }
 }

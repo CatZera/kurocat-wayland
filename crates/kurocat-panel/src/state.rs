@@ -4,16 +4,17 @@
 //! `menuPinned` focus-loss behavior, status banner synthesis, UID validation, and IPC
 //! command generation from `iced` windowing so every behavior is unit-tested headless.
 
-use kurocat_core::breeds::{all_breeds, canonical_breed_id};
+use kurocat_core::animation::PetExpression;
+use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
 use kurocat_core::ipc::{
     DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitSessionPhase,
 };
 use kurocat_core::profile::{
-    normalize_menu_height, normalize_menu_width, normalize_opacity, normalize_scale,
-    normalize_sound_volume, normalize_visit_uid, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
-    MENU_WIDTH_MIN,
+    normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
+    normalize_scale, normalize_sound_volume, normalize_visit_uid, parse_niri_hide_app_ids,
+    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN,
 };
-use kurocat_core::state::GuestDockMode;
+use kurocat_core::state::{CompanionProp, GuestDockMode};
 
 use crate::ipc::{DoorPolicy, PanelToDaemon};
 
@@ -35,13 +36,18 @@ pub const MAX_CHAT_INPUT_CHARS: usize = 64;
 /// Maximum Unicode scalar count accepted for an outbound UID friend request note.
 pub const MAX_FRIEND_NOTE_CHARS: usize = 24;
 
-/// Selectable dock modes shown in the Active Visit banner (`beside`, `free`, `stack`, `stack-host-top`).
-pub const PANEL_DOCK_MODES: [GuestDockMode; 4] = [
-    GuestDockMode::Beside,
-    GuestDockMode::Free,
-    GuestDockMode::Stack,
-    GuestDockMode::StackHostTop,
-];
+/// Maximum Unicode scalar count accepted for the user's Visit nickname (`visitNick`).
+pub const MAX_VISIT_NICK_CHARS: usize = 16;
+
+/// All 7 selectable guest dock modes shown in the Visit tab (`beside`, `free`, `stack`,
+/// `stack-host-top`, `co-type`, `edge-left`, `edge-right`).
+pub const PANEL_DOCK_MODES: [GuestDockMode; 7] = GuestDockMode::ALL;
+
+/// Selectable companion props shown in the Visit tab (`pure`, `cushion`, `keyboard`, `book`, `cafe`, `scratcher`).
+pub const PANEL_COMPANION_PROPS: [CompanionProp; 6] = CompanionProp::ALL;
+
+/// Selectable quick facial expressions shown in the Settings tab.
+pub const PANEL_EXPRESSIONS: [PetExpression; 8] = PetExpression::ALL;
 
 /// Clamp raw logical `(width, height)` into `260..=720` x `360..=1100`.
 pub fn clamp_panel_size(width: f64, height: f64) -> (f64, f64) {
@@ -69,6 +75,38 @@ pub fn initial_panel_size(snapshot: &DaemonSnapshot) -> (f64, f64) {
 #[inline]
 pub fn normalize_friend_uid_input(raw: &str) -> Option<String> {
     normalize_visit_uid(raw)
+}
+
+/// Format an output scale factor compactly for UI labels (e.g. `1.0` -> `"1x"`, `1.5` -> `"1.5x"`, `2.6667` -> `"2.67x"`).
+pub fn format_output_scale(scale: f64) -> String {
+    if !scale.is_finite() || scale <= 0.0 {
+        return "1x".to_string();
+    }
+    let rounded2 = (scale * 100.0).round() / 100.0;
+    if (rounded2 - rounded2.round()).abs() < 0.005 {
+        format!("{:.0}x", rounded2.round())
+    } else if ((rounded2 * 10.0) - (rounded2 * 10.0).round()).abs() < 0.005 {
+        format!("{:.1}x", rounded2)
+    } else {
+        format!("{:.2}x", rounded2)
+    }
+}
+
+/// Monitor selector option projected from [`DaemonSnapshot`] for `Output Affinity` selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorOption {
+    /// Target `displayId` (`None` for `Auto (Follow Focused)`, `Some(name)` for a connector).
+    pub display_id: Option<String>,
+    /// Optional monitor description / make & model.
+    pub description: Option<String>,
+    /// Whether this option matches the user's persisted `ProfileSettings::display_id`.
+    pub selected: bool,
+    /// `true` when this represents a saved `displayId` that is currently disconnected.
+    pub offline: bool,
+    /// Logical `(width, height)` when connected.
+    pub logical_size: Option<(u32, u32)>,
+    /// Effective scale factor when connected.
+    pub scale: Option<f64>,
 }
 
 /// Top-level utility panel tab.
@@ -175,17 +213,31 @@ pub enum PanelMessage {
     ToggleTheme,
 
     // Settings tab controls
+    SelectOutputAffinity(Option<String>),
+    ToggleHideOnNiriOverview(bool),
+    NiriHideAppIdsInputChanged(String),
+    SubmitNiriHideAppIds,
     SelectBreed(String),
     ScaleChanged(f32),
     OpacityChanged(f32),
     ToggleAlwaysOnTop(bool),
     ToggleYieldOnFullscreen(bool),
     ToggleClickThroughLocked(bool),
+    ToggleHoverFadeMode(bool),
+    ToggleAutostart(bool),
     ToggleWhiteKeyboard(bool),
+    ToggleTrackpadEnabled(bool),
+    TogglePureDeskMode(bool),
+    ToggleShowKeyBubbles(bool),
+    SelectCollarColor(CollarColor),
+    CatNameTagInputChanged(String),
+    SubmitCatNameTag,
     ToggleSoundEnabled(bool),
     ToggleTypingSound(bool),
+    ToggleIdlePurr(bool),
     ToggleSoundMuted(bool),
     SoundVolumeChanged(f32),
+    SelectExpression(PetExpression),
     ToggleExpressionHotkeys(bool),
     PauseHotkeyInputChanged(String),
     SubmitPauseHotkey,
@@ -196,6 +248,8 @@ pub enum PanelMessage {
     // Visit tab controls
     ToggleVisitConnection,
     CopyOwnUid,
+    VisitNickInputChanged(String),
+    SubmitVisitNick,
     SelectDoorPolicy(DoorPolicy),
     FriendUidInputChanged(String),
     FriendNoteInputChanged(String),
@@ -211,9 +265,13 @@ pub enum PanelMessage {
     RemoveFriend(String),
     RefreshFriends,
     SelectDockMode(GuestDockMode),
+    SelectCompanionProp(CompanionProp),
     LeaveVisit,
     ChatInputChanged(String),
     SubmitChat,
+    OpenInlineChat {
+        guest: bool,
+    },
 
     // Window lifecycle events
     WindowOpened {
@@ -246,7 +304,10 @@ pub struct PanelModel {
     pub last_persisted_size: (f64, f64),
     pub has_focused: bool,
     pub uid_copied_feedback: bool,
+    pub cat_name_tag_input: String,
     pub pause_hotkey_input: String,
+    pub niri_hide_app_ids_input: String,
+    pub visit_nick_input: String,
     pub add_friend_uid_input: String,
     pub add_friend_note_input: String,
     pub add_friend_error: Option<String>,
@@ -265,7 +326,12 @@ impl PanelModel {
         snapshot.settings.normalize();
         let size = initial_panel_size(&snapshot);
         let door_policy = DoorPolicy::from_settings(&snapshot.settings);
+        let cat_name_tag_input = snapshot
+            .settings
+            .cat_name_tag_name(&snapshot.settings.cat_breed);
         let pause_hotkey_input = snapshot.settings.pause_hotkey.clone();
+        let niri_hide_app_ids_input = snapshot.settings.niri_hide_app_ids().join(", ");
+        let visit_nick_input = snapshot.visit.my_nick.clone();
         Self {
             active_tab: PanelTab::Settings,
             theme_mode: PanelThemeMode::Dark,
@@ -276,7 +342,10 @@ impl PanelModel {
             last_persisted_size: size,
             has_focused: true,
             uid_copied_feedback: false,
+            cat_name_tag_input,
             pause_hotkey_input,
+            niri_hide_app_ids_input,
+            visit_nick_input,
             add_friend_uid_input: String::new(),
             add_friend_note_input: String::new(),
             add_friend_error: None,
@@ -307,10 +376,84 @@ impl PanelModel {
         canonical_breed_id(&self.snapshot.settings.cat_breed)
     }
 
+    /// Returns `true` when optional compositor-specific `Compositor Awareness` (e.g. Niri `$NIRI_SOCKET`) is active.
+    pub fn is_compositor_awareness_active(&self) -> bool {
+        self.snapshot.compositor_awareness_active
+    }
+
     /// Returns `true` when an active Visit session with a guest/host peer is underway.
     pub fn has_active_visit(&self) -> bool {
         self.snapshot.visit.phase == VisitSessionPhase::Visiting
             || self.snapshot.visit.active_guest_uid.is_some()
+    }
+
+    /// Project the live `Output Affinity` monitor selector choices (`Auto` + connected outputs
+    /// + saved offline `displayId` if currently disconnected).
+    pub fn monitor_options(&self) -> Vec<MonitorOption> {
+        let saved = normalize_display_id(self.snapshot.settings.display_id.as_deref());
+        let mut options = Vec::with_capacity(self.snapshot.connected_outputs.len() + 2);
+        options.push(MonitorOption {
+            display_id: None,
+            description: None,
+            selected: saved.is_none(),
+            offline: false,
+            logical_size: None,
+            scale: None,
+        });
+
+        for out in &self.snapshot.connected_outputs {
+            options.push(MonitorOption {
+                display_id: Some(out.name.clone()),
+                description: out.description.clone(),
+                selected: saved.as_deref() == Some(out.name.as_str()),
+                offline: false,
+                logical_size: Some((out.logical_width, out.logical_height)),
+                scale: Some(out.scale),
+            });
+        }
+
+        if let Some(saved_name) = saved {
+            if !self
+                .snapshot
+                .connected_outputs
+                .iter()
+                .any(|out| out.name == saved_name)
+            {
+                options.push(MonitorOption {
+                    display_id: Some(saved_name),
+                    description: None,
+                    selected: true,
+                    offline: true,
+                    logical_size: None,
+                    scale: None,
+                });
+            }
+        }
+
+        options
+    }
+
+    /// Warning text displayed inside the Monitor card when the user's saved `displayId` is offline.
+    pub fn offline_output_notice(&self) -> Option<String> {
+        if !self.snapshot.is_saved_output_offline() {
+            return None;
+        }
+        let saved = normalize_display_id(self.snapshot.settings.display_id.as_deref())?;
+        if let Some(active) = self
+            .snapshot
+            .active_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(format!(
+                "已绑定的显示器 {saved} 当前未连接，正临时显示在 {active}；重新接入后将自动迁回 · Saved output {saved} is offline (temporarily on {active}); will return on reconnect."
+            ))
+        } else {
+            Some(format!(
+                "已绑定的显示器 {saved} 当前未连接；重新接入后将自动迁回 · Saved output {saved} is offline; will return automatically on reconnect."
+            ))
+        }
     }
 
     /// Build status banners for the Settings tab (**Graceful Fallback**, `evdev` permission denied,
@@ -439,6 +582,53 @@ impl PanelModel {
                 self.theme_mode = self.theme_mode.toggled();
             }
 
+            PanelMessage::SelectOutputAffinity(display_id) => {
+                let normalized = normalize_display_id(display_id.as_deref());
+                if self.snapshot.settings.display_id != normalized {
+                    self.snapshot.settings.display_id = normalized.clone();
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetOutputAffinity {
+                            display_id: normalized,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleHideOnNiriOverview(enabled) => {
+                if self.snapshot.settings.hide_on_niri_overview() != enabled {
+                    let hide_app_ids = self.snapshot.settings.niri_hide_app_ids();
+                    self.snapshot.settings.set_hide_on_niri_overview(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetNiriAwarenessConfig {
+                            hide_on_overview: enabled,
+                            hide_app_ids,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::NiriHideAppIdsInputChanged(value) => {
+                self.niri_hide_app_ids_input = value;
+            }
+
+            PanelMessage::SubmitNiriHideAppIds => {
+                let parsed = parse_niri_hide_app_ids(&self.niri_hide_app_ids_input);
+                self.niri_hide_app_ids_input = parsed.join(", ");
+                if self.snapshot.settings.niri_hide_app_ids() != parsed {
+                    let hide_on_overview = self.snapshot.settings.hide_on_niri_overview();
+                    self.snapshot.settings.set_niri_hide_app_ids(parsed.clone());
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetNiriAwarenessConfig {
+                            hide_on_overview,
+                            hide_app_ids: parsed,
+                        }),
+                    );
+                }
+            }
+
             PanelMessage::SelectBreed(breed_id) => {
                 let canonical = if all_breeds().iter().any(|b| b.id == breed_id.trim()) {
                     breed_id.trim().to_string()
@@ -447,6 +637,7 @@ impl PanelModel {
                 };
                 if self.snapshot.settings.cat_breed != canonical {
                     self.snapshot.settings.cat_breed = canonical.clone();
+                    self.cat_name_tag_input = self.snapshot.settings.cat_name_tag_name(&canonical);
                     self.emit_ipc(
                         &mut effects,
                         PanelToDaemon::Command(PanelCommand::SetBreed { breed: canonical }),
@@ -503,6 +694,50 @@ impl PanelModel {
             PanelMessage::ToggleWhiteKeyboard(white) => {
                 if self.snapshot.settings.white_keyboard != white {
                     self.snapshot.settings.white_keyboard = white;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleTrackpadEnabled(enabled) => {
+                if self.snapshot.settings.trackpad_enabled != enabled {
+                    self.snapshot.settings.trackpad_enabled = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::TogglePureDeskMode(hidden) => {
+                if self.snapshot.settings.desk_peripherals_hidden() != hidden {
+                    self.snapshot.settings.set_desk_peripherals_hidden(hidden);
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::ToggleShowKeyBubbles(enabled) => {
+                if self.snapshot.settings.show_key_bubbles != enabled {
+                    self.snapshot.settings.show_key_bubbles = enabled;
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::SelectCollarColor(color) => {
+                if self.snapshot.settings.collar_color() != color {
+                    self.snapshot.settings.set_collar_color(color);
+                    self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::CatNameTagInputChanged(value) => {
+                self.cat_name_tag_input = value;
+            }
+
+            PanelMessage::SubmitCatNameTag => {
+                let breed = self.snapshot.settings.cat_breed.clone();
+                let changed = self
+                    .snapshot
+                    .settings
+                    .set_cat_name_tag_name(&breed, &self.cat_name_tag_input);
+                self.cat_name_tag_input = self.snapshot.settings.cat_name_tag_name(&breed);
+                if changed {
                     self.emit_settings_update(&mut effects);
                 }
             }
@@ -589,6 +824,83 @@ impl PanelModel {
                 self.snapshot.settings.x = None;
                 self.snapshot.settings.y = None;
                 self.emit_ipc(&mut effects, PanelToDaemon::ResetPosition);
+            }
+
+            PanelMessage::ToggleHoverFadeMode(enabled) => {
+                if self.snapshot.settings.hover_fade_enabled() != enabled {
+                    self.snapshot.settings.set_hover_fade_enabled(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetHoverFadeMode { enabled }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleAutostart(enabled) => {
+                if self.snapshot.settings.autostart_enabled() != enabled {
+                    self.snapshot.settings.set_autostart_enabled(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetAutostart { enabled }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleIdlePurr(enabled) => {
+                if self.snapshot.settings.idle_purr_enabled != enabled {
+                    self.snapshot.settings.idle_purr_enabled = enabled;
+                    self.emit_sound_update(&mut effects);
+                }
+            }
+
+            PanelMessage::SelectExpression(expression) => {
+                self.snapshot.active_expression = expression;
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::SetExpression { expression }),
+                );
+            }
+
+            PanelMessage::VisitNickInputChanged(value) => {
+                self.visit_nick_input = value;
+            }
+
+            PanelMessage::SubmitVisitNick => {
+                let clean: String = self
+                    .visit_nick_input
+                    .trim()
+                    .chars()
+                    .take(MAX_VISIT_NICK_CHARS)
+                    .collect();
+                if clean.is_empty() {
+                    self.visit_nick_input = self.snapshot.visit.my_nick.clone();
+                } else {
+                    self.visit_nick_input = clean.clone();
+                    if self.snapshot.visit.my_nick != clean {
+                        self.snapshot.visit.my_nick = clean.clone();
+                        self.emit_ipc(
+                            &mut effects,
+                            PanelToDaemon::Command(PanelCommand::VisitUpdateNick { nick: clean }),
+                        );
+                    }
+                }
+            }
+
+            PanelMessage::SelectCompanionProp(prop) => {
+                if self.snapshot.visit.my_prop != prop {
+                    self.snapshot.visit.my_prop = prop;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::VisitSetProp { prop }),
+                    );
+                }
+            }
+
+            PanelMessage::OpenInlineChat { guest } => {
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::OpenInlineChat { guest }),
+                );
             }
 
             PanelMessage::ToggleVisitConnection => {
@@ -806,8 +1118,28 @@ impl PanelModel {
                 incoming.settings.normalize();
                 self.daemon_connected = true;
                 self.door_policy = DoorPolicy::from_settings(&incoming.settings);
+                let prev_saved_tag = self
+                    .snapshot
+                    .settings
+                    .cat_name_tag_name(&self.snapshot.settings.cat_breed);
+                let next_saved_tag = incoming
+                    .settings
+                    .cat_name_tag_name(&incoming.settings.cat_breed);
+                if incoming.settings.cat_breed != self.snapshot.settings.cat_breed
+                    || next_saved_tag != prev_saved_tag
+                {
+                    self.cat_name_tag_input = next_saved_tag;
+                }
                 if incoming.settings.pause_hotkey != self.snapshot.settings.pause_hotkey {
                     self.pause_hotkey_input = incoming.settings.pause_hotkey.clone();
+                }
+                if incoming.settings.niri_hide_app_ids()
+                    != self.snapshot.settings.niri_hide_app_ids()
+                {
+                    self.niri_hide_app_ids_input = incoming.settings.niri_hide_app_ids().join(", ");
+                }
+                if incoming.visit.my_nick != self.snapshot.visit.my_nick {
+                    self.visit_nick_input = incoming.visit.my_nick.clone();
                 }
                 if let (Some(w), Some(h)) =
                     (incoming.settings.menu_width, incoming.settings.menu_height)
@@ -1019,6 +1351,94 @@ mod tests {
         assert_eq!(
             reset_fx,
             vec![PanelEffect::SendIpc(PanelToDaemon::ResetPosition)]
+        );
+    }
+
+    #[test]
+    fn desk_customization_controls_update_settings_switch_breed_tags_and_preserve_extra() {
+        use kurocat_core::CollarColor;
+        use serde_json::json;
+
+        let mut snap = DaemonSnapshot::default();
+        snap.settings.cat_breed = "ragdoll".to_string();
+        snap.settings.extra.insert(
+            "catNameTags".to_string(),
+            json!({
+                "ragdoll": { "hidden": true, "name": "糯米", "material": "rose" },
+                "black": { "hidden": false, "name": "煤球", "material": "gold" }
+            }),
+        );
+        snap.settings
+            .extra
+            .insert("unknownFutureField".to_string(), json!("untouched"));
+
+        let mut model = PanelModel::from_snapshot(snap);
+        assert_eq!(model.cat_name_tag_input, "糯米");
+
+        // 1. Toggle trackpadEnabled, pure desk mode (deskPeripheralsHidden), showKeyBubbles, and collarColor
+        assert_eq!(
+            model
+                .update(PanelMessage::ToggleTrackpadEnabled(true))
+                .len(),
+            1
+        );
+        assert!(model.snapshot.settings.trackpad_enabled);
+
+        assert_eq!(
+            model.update(PanelMessage::TogglePureDeskMode(true)).len(),
+            1
+        );
+        assert!(model.snapshot.settings.desk_peripherals_hidden());
+
+        assert_eq!(
+            model
+                .update(PanelMessage::ToggleShowKeyBubbles(false))
+                .len(),
+            1
+        );
+        assert!(!model.snapshot.settings.show_key_bubbles);
+
+        assert_eq!(
+            model
+                .update(PanelMessage::SelectCollarColor(CollarColor::Green))
+                .len(),
+            1
+        );
+        assert_eq!(model.snapshot.settings.collar_color(), CollarColor::Green);
+
+        // 2. Edit ragdoll's name tag -> preserves hidden=true & material="rose"
+        let _ = model.update(PanelMessage::CatNameTagInputChanged(
+            "  糯米小团  ".to_string(),
+        ));
+        let tag_fx = model.update(PanelMessage::SubmitCatNameTag);
+        assert_eq!(tag_fx.len(), 1);
+        assert_eq!(model.cat_name_tag_input, "糯米小团");
+        assert_eq!(
+            model.snapshot.settings.extra["catNameTags"]["ragdoll"]["hidden"],
+            json!(true)
+        );
+        assert_eq!(
+            model.snapshot.settings.extra["catNameTags"]["ragdoll"]["material"],
+            json!("rose")
+        );
+
+        // 3. Switching breed to "black" automatically loads black's name tag ("煤球") into the input!
+        let _ = model.update(PanelMessage::SelectBreed("black".to_string()));
+        assert_eq!(model.cat_name_tag_input, "煤球");
+
+        // 4. Unrelated incoming snapshot does not clobber in-progress IME typing in cat_name_tag_input
+        let _ = model.update(PanelMessage::CatNameTagInputChanged(
+            "正在输入黑猫".to_string(),
+        ));
+        let mut incoming = model.snapshot.clone();
+        incoming.visit.rtt_ms = Some(18);
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(incoming)));
+        assert_eq!(model.cat_name_tag_input, "正在输入黑猫");
+
+        // Unknown top-level field survived every desk customization mutation
+        assert_eq!(
+            model.snapshot.settings.extra.get("unknownFutureField"),
+            Some(&json!("untouched"))
         );
     }
 
@@ -1287,6 +1707,300 @@ mod tests {
             model.update(PanelMessage::LeaveVisit),
             vec![PanelEffect::SendIpc(PanelToDaemon::Command(
                 PanelCommand::VisitLeave
+            ))]
+        );
+    }
+
+    #[test]
+    fn monitor_selector_projects_auto_connected_and_offline_outputs_and_emits_affinity_commands() {
+        use kurocat_core::ipc::ConnectedOutput;
+
+        let snap = DaemonSnapshot {
+            connected_outputs: vec![
+                ConnectedOutput {
+                    name: "eDP-1".to_string(),
+                    description: Some("Built-in".to_string()),
+                    logical_width: 1440,
+                    logical_height: 900,
+                    scale: 2.6667,
+                },
+                ConnectedOutput {
+                    name: "DP-2".to_string(),
+                    description: Some("External 4K".to_string()),
+                    logical_width: 2560,
+                    logical_height: 1440,
+                    scale: 1.5,
+                },
+            ],
+            active_output: Some("eDP-1".to_string()),
+            ..Default::default()
+        };
+
+        let mut model = PanelModel::from_snapshot(snap);
+
+        // 1. Default Auto (displayId: None) -> Auto selected, 2 connected outputs, no offline warning
+        let opts0 = model.monitor_options();
+        assert_eq!(opts0.len(), 3);
+        assert_eq!(opts0[0].display_id, None);
+        assert!(opts0[0].selected);
+        assert!(!opts0[0].offline);
+        assert_eq!(opts0[1].display_id.as_deref(), Some("eDP-1"));
+        assert!(!opts0[1].selected);
+        assert_eq!(opts0[2].display_id.as_deref(), Some("DP-2"));
+        assert!(!opts0[2].selected);
+        assert!(model.offline_output_notice().is_none());
+
+        // 2. User selects DP-2 -> emits SetOutputAffinity { display_id: Some("DP-2") }
+        let pin_fx = model.update(PanelMessage::SelectOutputAffinity(Some("DP-2".to_string())));
+        assert_eq!(model.snapshot.settings.display_id.as_deref(), Some("DP-2"));
+        assert_eq!(
+            pin_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetOutputAffinity {
+                    display_id: Some("DP-2".to_string()),
+                }
+            ))]
+        );
+        let opts1 = model.monitor_options();
+        assert!(opts1[2].selected);
+        assert!(!opts1[2].offline);
+
+        // 3. Hot-unplug snapshot arrives: DP-2 gone, active_output temporarily fell back to eDP-1,
+        //    saved displayId preserved -> DP-2 appears as selected+offline with clear notice!
+        let mut unplugged_snap = model.snapshot.clone();
+        unplugged_snap
+            .connected_outputs
+            .retain(|o| o.name != "DP-2");
+        unplugged_snap.active_output = Some("eDP-1".to_string());
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(unplugged_snap)));
+
+        let opts_offline = model.monitor_options();
+        assert_eq!(opts_offline.len(), 3); // Auto + eDP-1 + DP-2 (offline)
+        assert_eq!(opts_offline[2].display_id.as_deref(), Some("DP-2"));
+        assert!(opts_offline[2].selected);
+        assert!(opts_offline[2].offline);
+        let notice = model.offline_output_notice().expect("offline notice shown");
+        assert!(notice.contains("DP-2"));
+        assert!(notice.contains("eDP-1"));
+
+        // 4. Selecting Auto clears displayId and removes the offline entry & warning
+        let auto_fx = model.update(PanelMessage::SelectOutputAffinity(None));
+        assert_eq!(model.snapshot.settings.display_id, None);
+        assert_eq!(
+            auto_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetOutputAffinity { display_id: None }
+            ))]
+        );
+        assert!(model.offline_output_notice().is_none());
+        assert_eq!(model.monitor_options().len(), 2);
+
+        assert_eq!(format_output_scale(1.0), "1x");
+        assert_eq!(format_output_scale(1.5), "1.5x");
+        assert_eq!(format_output_scale(1.25), "1.25x");
+        assert_eq!(format_output_scale(2.6667), "2.67x");
+    }
+
+    #[test]
+    fn niri_compositor_awareness_controls_toggle_overview_parse_comma_newline_app_ids_and_preserve_drafts(
+    ) {
+        let mut snap = DaemonSnapshot {
+            compositor_awareness_active: true,
+            ..Default::default()
+        };
+        snap.settings
+            .set_niri_hide_app_ids(vec!["foot".to_string()]);
+
+        let mut model = PanelModel::from_snapshot(snap);
+        assert!(model.is_compositor_awareness_active());
+        assert!(model.snapshot.settings.hide_on_niri_overview());
+        assert_eq!(model.niri_hide_app_ids_input, "foot");
+
+        // 1. Toggle Hide in Niri Overview -> emits SetNiriAwarenessConfig preserving saved hide_app_ids
+        let ov_fx = model.update(PanelMessage::ToggleHideOnNiriOverview(false));
+        assert!(!model.snapshot.settings.hide_on_niri_overview());
+        assert_eq!(
+            ov_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetNiriAwarenessConfig {
+                    hide_on_overview: false,
+                    hide_app_ids: vec!["foot".to_string()],
+                }
+            ))]
+        );
+
+        // 2. Typing comma- and newline-separated draft survives unrelated IpcSnapshotReceived updates
+        let _ = model.update(PanelMessage::NiriHideAppIdsInputChanged(
+            "  mpv, Steam_App_730\nOBS\r\nmpv  ".to_string(),
+        ));
+        let mut ping_snap = model.snapshot.clone();
+        ping_snap.visit.rtt_ms = Some(18);
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(ping_snap)));
+        assert!(model.niri_hide_app_ids_input.contains("Steam_App_730"));
+
+        // 3. Submitting normalizes, deduplicates case-insensitively, formats input, and sends IPC command
+        let submit_fx = model.update(PanelMessage::SubmitNiriHideAppIds);
+        assert_eq!(model.niri_hide_app_ids_input, "mpv, Steam_App_730, OBS");
+        assert_eq!(
+            model.snapshot.settings.niri_hide_app_ids(),
+            vec!["mpv", "Steam_App_730", "OBS"]
+        );
+        assert_eq!(
+            submit_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetNiriAwarenessConfig {
+                    hide_on_overview: false,
+                    hide_app_ids: vec![
+                        "mpv".to_string(),
+                        "Steam_App_730".to_string(),
+                        "OBS".to_string(),
+                    ],
+                }
+            ))]
+        );
+    }
+
+    #[test]
+    fn panel_parity_wires_hover_fade_purr_autostart_expressions_nick_props_all_dock_modes_and_inline_chat(
+    ) {
+        let snap = DaemonSnapshot {
+            visit: VisitStatusSummary {
+                my_uid: "KC-7K9M3P2".to_string(),
+                my_nick: "小黑".to_string(),
+                connection: VisitConnectionState::Online,
+                phase: VisitSessionPhase::Visiting,
+                active_guest_uid: Some("KC-9P4Q2W8".to_string()),
+                active_guest_nick: Some("糯米".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut model = PanelModel::from_snapshot(snap);
+        assert_eq!(model.visit_nick_input, "小黑");
+        assert_eq!(PANEL_DOCK_MODES.len(), 7);
+        assert_eq!(PANEL_COMPANION_PROPS.len(), 6);
+        assert_eq!(PANEL_EXPRESSIONS.len(), 8);
+
+        // 1. hoverFadeMode toggle
+        let hf_fx = model.update(PanelMessage::ToggleHoverFadeMode(true));
+        assert!(model.snapshot.settings.hover_fade_enabled());
+        assert_eq!(
+            hf_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetHoverFadeMode { enabled: true }
+            ))]
+        );
+
+        // 2. idle_purr_enabled toggle
+        let purr_fx = model.update(PanelMessage::ToggleIdlePurr(true));
+        assert!(model.snapshot.settings.idle_purr_enabled);
+        assert_eq!(
+            purr_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetSoundConfig {
+                    sound_enabled: true,
+                    typing_sound_enabled: false,
+                    idle_purr_enabled: true,
+                    sound_muted: false,
+                    sound_volume: 1.0,
+                }
+            ))]
+        );
+
+        // 3. autostart toggle
+        let auto_fx = model.update(PanelMessage::ToggleAutostart(true));
+        assert!(model.snapshot.settings.autostart_enabled());
+        assert_eq!(
+            auto_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetAutostart { enabled: true }
+            ))]
+        );
+
+        // 4. Quick facial expression buttons
+        for expr in PANEL_EXPRESSIONS {
+            let fx = model.update(PanelMessage::SelectExpression(expr));
+            assert_eq!(model.snapshot.active_expression, expr);
+            assert_eq!(
+                fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::SetExpression { expression: expr }
+                ))]
+            );
+        }
+
+        // 5. Visit nickname editor (trims, bounds to 16 chars, ignores blank, preserves typing on snapshot)
+        let _ = model.update(PanelMessage::VisitNickInputChanged("   ".to_string()));
+        assert!(model.update(PanelMessage::SubmitVisitNick).is_empty());
+        assert_eq!(model.visit_nick_input, "小黑");
+
+        let _ = model.update(PanelMessage::VisitNickInputChanged(
+            "  糯米小团子一二三四五六七八九十甲乙丙  ".to_string(),
+        ));
+        let nick_fx = model.update(PanelMessage::SubmitVisitNick);
+        assert_eq!(model.visit_nick_input.chars().count(), 16);
+        assert_eq!(model.snapshot.visit.my_nick, model.visit_nick_input);
+        assert_eq!(
+            nick_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::VisitUpdateNick {
+                    nick: model.visit_nick_input.clone(),
+                }
+            ))]
+        );
+
+        // In-progress nickname edit survives unrelated snapshot pushes, updates when server nick changes
+        let _ = model.update(PanelMessage::VisitNickInputChanged("正在改名".to_string()));
+        let same_nick_snap = model.snapshot.clone();
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(same_nick_snap)));
+        assert_eq!(model.visit_nick_input, "正在改名");
+
+        let mut moderated_snap = model.snapshot.clone();
+        moderated_snap.visit.my_nick = "小黑喵".to_string();
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(moderated_snap)));
+        assert_eq!(model.visit_nick_input, "小黑喵");
+
+        // 6. Companion prop picker across all 6 props
+        for prop in PANEL_COMPANION_PROPS {
+            if model.snapshot.visit.my_prop == prop {
+                continue;
+            }
+            let prop_fx = model.update(PanelMessage::SelectCompanionProp(prop));
+            assert_eq!(model.snapshot.visit.my_prop, prop);
+            assert_eq!(
+                prop_fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::VisitSetProp { prop }
+                ))]
+            );
+        }
+
+        // 7. All 7 GuestDockMode options (Beside, Free, Stack, StackHostTop, CoType, EdgeLeft, EdgeRight)
+        for mode in PANEL_DOCK_MODES {
+            if model.snapshot.visit.dock_mode == mode {
+                continue;
+            }
+            let dock_fx = model.update(PanelMessage::SelectDockMode(mode));
+            assert_eq!(model.snapshot.visit.dock_mode, mode);
+            assert_eq!(
+                dock_fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::VisitSetDockMode { mode }
+                ))]
+            );
+        }
+
+        // 8. Inline-chat discoverability actions for both host pet and visiting guest surface
+        assert_eq!(
+            model.update(PanelMessage::OpenInlineChat { guest: false }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::OpenInlineChat { guest: false }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::OpenInlineChat { guest: true }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::OpenInlineChat { guest: true }
             ))]
         );
     }
