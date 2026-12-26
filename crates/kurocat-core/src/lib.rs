@@ -38,6 +38,6 @@ pub use profile::{
 };
 pub use rig::{
     CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D, BODY_SLICES,
-    CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y,
+    CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y, KEYBOARD_PAW_HOLD_SECS, MOUSE_PAW_HOLD_SECS,
 };
 pub use state::{CompanionProp, GuestDockMode, GuestPetState, PetState};

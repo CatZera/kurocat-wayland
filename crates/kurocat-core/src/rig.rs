@@ -34,23 +34,29 @@ pub const DEEP_SLEEP_STATIC_ONSET_SECS: f32 = 80.0;
 /// Duration of mouse-button click visual/spring pulse in seconds.
 pub const MOUSE_CLICK_PULSE_SECS: f32 = 0.14;
 
+/// Activity linger (seconds) before smoothly tucking a typing paw back to the chest (~0.55s settle).
+pub const KEYBOARD_PAW_HOLD_SECS: f32 = 0.34;
+
+/// Activity linger (seconds) before smoothly tucking the mouse paw back to the chest (~0.75s settle).
+pub const MOUSE_PAW_HOLD_SECS: f32 = 0.52;
+
 /// Duration of shake-to-dizzy spiral eyes in seconds.
 pub const DIZZY_DURATION_SECS: f32 = 3.8;
 
 /// Official KuroCat 11-slice continuous mochi silhouette half-width profile (`(t, half_width)`),
-/// scaled by `0.75` (`315 / 420`) into canonical `315 x 330` design space.
+/// tuned with plush chibi head proportions (`t = 0.12..=0.38`) inside canonical `315 x 330` design space.
 pub const BODY_SLICES: [(f32, f32); 11] = [
-    (0.12, 36.75), // forehead / ear base (49 * 0.75)
-    (0.21, 42.00), // eye line (56 * 0.75)
-    (0.30, 45.00), // chubby cheeks widest (60 * 0.75)
-    (0.38, 39.00), // gentle neck indent, zero seam (52 * 0.75)
-    (0.47, 40.50), // upper chest (54 * 0.75)
-    (0.57, 46.50), // mid chest (62 * 0.75)
-    (0.68, 52.50), // plump belly (70 * 0.75)
-    (0.79, 54.75), // widest soft thighs (73 * 0.75)
-    (0.90, 51.75), // lower thigh curve (69 * 0.75)
-    (0.97, 43.50), // tapers softly inward at base (58 * 0.75)
-    (1.00, 34.50), // cozy bottom rest (46 * 0.75)
+    (0.12, 41.50), // fuller chibi forehead / ear base
+    (0.21, 48.00), // expressive eye line
+    (0.30, 51.50), // chubby cheeks widest
+    (0.38, 43.00), // soft neck indent, zero seam
+    (0.47, 43.80), // upper chest
+    (0.57, 46.80), // mid chest
+    (0.68, 52.50), // plump belly
+    (0.79, 54.75), // widest soft thighs
+    (0.90, 51.75), // lower thigh curve
+    (0.97, 43.50), // tapers softly inward at base
+    (1.00, 34.50), // cozy bottom rest
 ];
 
 /// 240 Hz sub-stepped second-order damped harmonic oscillator (`Spring1D`).
@@ -305,6 +311,12 @@ pub struct CatPose {
     pub expression: PetExpression,
     pub left_paw_strike: f32,
     pub right_paw_strike: f32,
+    #[serde(default)]
+    pub left_paw_reach: f32,
+    #[serde(default)]
+    pub right_paw_reach: f32,
+    #[serde(default)]
+    pub mouse_paw_reach: f32,
     pub mouse_click_impulse: f32,
     pub paws_dangling: f32,
     pub tail_sway: f32,
@@ -346,6 +358,9 @@ impl Default for CatPose {
             expression: PetExpression::Neutral,
             left_paw_strike: 0.0,
             right_paw_strike: 0.0,
+            left_paw_reach: 0.0,
+            right_paw_reach: 0.0,
+            mouse_paw_reach: 0.0,
             mouse_click_impulse: 0.0,
             paws_dangling: 0.0,
             tail_sway: 0.0,
@@ -376,18 +391,18 @@ impl CatPose {
 
         let scruff_clamped = self.scruff_amount.clamp(0.0, 1.0);
         let scruff_swing_x =
-            self.scruff_amount * self.scruff_swing * 22.5 * (tc - 0.14).max(0.0).powf(1.3);
-        let lean_x = (self.spine_lean * 26.0 + self.typing_sway * 14.0) * shear + scruff_swing_x;
+            self.scruff_amount * self.scruff_swing * 13.5 * (tc - 0.14).max(0.0).powf(1.3);
+        let lean_x = (self.spine_lean * 16.0 + self.typing_sway * 8.5) * shear + scruff_swing_x;
 
-        let sway_dip_y = self.typing_sway.abs() * 3.0 * shear;
-        let sleep_sink_y = self.sleep_amount * 12.4 * shear;
-        let squash_dip_y = self.squash * 5.2 * shear;
-        let yawn_lift_y = -(self.yawn_amount * 5.0 + self.tail_yowl_amount * 3.0) * shear;
-        let chin_lift_y = -self.chin_lift * 5.6 * shear;
+        let sway_dip_y = self.typing_sway.abs() * 2.0 * shear;
+        let sleep_sink_y = self.sleep_amount * 9.2 * shear;
+        let squash_dip_y = self.squash * 3.2 * shear;
+        let yawn_lift_y = -(self.yawn_amount * 3.6 + self.tail_yowl_amount * 2.2) * shear;
+        let chin_lift_y = -self.chin_lift * 4.0 * shear;
         // Zero at t = 1.0 when scruff_clamped == 0.0; lifts scruff & elongates dangling torso during drag!
-        let scruff_lift_y = scruff_clamped * (-10.5 + (tc - 0.18) * 12.0);
-        let lean_drop_y = self.spine_lean.abs() * 4.2 * shear;
-        let hunch_y = (self.hunch * 9.5 + self.breath_wave * 1.4) * shear
+        let scruff_lift_y = scruff_clamped * (-7.5 + (tc - 0.18) * 8.5);
+        let lean_drop_y = self.spine_lean.abs() * 2.8 * shear;
+        let hunch_y = (self.hunch * 6.0 + self.breath_wave * 1.0) * shear
             + sway_dip_y
             + sleep_sink_y
             + squash_dip_y
@@ -423,8 +438,8 @@ impl CatPose {
     ) -> MochiSilhouette {
         let scale_r = height.max(1.0) / CANONICAL_CAT_HEIGHT;
         let head_center = self.spine_point_in(0.24, center_x, top_y, height);
-        let squash_torso_w = 1.0 + self.squash * 0.075;
-        let squash_head_w = 1.0 + self.squash * 0.035;
+        let squash_torso_w = 1.0 + self.squash * 0.048;
+        let squash_head_w = 1.0 + self.squash * 0.022;
 
         let mut left_pts = [(center_x, top_y); 11];
         let mut right_pts = [(center_x, top_y); 11];
@@ -463,7 +478,7 @@ impl CatPose {
             }
         }
 
-        let crown_rel_y = self.spine_point_in(0.11, center_x, top_y, height).1 - head_center.1;
+        let crown_rel_y = self.spine_point_in(0.095, center_x, top_y, height).1 - head_center.1;
         let (sin_h, cos_h) = self.head_tilt.sin_cos();
         let crown_pt = (
             head_center.0 - crown_rel_y * sin_h,
@@ -493,7 +508,7 @@ impl CatPose {
             hip.1 + (3.0 + sl * 9.0 + sc * 5.0) * scale_r,
         );
 
-        let sway = self.tail_sway * (1.0 - sl * 0.85);
+        let sway = self.tail_sway * 0.72 * (1.0 - sl * 0.85);
         let recoil = self.tail_recoil;
         let flick = self.tail_flick;
 
@@ -536,7 +551,7 @@ impl CatPose {
 
         // 4. Scruffed dangle (hangs lower & swings with drag pendulum inertia)
         if sc > 0.005 {
-            let sw = self.scruff_swing * 20.0 * scale_r;
+            let sw = self.scruff_swing * 13.5 * scale_r;
             let sc_cp1 = (p0.0 + 18.0 * scale_r + sw * 0.35, p0.1 + 15.0 * scale_r);
             let sc_cp2 = (p0.0 + 26.0 * scale_r + sw * 0.75, p0.1 + 28.0 * scale_r);
             let sc_end = (p0.0 + 18.0 * scale_r + sw, p0.1 + 36.0 * scale_r);
@@ -552,6 +567,29 @@ impl CatPose {
 #[inline]
 fn lerp_pt(a: (f32, f32), b: (f32, f32), t: f32) -> (f32, f32) {
     (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+fn default_paw_reach_spring() -> Spring1D {
+    Spring1D::new(0.0, 3.2, 0.90)
+}
+
+fn step_paw_reach_spring(spring: &mut Spring1D, active: bool, is_dragging: bool, dt: f32) {
+    if active {
+        spring.hz = 5.4;
+        spring.damping = 0.88;
+        spring.step(1.0, dt);
+    } else if is_dragging {
+        spring.hz = 2.0;
+        spring.damping = 0.90;
+        spring.step(0.0, dt);
+    } else {
+        spring.hz = 2.8;
+        spring.damping = 0.92;
+        spring.step(0.0, dt);
+    }
+    if !active && spring.is_settled(0.0, 0.003, 0.02) {
+        spring.set(0.0);
+    }
 }
 
 /// Pure, deterministic, zero-wall-clock animation solver producing [`CatPose`] (ADR 0008).
@@ -580,12 +618,30 @@ pub struct CatRig {
     // Normalized cursor target ([0..1, 0..1])
     pub cursor_target: [f32; 2],
 
-    // Typing / mouse activity & ear twitches
+    // Typing / mouse activity, smooth paw reach & ear twitches
     pub typing_energy: f32,
     pub typing_sway: f32,
     pub left_paw_timer_secs: f32,
     pub right_paw_timer_secs: f32,
     pub mouse_click_timer_secs: f32,
+    #[serde(default = "default_paw_reach_spring")]
+    pub left_paw_reach: Spring1D,
+    #[serde(default = "default_paw_reach_spring")]
+    pub right_paw_reach: Spring1D,
+    #[serde(default = "default_paw_reach_spring")]
+    pub mouse_paw_reach: Spring1D,
+    #[serde(default)]
+    pub left_paw_hold_secs: f32,
+    #[serde(default)]
+    pub right_paw_hold_secs: f32,
+    #[serde(default)]
+    pub mouse_paw_hold_secs: f32,
+    #[serde(default)]
+    left_key_held: bool,
+    #[serde(default)]
+    right_key_held: bool,
+    #[serde(default)]
+    mouse_button_held: bool,
     pub ear_twitch_left: f32,
     pub ear_twitch_right: f32,
 
@@ -636,15 +692,15 @@ impl CatRig {
         Self {
             eye_x: Spring1D::new(0.0, 9.5, 0.96),
             eye_y: Spring1D::new(0.0, 9.5, 0.96),
-            ear_perk: Spring1D::new(0.0, 5.2, 0.36),
-            head_tilt: Spring1D::new(0.0, 2.6, 0.62),
-            face_turn: Spring1D::new(0.0, 2.9, 0.74),
-            spine_lean: Spring1D::new(0.0, 1.9, 0.72),
-            hunch: Spring1D::new(0.0, 2.0, 0.68),
-            squash: Spring1D::new(0.0, 2.6, 0.54),
-            scruff: Spring1D::new(0.0, 5.0, 0.72),
-            scruff_swing: Spring1D::new(0.0, 2.9, 0.24),
-            tail_recoil: Spring1D::new(0.0, 7.6, 0.42),
+            ear_perk: Spring1D::new(0.0, 5.0, 0.52),
+            head_tilt: Spring1D::new(0.0, 2.6, 0.68),
+            face_turn: Spring1D::new(0.0, 2.9, 0.78),
+            spine_lean: Spring1D::new(0.0, 1.9, 0.78),
+            hunch: Spring1D::new(0.0, 2.0, 0.74),
+            squash: Spring1D::new(0.0, 2.6, 0.62),
+            scruff: Spring1D::new(0.0, 2.0, 0.90),
+            scruff_swing: Spring1D::new(0.0, 2.7, 0.42),
+            tail_recoil: Spring1D::new(0.0, 6.2, 0.46),
 
             elapsed_secs: 0.0,
             idle_secs: 0.0,
@@ -659,6 +715,15 @@ impl CatRig {
             left_paw_timer_secs: 0.0,
             right_paw_timer_secs: 0.0,
             mouse_click_timer_secs: 0.0,
+            left_paw_reach: default_paw_reach_spring(),
+            right_paw_reach: default_paw_reach_spring(),
+            mouse_paw_reach: default_paw_reach_spring(),
+            left_paw_hold_secs: 0.0,
+            right_paw_hold_secs: 0.0,
+            mouse_paw_hold_secs: 0.0,
+            left_key_held: false,
+            right_key_held: false,
+            mouse_button_held: false,
             ear_twitch_left: 0.0,
             ear_twitch_right: 0.0,
 
@@ -733,12 +798,54 @@ impl CatRig {
             && self.scruff.is_settled(0.0, 0.02, 0.08)
             && self.scruff_swing.is_settled(0.0, 0.03, 0.10)
             && self.tail_recoil.is_settled(0.0, 0.02, 0.10)
+            && self.left_paw_reach.is_settled(0.0, 0.015, 0.08)
+            && self.right_paw_reach.is_settled(0.0, 0.015, 0.08)
+            && self.mouse_paw_reach.is_settled(0.0, 0.015, 0.08)
     }
 
     /// Synchronize `paused` flag so resting spring targets immediately reflect pause/unpause.
     #[inline]
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        if paused {
+            self.left_key_held = false;
+            self.right_key_held = false;
+            self.mouse_button_held = false;
+            self.left_paw_hold_secs = 0.0;
+            self.right_paw_hold_secs = 0.0;
+            self.mouse_paw_hold_secs = 0.0;
+        }
+    }
+
+    /// Update whether at least one key assigned to `paw` is currently held down.
+    #[inline]
+    pub fn set_key_held(&mut self, paw: PawSide, held: bool) {
+        match paw {
+            PawSide::Left => {
+                self.left_key_held = held;
+                if held && !self.paused && !self.is_dragging {
+                    self.wake_from_idle();
+                    self.left_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+                }
+            }
+            PawSide::Right => {
+                self.right_key_held = held;
+                if held && !self.paused && !self.is_dragging {
+                    self.wake_from_idle();
+                    self.right_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+                }
+            }
+        }
+    }
+
+    /// Update whether at least one global mouse/trackpad button is currently held down.
+    #[inline]
+    pub fn set_mouse_button_held(&mut self, held: bool) {
+        self.mouse_button_held = held;
+        if held && !self.paused && !self.is_dragging {
+            self.wake_from_idle();
+            self.mouse_paw_hold_secs = MOUSE_PAW_HOLD_SECS;
+        }
     }
 
     fn desired_resting_targets(&self) -> (f32, f32, f32, f32) {
@@ -759,6 +866,12 @@ impl CatRig {
             || self.left_paw_timer_secs > 0.0
             || self.right_paw_timer_secs > 0.0
             || self.mouse_click_timer_secs > 0.0
+            || self.left_paw_hold_secs > 0.0
+            || self.right_paw_hold_secs > 0.0
+            || self.mouse_paw_hold_secs > 0.0
+            || self.left_key_held
+            || self.right_key_held
+            || self.mouse_button_held
             || self.boop_timer_secs > 0.0
             || self.chin_timer_secs > 0.0
             || self.tail_yowl_timer_secs > 0.0
@@ -787,18 +900,31 @@ impl CatRig {
         let side_sign = match paw {
             PawSide::Left => {
                 self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                if !self.is_dragging {
+                    self.left_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+                    self.left_paw_reach.x = self.left_paw_reach.x.max(0.42);
+                    self.left_paw_reach.v = self.left_paw_reach.v.max(10.0);
+                    if !self.mouse_button_held {
+                        self.mouse_paw_hold_secs = 0.0;
+                    }
+                }
                 -1.0
             }
             PawSide::Right => {
                 self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                if !self.is_dragging {
+                    self.right_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+                    self.right_paw_reach.x = self.right_paw_reach.x.max(0.42);
+                    self.right_paw_reach.v = self.right_paw_reach.v.max(10.0);
+                }
                 1.0
             }
         };
-        self.typing_energy = (self.typing_energy + 0.35).min(1.0);
-        self.typing_sway = (self.typing_sway * 0.35 + side_sign * 0.55).clamp(-1.0, 1.0);
-        self.squash.kick(4.8);
-        self.hunch.kick(2.4);
-        self.head_tilt.kick(side_sign * 0.9);
+        self.typing_energy = (self.typing_energy + 0.32).min(1.0);
+        self.typing_sway = (self.typing_sway * 0.35 + side_sign * 0.45).clamp(-1.0, 1.0);
+        self.squash.kick(3.4);
+        self.hunch.kick(1.7);
+        self.head_tilt.kick(side_sign * 0.62);
         if paw == PawSide::Left {
             self.ear_twitch_left = 1.0;
         } else {
@@ -810,8 +936,16 @@ impl CatRig {
     pub fn on_mouse_click(&mut self) {
         self.wake_from_idle();
         self.mouse_click_timer_secs = MOUSE_CLICK_PULSE_SECS;
-        self.squash.kick(3.4);
-        self.ear_perk.kick(2.6);
+        if !self.is_dragging {
+            self.mouse_paw_hold_secs = MOUSE_PAW_HOLD_SECS;
+            self.mouse_paw_reach.x = self.mouse_paw_reach.x.max(0.46);
+            self.mouse_paw_reach.v = self.mouse_paw_reach.v.max(10.0);
+            if !self.left_key_held {
+                self.left_paw_hold_secs = 0.0;
+            }
+        }
+        self.squash.kick(2.4);
+        self.ear_perk.kick(1.9);
         if self.next_rand_bit() {
             self.ear_twitch_left = 0.85;
         } else {
@@ -833,6 +967,12 @@ impl CatRig {
         };
         let delta = (cx - self.cursor_target[0]).hypot(cy - self.cursor_target[1]);
         self.cursor_target = [cx, cy];
+        if delta > 0.002 && !self.is_dragging && !self.paused {
+            self.mouse_paw_hold_secs = MOUSE_PAW_HOLD_SECS;
+            if !self.left_key_held {
+                self.left_paw_hold_secs = 0.0;
+            }
+        }
         if delta > 0.015 {
             self.wake_from_idle();
         }
@@ -851,36 +991,36 @@ impl CatRig {
             ClickTarget::Nose => {
                 // Nose boop sneeze: cross-eyed recoil -> > < sneeze pop!
                 self.boop_timer_secs = CLICK_REACTION_DURATION_SECS;
-                self.squash.kick(5.2);
-                self.head_tilt.kick(1.6);
-                self.ear_perk.kick(-4.2);
+                self.squash.kick(3.6);
+                self.head_tilt.kick(1.1);
+                self.ear_perk.kick(-3.0);
             }
             ClickTarget::Chin => {
                 // Chin scratch: blissful chin lift, happy eyes, floating hearts!
                 self.chin_timer_secs = 1.15;
-                self.head_tilt.kick(-1.1);
-                self.ear_perk.kick(3.2);
-                self.squash.kick(-1.8);
+                self.head_tilt.kick(-0.78);
+                self.ear_perk.kick(2.2);
+                self.squash.kick(-1.25);
             }
             ClickTarget::Tail => {
                 // Tail poke yowl: startled tail whip recoil, airplane ears, open yowl mouth!
                 self.tail_yowl_timer_secs = CLICK_REACTION_DURATION_SECS;
                 let dir = if self.next_rand_bit() { 1.0 } else { -1.0 };
-                self.tail_recoil.kick(dir * 32.0);
-                self.ear_perk.kick(-7.5);
-                self.squash.kick(-4.2);
+                self.tail_recoil.kick(dir * 23.5);
+                self.ear_perk.kick(-5.2);
+                self.squash.kick(-3.0);
             }
             ClickTarget::Head => {
                 // Head pet: happy squint, cozy head lean, warm purr bounce!
                 self.head_pet_timer_secs = 1.05;
                 let dir = if self.next_rand_bit() { 1.0 } else { -1.0 };
-                self.head_tilt.kick(dir * 1.8);
-                self.squash.kick(3.6);
-                self.ear_perk.kick(2.4);
+                self.head_tilt.kick(dir * 1.25);
+                self.squash.kick(2.5);
+                self.ear_perk.kick(1.7);
             }
             ClickTarget::Body => {
                 // Body tap: soft mochi bounce + playful ear twitch!
-                self.squash.kick(6.5);
+                self.squash.kick(4.6);
                 if self.next_rand_bit() {
                     self.ear_twitch_left = 1.0;
                 } else {
@@ -898,13 +1038,15 @@ impl CatRig {
         self.wake_from_idle();
         self.sleep_amount = 0.0;
         self.tail_yowl_timer_secs = 0.0;
+        self.left_paw_hold_secs = 0.0;
+        self.right_paw_hold_secs = 0.0;
+        self.mouse_paw_hold_secs = 0.0;
         if !was_dragging {
             self.shake_x.reset();
             self.shake_y.reset();
             self.shake_last_at_secs = -1000.0;
-            self.scruff.kick(2.6);
             let sign = if self.next_rand_bit() { 1.0 } else { -1.0 };
-            self.scruff_swing.kick(sign * 1.9);
+            self.scruff_swing.kick(sign * 0.85);
         }
     }
 
@@ -926,7 +1068,7 @@ impl CatRig {
         };
 
         self.scruff_drag_vel_x = self.scruff_drag_vel_x * 0.40 + vx * 0.60;
-        self.scruff_swing.kick(-vx * 2.1);
+        self.scruff_swing.kick(-vx * 1.45);
 
         if self.elapsed_secs - self.shake_last_at_secs > 0.70 {
             self.shake_x.reset();
@@ -951,8 +1093,8 @@ impl CatRig {
         self.wake_from_idle();
         if was_dragging && self.scruff.x > 0.22 {
             // Plump landing bounce!
-            self.squash.kick(9.6);
-            self.ear_perk.kick(3.5);
+            self.squash.kick(7.2);
+            self.ear_perk.kick(2.4);
             if self.dizzy_timer_secs > 0.0 {
                 self.dizzy_timer_secs = self.dizzy_timer_secs.max(2.6);
             }
@@ -982,6 +1124,57 @@ impl CatRig {
         decay_timer(&mut self.tail_yowl_timer_secs, dt);
         decay_timer(&mut self.head_pet_timer_secs, dt);
         decay_timer(&mut self.dizzy_timer_secs, dt);
+
+        if paused || self.is_dragging {
+            self.left_paw_hold_secs = 0.0;
+            self.right_paw_hold_secs = 0.0;
+            self.mouse_paw_hold_secs = 0.0;
+        } else {
+            if self.left_key_held || self.right_key_held || self.mouse_button_held {
+                self.wake_from_idle();
+            }
+            if self.left_key_held {
+                self.left_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+            } else {
+                decay_timer(&mut self.left_paw_hold_secs, dt);
+            }
+            if self.right_key_held {
+                self.right_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+            } else {
+                decay_timer(&mut self.right_paw_hold_secs, dt);
+            }
+            if self.mouse_button_held {
+                self.mouse_paw_hold_secs = MOUSE_PAW_HOLD_SECS;
+            } else {
+                decay_timer(&mut self.mouse_paw_hold_secs, dt);
+            }
+        }
+
+        let want_left_reach =
+            !paused && !self.is_dragging && (self.left_key_held || self.left_paw_hold_secs > 0.0);
+        let want_right_reach =
+            !paused && !self.is_dragging && (self.right_key_held || self.right_paw_hold_secs > 0.0);
+        let want_mouse_reach = !paused
+            && !self.is_dragging
+            && (self.mouse_button_held || self.mouse_paw_hold_secs > 0.0);
+        step_paw_reach_spring(
+            &mut self.left_paw_reach,
+            want_left_reach,
+            self.is_dragging,
+            dt,
+        );
+        step_paw_reach_spring(
+            &mut self.right_paw_reach,
+            want_right_reach,
+            self.is_dragging,
+            dt,
+        );
+        step_paw_reach_spring(
+            &mut self.mouse_paw_reach,
+            want_mouse_reach,
+            self.is_dragging,
+            dt,
+        );
 
         self.typing_energy *= (-3.2 * dt).exp();
         if self.typing_energy < 0.005 {
@@ -1120,14 +1313,14 @@ impl CatRig {
             match f.kind {
                 IdleFidgetKind::SlowBlink => {}
                 IdleFidgetKind::HeadTilt => {
-                    fidget_tilt = f.side * 0.22 * bell;
-                    fidget_perk = 0.34 * bell;
+                    fidget_tilt = f.side * 0.155 * bell;
+                    fidget_perk = 0.24 * bell;
                 }
                 IdleFidgetKind::EarFlick => {
-                    fidget_perk = 0.22 * bell;
+                    fidget_perk = 0.16 * bell;
                 }
                 IdleFidgetKind::Yawn => {
-                    fidget_perk = -0.26 * bell;
+                    fidget_perk = -0.18 * bell;
                 }
             }
         }
@@ -1163,13 +1356,13 @@ impl CatRig {
         self.last_ear_perk_target = desired_perk;
         self.ear_perk.step(desired_perk, dt);
 
-        let scruff_tilt = -scruff_clamped * self.scruff_swing.x * 0.16;
+        let scruff_tilt = -scruff_clamped * self.scruff_swing.x * 0.11;
         let dizzy_sway = if self.dizzy_amount > 0.01 {
-            self.dizzy_wobble_phase.sin() * 0.20 * self.dizzy_amount
+            self.dizzy_wobble_phase.sin() * 0.14 * self.dizzy_amount
         } else {
             0.0
         };
-        let desired_tilt = raw_gx * 0.08 * calm + fidget_tilt + scruff_tilt + dizzy_sway;
+        let desired_tilt = raw_gx * 0.056 * calm + fidget_tilt + scruff_tilt + dizzy_sway;
         self.last_head_tilt_target = desired_tilt;
         self.head_tilt.step(desired_tilt, dt);
 
@@ -1204,7 +1397,7 @@ impl CatRig {
             (self.breath_phase * TAU).sin() * (1.0 + self.sleep_amount * 0.55)
         };
         let belly_swell =
-            1.0 + 0.020 * breath_wave + 0.082 * self.sleep_amount - 0.14 * scruff_clamped;
+            1.0 + 0.014 * breath_wave + 0.064 * self.sleep_amount - 0.10 * scruff_clamped;
 
         let mut slow_blink_close = 0.0_f32;
         let mut yawn_amount = 0.0_f32;
@@ -1227,10 +1420,10 @@ impl CatRig {
                     } else {
                         r_flick = flick;
                     }
-                    tail_flick = f.side * (u * TAU).sin() * 0.55;
+                    tail_flick = f.side * (u * TAU).sin() * 0.38;
                 }
                 IdleFidgetKind::HeadTilt => {
-                    tail_flick = f.side * (u * TAU).sin() * 0.75;
+                    tail_flick = f.side * (u * TAU).sin() * 0.52;
                 }
             }
         }
@@ -1258,7 +1451,7 @@ impl CatRig {
             && self.dizzy_timer_secs < 0.42
         {
             let rem_u = self.dizzy_timer_secs / 0.42;
-            ((1.0 - rem_u) * PI * 6.0).sin() * 0.22 * rem_u
+            ((1.0 - rem_u) * PI * 6.0).sin() * 0.15 * rem_u
         } else {
             0.0
         };
@@ -1306,8 +1499,11 @@ impl CatRig {
             expression: base_expression,
             left_paw_strike,
             right_paw_strike,
+            left_paw_reach: self.left_paw_reach.x.clamp(0.0, 1.0),
+            right_paw_reach: self.right_paw_reach.x.clamp(0.0, 1.0),
+            mouse_paw_reach: self.mouse_paw_reach.x.clamp(0.0, 1.0),
             mouse_click_impulse,
-            paws_dangling: ((scruff_clamped - 0.12) / 0.55).clamp(0.0, 1.0),
+            paws_dangling: scruff_clamped * scruff_clamped * (3.0 - 2.0 * scruff_clamped),
             tail_sway,
             tail_recoil: self.tail_recoil.x.clamp(-2.2, 2.2),
             tail_flick,
@@ -1646,6 +1842,152 @@ mod tests {
             sleepy_rig.pose(PetExpression::Sleepy).sleep_amount > 0.95,
             "explicit Sleepy expression should enter sleep loaf, got {}",
             sleepy_rig.pose(PetExpression::Sleepy).sleep_amount
+        );
+    }
+
+    #[test]
+    fn chibi_head_proportions_and_gentler_motion_amplitudes_stay_plush_and_bounded() {
+        let rest = CatPose::default();
+        let sil = rest.silhouette_slices_in(164.0, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT, 1.0);
+
+        let forehead_w = sil.right_pts[0].0 - sil.left_pts[0].0;
+        let eye_line_w = sil.right_pts[1].0 - sil.left_pts[1].0;
+        let cheek_w = sil.right_pts[2].0 - sil.left_pts[2].0;
+        let neck_w = sil.right_pts[3].0 - sil.left_pts[3].0;
+        let thigh_w = sil.right_pts[7].0 - sil.left_pts[7].0;
+
+        assert!(
+            (81.0..=86.0).contains(&forehead_w),
+            "expected fuller chibi forehead width in 81..=86, got {forehead_w}"
+        );
+        assert!(
+            (94.0..=99.0).contains(&eye_line_w),
+            "expected chibi eye-line width in 94..=99, got {eye_line_w}"
+        );
+        assert!(
+            (101.0..=106.0).contains(&cheek_w),
+            "expected plush chibi cheek width in 101..=106, got {cheek_w}"
+        );
+        assert!(
+            cheek_w >= thigh_w * 0.92,
+            "expected chibi head cheeks ({cheek_w}) >= 92% of thigh width ({thigh_w})"
+        );
+        assert!(
+            (cheek_w - neck_w) >= 15.0,
+            "expected clear round cheek-to-neck chibi contour indent (>= 15px total), got {}",
+            cheek_w - neck_w
+        );
+        // Smooth monotonic chest-to-thigh curve without double neck pinch
+        for idx in 3..7 {
+            let w_cur = sil.right_pts[idx].0 - sil.left_pts[idx].0;
+            let w_next = sil.right_pts[idx + 1].0 - sil.left_pts[idx + 1].0;
+            assert!(
+                w_next > w_cur,
+                "expected smooth outward taper from slice {idx} ({w_cur}) to {} ({w_next})",
+                idx + 1
+            );
+        }
+
+        // Full rightward gaze lean stays visible yet gentle (3.5..=6.2 px at head center)
+        let mut rig = CatRig::new();
+        rig.set_cursor_target(1.0, 0.5);
+        for _ in 0..30 {
+            rig.tick(1.0 / 30.0, false, PetExpression::Neutral);
+        }
+        let leaned = rig.pose(PetExpression::Neutral);
+        let head_rest = rest.spine_point_in(0.24, 164.0, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
+        let head_lean =
+            leaned.spine_point_in(0.24, 164.0, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
+        let lean_dx = head_lean.0 - head_rest.0;
+        assert!(
+            (3.5..=6.2).contains(&lean_dx),
+            "expected gentle refined head lean in 3.5..=6.2 px, got {lean_dx}"
+        );
+
+        // Single keystroke sway + squash stays cozy and non-exaggerated
+        let mut type_rig = CatRig::new();
+        type_rig.on_key_down(PawSide::Left);
+        type_rig.tick(0.04, false, PetExpression::Neutral);
+        let typed = type_rig.pose(PetExpression::Neutral);
+        let head_typed =
+            typed.spine_point_in(0.24, 164.0, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
+        assert!(
+            (head_typed.0 - head_rest.0).abs() <= 5.2,
+            "expected refined typing head sway <= 5.2 px, got {}",
+            (head_typed.0 - head_rest.0).abs()
+        );
+        let typed_sil =
+            typed.silhouette_slices_in(164.0, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT, 1.0);
+        let typed_thigh_w = typed_sil.right_pts[7].0 - typed_sil.left_pts[7].0;
+        assert!(
+            typed_thigh_w > thigh_w && typed_thigh_w <= thigh_w * 1.022,
+            "expected subtle mochi squash swell (<= 2.2%), rest={thigh_w}, typed={typed_thigh_w}"
+        );
+    }
+
+    #[test]
+    fn scruff_drag_and_release_glide_paws_smoothly_without_snapping() {
+        let mut rig = CatRig::new();
+        rig.on_drag_start();
+
+        // First 0.08s of drag: unhurried ease-in (no sudden snap!)
+        rig.tick(0.08, false, PetExpression::Neutral);
+        let early_lift = rig.pose(PetExpression::Neutral);
+        assert!(
+            early_lift.paws_dangling > 0.01 && early_lift.paws_dangling < 0.25,
+            "expected non-snappy drag start paw glide (< 0.25 at 0.08s), got {}",
+            early_lift.paws_dangling
+        );
+        assert!(
+            early_lift.scruff_amount < 0.35,
+            "expected smooth scruff lift (< 0.35 at 0.08s), got {}",
+            early_lift.scruff_amount
+        );
+
+        // Mid-glide at 0.20s
+        rig.tick(0.12, false, PetExpression::Neutral);
+        let mid_lift = rig.pose(PetExpression::Neutral);
+        assert!(
+            (0.35..=0.88).contains(&mid_lift.paws_dangling),
+            "expected mid-glide paws_dangling in 0.35..=0.88 at 0.20s, got {}",
+            mid_lift.paws_dangling
+        );
+
+        // Full settle by 0.55s
+        rig.tick(0.35, false, PetExpression::Neutral);
+        let settled_lift = rig.pose(PetExpression::Neutral);
+        assert!(
+            settled_lift.paws_dangling > 0.96 && settled_lift.scruff_amount > 0.96,
+            "expected full dangle settle by 0.55s, got paws_dangling={}, scruff={}",
+            settled_lift.paws_dangling,
+            settled_lift.scruff_amount
+        );
+
+        // Release drag: unhurried ease-out over first 0.08s, mid-glide at 0.20s, full settle by 0.55s
+        rig.on_drag_end();
+        rig.tick(0.08, false, PetExpression::Neutral);
+        let early_drop = rig.pose(PetExpression::Neutral);
+        assert!(
+            early_drop.paws_dangling > 0.72 && early_drop.paws_dangling < 0.99,
+            "expected non-snappy drag release (> 0.72 at 0.08s), got {}",
+            early_drop.paws_dangling
+        );
+
+        rig.tick(0.12, false, PetExpression::Neutral);
+        let mid_drop = rig.pose(PetExpression::Neutral);
+        assert!(
+            (0.12..=0.65).contains(&mid_drop.paws_dangling),
+            "expected mid-return paws_dangling in 0.12..=0.65 at 0.20s, got {}",
+            mid_drop.paws_dangling
+        );
+
+        rig.tick(0.35, false, PetExpression::Neutral);
+        let settled_drop = rig.pose(PetExpression::Neutral);
+        assert!(
+            settled_drop.paws_dangling < 0.03 && settled_drop.scruff_amount < 0.05,
+            "expected smooth return settle by 0.55s, got paws_dangling={}, scruff={}",
+            settled_drop.paws_dangling,
+            settled_drop.scruff_amount
         );
     }
 }

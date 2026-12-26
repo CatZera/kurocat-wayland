@@ -179,6 +179,7 @@ impl EarGeom {
 #[derive(Debug, Clone)]
 struct SceneLayout {
     cat_cx: f32,
+    width_scale: f32,
     pose: CatPose,
     palette: BreedPalette,
     collar_color: CollarColor,
@@ -300,14 +301,14 @@ impl SceneLayout {
         let head_center =
             pose.spine_point_in(0.24, cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
 
-        let parallax_x = pose.face_turn_x * 6.4;
-        let parallax_y = pose.face_turn_y * 2.8 - pose.chin_lift * 4.5;
+        let parallax_x = pose.face_turn_x * 7.2;
+        let parallax_y = pose.face_turn_y * 3.0 - pose.chin_lift * 4.5;
         let parallax = (parallax_x, parallax_y);
 
-        let nose_center = pose.rotate_around_head(head_center, parallax_x, 12.0 + parallax_y);
+        let nose_center = pose.rotate_around_head(head_center, parallax_x, 12.2 + parallax_y);
         let chin_center =
-            pose.rotate_around_head(head_center, parallax_x * 0.72, 30.5 + parallax_y * 0.6);
-        let head_zone_center = pose.rotate_around_head(head_center, 0.0, -11.0);
+            pose.rotate_around_head(head_center, parallax_x * 0.72, 31.0 + parallax_y * 0.6);
+        let head_zone_center = pose.rotate_around_head(head_center, 0.0, -11.5);
 
         let ears = [
             compute_ear_geom(&pose, head_center, -1.0, width_scale),
@@ -315,22 +316,29 @@ impl SceneLayout {
         ];
 
         let sc = pose.scruff_amount.clamp(0.0, 1.0);
-        let foot_drop = sc * 9.0;
-        let foot_sway = sc * pose.scruff_swing * 10.5;
+        let foot_drop = sc * 6.5;
+        let foot_sway = sc * pose.scruff_swing * 7.0;
         let hind_paws = [
             (base_pt.0 - 34.0 + foot_sway, base_pt.1 - 5.0 + foot_drop),
             (base_pt.0 + 34.0 + foot_sway, base_pt.1 - 5.0 + foot_drop),
         ];
 
-        let shoulder_sp =
-            pose.spine_point_in(0.56, cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
-        let left_shoulder = (shoulder_sp.0 - 30.5, shoulder_sp.1);
-        let right_shoulder = (shoulder_sp.0 + 30.5, shoulder_sp.1);
+        let sh_l_contour = (
+            left_pts[4].0 + (left_pts[5].0 - left_pts[4].0) * 0.65,
+            left_pts[4].1 + (left_pts[5].1 - left_pts[4].1) * 0.65,
+        );
+        let sh_r_contour = (
+            right_pts[4].0 + (right_pts[5].0 - right_pts[4].0) * 0.65,
+            right_pts[4].1 + (right_pts[5].1 - right_pts[4].1) * 0.65,
+        );
+        let left_shoulder = (sh_l_contour.0 + 13.5, sh_l_contour.1);
+        let right_shoulder = (sh_r_contour.0 - 13.5, sh_r_contour.1);
 
         let tail_bezier = pose.tail_bezier_in(cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
 
         Self {
             cat_cx,
+            width_scale,
             pose,
             palette,
             collar_color,
@@ -365,6 +373,15 @@ impl SceneLayout {
         self.pose.rotate_around_head(self.head_center, lx, ly)
     }
 
+    /// Cozy resting forepaw anchor folded neatly against the lower chest (well above keyboard/mouse).
+    #[inline]
+    fn tucked_chest_paw(&self, side_sign: f32) -> (f32, f32) {
+        let chest_fold =
+            self.pose
+                .spine_point_in(0.74, self.cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
+        (chest_fold.0 + side_sign * 16.5, chest_fold.1)
+    }
+
     /// Adaptively apply loaf tuck or scruff dangle to a desk/prop forepaw target.
     fn adjust_paw_for_pose(&self, raw_target: (f32, f32), side_sign: f32) -> (f32, f32) {
         let mut target = raw_target;
@@ -390,8 +407,8 @@ impl SceneLayout {
             );
             let sw = self.pose.scruff_swing.clamp(-1.8, 1.8);
             let dangle_pt = (
-                chest.0 + side_sign * 19.5 + sw * 13.0,
-                chest.1 + 25.0 - side_sign * sw * 2.4,
+                chest.0 + side_sign * 18.5 + sw * 8.5,
+                chest.1 + 19.0 - side_sign * sw * 1.8,
             );
             target = (
                 target.0 + (dangle_pt.0 - target.0) * dg,
@@ -425,8 +442,8 @@ fn compute_ear_geom(
     };
     let twitch_ang = side_sign * (twitch * PI).sin() * 0.24;
 
-    let bo_local = (side_sign * 41.0 * asym + ear_px, -9.5);
-    let bi_local = (side_sign * 11.0 * asym + ear_px, -27.5);
+    let bo_local = (side_sign * 46.2 * asym + ear_px, -10.0);
+    let bi_local = (side_sign * 12.5 * asym + ear_px, -29.0);
     let pivot = (
         (bo_local.0 + bi_local.0) * 0.5,
         (bo_local.1 + bi_local.1) * 0.5,
@@ -440,16 +457,16 @@ fn compute_ear_geom(
     };
 
     let tip_raw = (
-        side_sign * (33.5 * asym + airplane_spread) + ear_px,
-        -49.0 - perk_lift + airplane_drop,
+        side_sign * (38.2 * asym + airplane_spread) + ear_px,
+        -53.2 - perk_lift + airplane_drop,
     );
     let tip_local = rot_twitch(tip_raw);
 
-    let io_local = (side_sign * 35.8 * asym + ear_px, -14.5);
-    let ib_local = (side_sign * 17.5 * asym + ear_px, -25.5);
+    let io_local = (side_sign * 40.4 * asym + ear_px, -15.2);
+    let ib_local = (side_sign * 19.5 * asym + ear_px, -27.0);
     let it_local = rot_twitch((
-        side_sign * (31.8 * asym + airplane_spread * 0.85) + ear_px,
-        -40.8 - perk_lift * 0.85 + airplane_drop * 0.85,
+        side_sign * (36.2 * asym + airplane_spread * 0.85) + ear_px,
+        -44.4 - perk_lift * 0.85 + airplane_drop * 0.85,
     ));
 
     EarGeom {
@@ -579,8 +596,8 @@ fn hit_test_layout(
     if point_in_rotated_ellipse(
         (dx, dy),
         layout.nose_center,
-        15.0,
-        11.8,
+        15.8,
+        12.2,
         layout.pose.head_tilt,
     ) {
         return HitZone::Nose;
@@ -590,8 +607,8 @@ fn hit_test_layout(
     if point_in_rotated_ellipse(
         (dx, dy),
         layout.chin_center,
-        22.5,
-        10.5,
+        24.5,
+        11.0,
         layout.pose.head_tilt,
     ) {
         return HitZone::Chin;
@@ -648,8 +665,8 @@ fn point_in_cat_head(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
     if point_in_rotated_ellipse(
         (dx, dy),
         layout.head_zone_center,
-        44.5,
-        26.5,
+        50.5 * layout.width_scale,
+        29.5,
         layout.pose.head_tilt,
     ) {
         return true;
@@ -657,8 +674,8 @@ fn point_in_cat_head(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
     point_in_rotated_ellipse(
         (dx, dy),
         layout.head_center,
-        45.5,
-        33.5,
+        52.5 * layout.width_scale,
+        36.0,
         layout.pose.head_tilt,
     )
 }
@@ -698,11 +715,8 @@ fn point_in_main_forelimbs(main: &MainPetScene, layout: &SceneLayout, dx: f32, d
         (layout.keyboard_rect, layout.mouse_pad_rect)
     {
         let ptr = compute_pointer_anchor(mp_rect, main.trackpad_enabled, main.pet.cursor_position);
-        let (rl, _, rr, _) = compute_main_forepaw_targets(kb_rect, ptr, &main.pet);
-        (
-            layout.adjust_paw_for_pose(rl, -1.0),
-            layout.adjust_paw_for_pose(rr, 1.0),
-        )
+        let (l_pt, _, r_pt, _) = compute_main_forepaw_targets(layout, kb_rect, ptr, &main.pet);
+        (l_pt, r_pt)
     } else {
         let (l_pt, _, r_pt, _) = compute_pure_main_forepaws(layout);
         (l_pt, r_pt)
@@ -712,20 +726,104 @@ fn point_in_main_forelimbs(main: &MainPetScene, layout: &SceneLayout, dx: f32, d
         || dist_sq_to_segment((dx, dy), layout.right_shoulder, right_paw) <= 11.5 * 11.5
 }
 
+fn compute_guest_forepaws(
+    layout: &SceneLayout,
+    guest: &GuestPetState,
+) -> ((f32, f32), f32, (f32, f32), f32) {
+    let cx = layout.cat_cx;
+    match guest.prop {
+        CompanionProp::Pure => {
+            let tucked_l = layout.tucked_chest_paw(-1.0);
+            let tucked_r = layout.tucked_chest_paw(1.0);
+            let pure_alpha = guest.pure_tap_alpha();
+            let reach = (pure_alpha * PI * 0.5).sin();
+            let (raw_l, l_pulse, raw_r, r_pulse) = if pure_alpha > 0.0 {
+                match guest.pure_paw_side {
+                    PawSide::Left => (
+                        (tucked_l.0 - 2.5 * reach, tucked_l.1 + 20.0 * reach),
+                        pure_alpha,
+                        tucked_r,
+                        0.0,
+                    ),
+                    PawSide::Right => (
+                        tucked_l,
+                        0.0,
+                        (tucked_r.0 + 2.5 * reach, tucked_r.1 + 20.0 * reach),
+                        pure_alpha,
+                    ),
+                }
+            } else {
+                (tucked_l, 0.0, tucked_r, 0.0)
+            };
+            (
+                layout.adjust_paw_for_pose(raw_l, -1.0),
+                l_pulse,
+                layout.adjust_paw_for_pose(raw_r, 1.0),
+                r_pulse,
+            )
+        }
+        CompanionProp::Keyboard => {
+            let kb_rect = layout
+                .keyboard_rect
+                .unwrap_or(DesignRect::new(75.5, 222.0, 164.0, 54.0));
+            let badge_alpha = if guest.show_guest_typing {
+                guest.typing_badge_alpha()
+            } else {
+                0.0
+            };
+            let reach = badge_alpha * badge_alpha * (3.0 - 2.0 * badge_alpha);
+            let bob = if badge_alpha > 0.0 {
+                (guest.typing_badge_timer_secs * 18.0).sin() * 2.6
+            } else {
+                0.0
+            };
+            let tucked_l = layout.tucked_chest_paw(-1.0);
+            let tucked_r = layout.tucked_chest_paw(1.0);
+            let active_l = (cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0));
+            let active_r = (cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0));
+            let raw_l = (
+                tucked_l.0 + (active_l.0 - tucked_l.0) * reach,
+                tucked_l.1 + (active_l.1 - tucked_l.1) * reach,
+            );
+            let raw_r = (
+                tucked_r.0 + (active_r.0 - tucked_r.0) * reach,
+                tucked_r.1 + (active_r.1 - tucked_r.1) * reach,
+            );
+            (
+                layout.adjust_paw_for_pose(raw_l, -1.0),
+                0.0,
+                layout.adjust_paw_for_pose(raw_r, 1.0),
+                0.0,
+            )
+        }
+        CompanionProp::Book => (
+            layout.adjust_paw_for_pose((cx - 24.0, 224.0), -1.0),
+            0.0,
+            layout.adjust_paw_for_pose((cx + 24.0, 224.0), 1.0),
+            0.0,
+        ),
+        CompanionProp::Cafe => (
+            layout.adjust_paw_for_pose((cx - 22.0, 220.0), -1.0),
+            0.0,
+            layout.adjust_paw_for_pose((cx + 12.0, 220.0), 1.0),
+            0.0,
+        ),
+        CompanionProp::Cushion | CompanionProp::Scratcher => (
+            layout.adjust_paw_for_pose((cx - 18.5, 217.0), -1.0),
+            0.0,
+            layout.adjust_paw_for_pose((cx + 18.5, 217.0), 1.0),
+            0.0,
+        ),
+    }
+}
+
 fn point_in_guest_forelimbs(
     guest_scene: &GuestPetScene,
     layout: &SceneLayout,
     dx: f32,
     dy: f32,
 ) -> bool {
-    let cx = layout.cat_cx;
-    let raw_y = if guest_scene.guest.prop == CompanionProp::Book {
-        224.0
-    } else {
-        219.0
-    };
-    let left_paw = layout.adjust_paw_for_pose((cx - 20.0, raw_y), -1.0);
-    let right_paw = layout.adjust_paw_for_pose((cx + 20.0, raw_y), 1.0);
+    let (left_paw, _, right_paw, _) = compute_guest_forepaws(layout, &guest_scene.guest);
 
     dist_sq_to_segment((dx, dy), layout.left_shoulder, left_paw) <= 11.5 * 11.5
         || dist_sq_to_segment((dx, dy), layout.right_shoulder, right_paw) <= 11.5 * 11.5
@@ -789,6 +887,20 @@ pub(crate) fn point_in_triangle_2d(p: (f32, f32), tri: [(f32, f32); 3]) -> bool 
     point_in_triangle(p, tri)
 }
 
+#[inline]
+fn whisker_segments(layout: &SceneLayout, sign: f32) -> [((f32, f32), (f32, f32)); 2] {
+    [
+        (
+            layout.face_pt(sign * 38.5, 11.2),
+            layout.face_pt(sign * 54.8, 8.4),
+        ),
+        (
+            layout.face_pt(sign * 38.5, 15.8),
+            layout.face_pt(sign * 54.2, 18.0),
+        ),
+    ]
+}
+
 /// Stream every active canonical-design (`315 x 330`) analytic geometry primitive for `scene`
 /// directly from the live deformed [`CatPose`] silhouette with zero heap allocations.
 pub(crate) fn for_each_scene_analytic_primitive(
@@ -801,9 +913,9 @@ pub(crate) fn for_each_scene_analytic_primitive(
     // 1. Continuous deformed mochi head+torso slices (crown + 11 overlapping horizontal capsules + base)
     emit(AnalyticPrimitive::Ellipse {
         cx: layout.crown_pt.0,
-        cy: layout.crown_pt.1 + 4.0,
-        rx: 27.0,
-        ry: 9.0,
+        cy: layout.crown_pt.1 + 2.5,
+        rx: 33.5 * layout.width_scale,
+        ry: 11.0,
     });
     for i in 0..11 {
         let lp = layout.left_pts[i];
@@ -811,13 +923,13 @@ pub(crate) fn for_each_scene_analytic_primitive(
         let dx = rp.0 - lp.0;
         let dy = rp.1 - lp.1;
         let len = dx.hypot(dy).max(1.0);
-        let inset = 7.0_f32.min(len * 0.35);
+        let inset = 7.5_f32.min(len * 0.35);
         let ux = dx / len;
         let uy = dy / len;
         emit(AnalyticPrimitive::Capsule {
             a: (lp.0 + ux * inset, lp.1 + uy * inset),
             b: (rp.0 - ux * inset, rp.1 - uy * inset),
-            radius: 9.6,
+            radius: 10.2,
         });
     }
     emit(AnalyticPrimitive::Ellipse {
@@ -835,29 +947,22 @@ pub(crate) fn for_each_scene_analytic_primitive(
         emit(AnalyticPrimitive::Capsule {
             a: ear.base_outer,
             b: ear.tip,
-            radius: 4.0,
+            radius: 4.2,
         });
         emit(AnalyticPrimitive::Capsule {
             a: ear.tip,
             b: ear.base_inner,
-            radius: 3.5,
+            radius: 3.6,
         });
     }
     for &sign in &[-1.0_f32, 1.0] {
-        let w1a = layout.face_pt(sign * 33.5, 11.0);
-        let w1b = layout.face_pt(sign * 48.5, 8.5);
-        let w2a = layout.face_pt(sign * 33.5, 15.5);
-        let w2b = layout.face_pt(sign * 48.0, 17.5);
-        emit(AnalyticPrimitive::Capsule {
-            a: w1a,
-            b: w1b,
-            radius: 1.8,
-        });
-        emit(AnalyticPrimitive::Capsule {
-            a: w2a,
-            b: w2b,
-            radius: 1.8,
-        });
+        for (wa, wb) in whisker_segments(&layout, sign) {
+            emit(AnalyticPrimitive::Capsule {
+                a: wa,
+                b: wb,
+                radius: 1.8,
+            });
+        }
     }
     for &(fx, fy) in &layout.hind_paws {
         emit(AnalyticPrimitive::Ellipse {
@@ -909,29 +1014,29 @@ pub(crate) fn for_each_scene_analytic_primitive(
 
     // 4. Micro-expression FX overlays (sleepy zZ, dizzy stars, chin hearts, head-pet sparkles)
     if pose.expression == PetExpression::Sleepy || pose.sleep_amount > 0.55 {
-        let z_anchor = layout.head_pt(42.0, -25.0);
+        let z_anchor = layout.head_pt(46.0, -27.0);
         emit(AnalyticPrimitive::RoundedRect {
-            rect: DesignRect::new(z_anchor.0 - 7.0, z_anchor.1 - 10.0, 20.0, 20.0),
+            rect: DesignRect::new(z_anchor.0 - 8.0, z_anchor.1 - 11.0, 22.0, 22.0),
             radius: 3.0,
         });
     }
     if pose.dizzy_amount > 0.08 {
-        let halo = layout.head_pt(0.0, -40.0);
+        let halo = layout.head_pt(0.0, -43.0);
         emit(AnalyticPrimitive::Ellipse {
             cx: halo.0,
             cy: halo.1,
-            rx: 32.0,
-            ry: 10.5,
+            rx: 34.0,
+            ry: 11.0,
         });
     }
     if pose.chin_scratch_amount > 0.10 || pose.head_pet_amount > 0.10 {
         for &sign in &[-1.0_f32, 1.0] {
-            let hp = layout.head_pt(sign * 42.0, -18.0);
+            let hp = layout.head_pt(sign * 47.0, -19.0);
             emit(AnalyticPrimitive::Ellipse {
                 cx: hp.0,
                 cy: hp.1,
-                rx: 8.5,
-                ry: 8.5,
+                rx: 9.5,
+                ry: 9.5,
             });
         }
     }
@@ -965,14 +1070,7 @@ pub(crate) fn for_each_scene_analytic_primitive(
 
                     let pointer_anchor =
                         compute_pointer_anchor(mp_rect, main.trackpad_enabled, pet.cursor_position);
-                    let (raw_left, left_strike_u, raw_right, right_strike_u) =
-                        compute_main_forepaw_targets(kb_rect, pointer_anchor, pet);
-                    (
-                        layout.adjust_paw_for_pose(raw_left, -1.0),
-                        left_strike_u.max(pose.mouse_click_impulse),
-                        layout.adjust_paw_for_pose(raw_right, 1.0),
-                        right_strike_u,
-                    )
+                    compute_main_forepaw_targets(&layout, kb_rect, pointer_anchor, pet)
                 } else {
                     compute_pure_main_forepaws(&layout)
                 };
@@ -1016,34 +1114,7 @@ pub(crate) fn for_each_scene_analytic_primitive(
             let cx = layout.cat_cx;
 
             match guest.prop {
-                CompanionProp::Pure => {
-                    let pure_alpha = guest.pure_tap_alpha();
-                    let (left_dy, left_pulse, right_dy, right_pulse) = if pure_alpha > 0.0 {
-                        let lift = (pure_alpha * PI).sin() * 6.5;
-                        match guest.pure_paw_side {
-                            PawSide::Left => (lift, pure_alpha, 0.0, 0.0),
-                            PawSide::Right => (0.0, 0.0, lift, pure_alpha),
-                        }
-                    } else {
-                        (0.0, 0.0, 0.0, 0.0)
-                    };
-                    let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0 + left_dy), -1.0);
-                    let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0 + right_dy), 1.0);
-                    emit_arm_and_paw_analytic(
-                        &mut emit,
-                        layout.left_shoulder,
-                        l_pt,
-                        left_pulse,
-                        -1.0,
-                    );
-                    emit_arm_and_paw_analytic(
-                        &mut emit,
-                        layout.right_shoulder,
-                        r_pt,
-                        right_pulse,
-                        1.0,
-                    );
-                }
+                CompanionProp::Pure => {}
                 CompanionProp::Cushion => {
                     emit(AnalyticPrimitive::Ellipse {
                         cx,
@@ -1051,20 +1122,12 @@ pub(crate) fn for_each_scene_analytic_primitive(
                         rx: 64.0,
                         ry: 19.5,
                     });
-                    let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0), -1.0);
-                    let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0), 1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Scratcher => {
                     emit(AnalyticPrimitive::RoundedRect {
                         rect: DesignRect::new(cx - 65.0, 213.0, 130.0, 28.0),
                         radius: 7.5,
                     });
-                    let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0), -1.0);
-                    let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0), 1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Keyboard => {
                     let kb_rect = layout
@@ -1079,33 +1142,14 @@ pub(crate) fn for_each_scene_analytic_primitive(
                         ),
                         radius: 7.5,
                     });
-                    let bob = if guest.is_typing_badge_visible() {
-                        (guest.typing_badge_timer_secs * 18.0).sin() * 3.0
-                    } else {
-                        0.0
-                    };
-                    let l_pt = layout
-                        .adjust_paw_for_pose((cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)), -1.0);
-                    let r_pt = layout
-                        .adjust_paw_for_pose((cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)), 1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Book => {
                     emit(AnalyticPrimitive::RoundedRect {
                         rect: DesignRect::new(cx - 49.0, 221.0, 98.0, 38.0),
                         radius: 5.5,
                     });
-                    let l_pt = layout.adjust_paw_for_pose((cx - 24.0, 224.0), -1.0);
-                    let r_pt = layout.adjust_paw_for_pose((cx + 24.0, 224.0), 1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                 }
                 CompanionProp::Cafe => {
-                    let l_pt = layout.adjust_paw_for_pose((cx - 22.0, 220.0), -1.0);
-                    let r_pt = layout.adjust_paw_for_pose((cx + 12.0, 220.0), 1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, 0.0, -1.0);
-                    emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, 0.0, 1.0);
                     let mug_x = cx + 30.0;
                     let mug_y = 229.0;
                     emit(AnalyticPrimitive::Ellipse {
@@ -1120,6 +1164,9 @@ pub(crate) fn for_each_scene_analytic_primitive(
                     });
                 }
             }
+            let (l_pt, l_pulse, r_pt, r_pulse) = compute_guest_forepaws(&layout, guest);
+            emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, l_pulse, -1.0);
+            emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, r_pulse, 1.0);
 
             if guest.show_guest_typing && guest.typing_badge_alpha() > 0.004 {
                 emit_inflated_pill(&mut emit, TYPING_BADGE_DESIGN_RECT, 0.8, 12.7);
@@ -1145,11 +1192,45 @@ pub(crate) fn for_each_scene_analytic_primitive(
 
 fn compute_pure_main_forepaws(layout: &SceneLayout) -> ((f32, f32), f32, (f32, f32), f32) {
     let pose = &layout.pose;
+    let left_reach = pose.left_paw_reach.clamp(0.0, 1.0);
+    let right_reach = pose.right_paw_reach.clamp(0.0, 1.0);
+    let mouse_reach = pose.mouse_paw_reach.clamp(0.0, 1.0);
+
+    let ext_left = left_reach.max(mouse_reach);
+    let kb_weight = if left_reach <= 0.001 {
+        0.0
+    } else if mouse_reach <= 0.001 {
+        1.0
+    } else {
+        (left_reach / (left_reach + mouse_reach * (1.0 - left_reach))).clamp(0.0, 1.0)
+    };
+    let pure_mouse_pt = (layout.cat_cx - 24.0, 206.0 + pose.mouse_click_impulse * 5.0);
+    let pure_left_key_pt = (layout.cat_cx - 20.0, 207.0 + pose.left_paw_strike * 5.0);
+    let active_left = (
+        pure_mouse_pt.0 + (pure_left_key_pt.0 - pure_mouse_pt.0) * kb_weight,
+        pure_mouse_pt.1 + (pure_left_key_pt.1 - pure_mouse_pt.1) * kb_weight,
+    );
+    let tucked_left = layout.tucked_chest_paw(-1.0);
+    let raw_left = (
+        tucked_left.0 + (active_left.0 - tucked_left.0) * ext_left,
+        tucked_left.1 + (active_left.1 - tucked_left.1) * ext_left,
+    );
+
+    let pure_right_key_pt = (layout.cat_cx + 20.0, 207.0 + pose.right_paw_strike * 5.0);
+    let tucked_right = layout.tucked_chest_paw(1.0);
+    let raw_right = (
+        tucked_right.0 + (pure_right_key_pt.0 - tucked_right.0) * right_reach,
+        tucked_right.1 + (pure_right_key_pt.1 - tucked_right.1) * right_reach,
+    );
+
     let left_impulse = pose.left_paw_strike.max(pose.mouse_click_impulse);
     let right_impulse = pose.right_paw_strike;
-    let l_pt = layout.adjust_paw_for_pose((layout.cat_cx - 19.5, 219.0 + left_impulse * 4.5), -1.0);
-    let r_pt = layout.adjust_paw_for_pose((layout.cat_cx + 19.5, 219.0 + right_impulse * 4.5), 1.0);
-    (l_pt, left_impulse, r_pt, right_impulse)
+    (
+        layout.adjust_paw_for_pose(raw_left, -1.0),
+        left_impulse,
+        layout.adjust_paw_for_pose(raw_right, 1.0),
+        right_impulse,
+    )
 }
 
 fn compute_pointer_anchor(
@@ -1168,49 +1249,131 @@ fn compute_pointer_anchor(
     }
 }
 
+fn key_slot_center(rect: DesignRect, (r, c): (usize, usize)) -> (f32, f32) {
+    let pad_x = 5.5;
+    let pad_y = 5.0;
+    let inner_w = rect.w - pad_x * 2.0;
+    let inner_h = rect.h - pad_y * 2.0;
+    let gap = 1.6_f32;
+    let row_h = (inner_h - gap * 4.0) / 5.0;
+    let unit_w = (inner_w - gap * 14.0) / 15.0;
+    let ky0 = rect.y + pad_y + (r.min(4) as f32) * (row_h + gap);
+    let cy = ky0 + row_h * 0.5;
+    if r < 4 {
+        let kx0 = rect.x + pad_x + (c.min(14) as f32) * (unit_w + gap);
+        (kx0 + unit_w * 0.5, cy)
+    } else {
+        let (start_c, span_cols) = if (3..9).contains(&c) {
+            (3, 6)
+        } else {
+            (c.min(14), 1)
+        };
+        let kx0 = rect.x + pad_x + (start_c as f32) * (unit_w + gap);
+        let kw = (span_cols as f32) * unit_w + ((span_cols - 1) as f32) * gap;
+        (kx0 + kw * 0.5, cy)
+    }
+}
+
 fn compute_main_forepaw_targets(
+    layout: &SceneLayout,
     kb_rect: DesignRect,
     pointer_anchor: (f32, f32),
     pet: &PetState,
 ) -> ((f32, f32), f32, (f32, f32), f32) {
-    let pose = pet.pose();
+    let pose = &layout.pose;
     let left_strike_u = pose.left_paw_strike;
     let right_strike_u = pose.right_paw_strike;
+    let left_reach = pose.left_paw_reach.clamp(0.0, 1.0);
+    let right_reach = pose.right_paw_reach.clamp(0.0, 1.0);
+    let mouse_reach = pose.mouse_paw_reach.clamp(0.0, 1.0);
 
     let (first_left, first_any, last_right, last_any) =
         analytic_pressed_key_anchors(kb_rect, &pet.pressed_keys);
 
-    let left_target = if left_strike_u > 0.02 {
-        let key_pt = first_left
-            .or(first_any)
-            .unwrap_or((kb_rect.x + kb_rect.w * 0.30, kb_rect.y + kb_rect.h * 0.52));
-        let blend = (left_strike_u * PI).sin().max(0.45);
-        (
-            pointer_anchor.0 + (key_pt.0 - pointer_anchor.0) * blend,
-            pointer_anchor.1 + (key_pt.1 - pointer_anchor.1) * blend,
-        )
-    } else {
-        (
-            pointer_anchor.0,
-            pointer_anchor.1 + pose.mouse_click_impulse * 4.2,
-        )
-    };
+    let left_base_key = first_left
+        .or(if left_strike_u > 0.02 {
+            first_any
+        } else {
+            None
+        })
+        .or_else(|| {
+            pet.last_left_key_id
+                .as_deref()
+                .map(|k| key_slot_center(kb_rect, resolve_65_key_slot(k)))
+        })
+        .unwrap_or((kb_rect.x + kb_rect.w * 0.30, kb_rect.y + kb_rect.h * 0.52));
+    let left_pressing = left_strike_u > 0.02 || first_left.is_some();
+    let left_key_pt = (
+        left_base_key.0,
+        left_base_key.1
+            + if left_pressing {
+                left_strike_u * 1.8
+            } else {
+                -2.5
+            },
+    );
 
-    let right_idle = (kb_rect.x + kb_rect.w * 0.77, kb_rect.y + 4.0);
-    let right_target = if right_strike_u > 0.02 {
-        let key_pt = last_right
-            .or(last_any)
-            .unwrap_or((kb_rect.x + kb_rect.w * 0.68, kb_rect.y + kb_rect.h * 0.52));
-        let blend = (right_strike_u * PI).sin().max(0.5);
-        (
-            right_idle.0 + (key_pt.0 - right_idle.0) * blend,
-            right_idle.1 + (key_pt.1 - right_idle.1) * blend,
-        )
-    } else {
-        right_idle
-    };
+    let right_base_key = last_right
+        .or(if right_strike_u > 0.02 {
+            last_any
+        } else {
+            None
+        })
+        .or_else(|| {
+            pet.last_right_key_id
+                .as_deref()
+                .map(|k| key_slot_center(kb_rect, resolve_65_key_slot(k)))
+        })
+        .unwrap_or((kb_rect.x + kb_rect.w * 0.68, kb_rect.y + kb_rect.h * 0.52));
+    let right_pressing = right_strike_u > 0.02 || last_right.is_some();
+    let right_key_pt = (
+        right_base_key.0,
+        right_base_key.1
+            + if right_pressing {
+                right_strike_u * 1.8
+            } else {
+                -2.5
+            },
+    );
 
-    (left_target, left_strike_u, right_target, right_strike_u)
+    let mouse_pt = (
+        pointer_anchor.0,
+        pointer_anchor.1 + pose.mouse_click_impulse * 4.2,
+    );
+
+    let ext_left = left_reach.max(mouse_reach);
+    let kb_weight = if left_reach <= 0.001 {
+        0.0
+    } else if mouse_reach <= 0.001 {
+        1.0
+    } else {
+        (left_reach / (left_reach + mouse_reach * (1.0 - left_reach))).clamp(0.0, 1.0)
+    };
+    let active_left = (
+        mouse_pt.0 + (left_key_pt.0 - mouse_pt.0) * kb_weight,
+        mouse_pt.1 + (left_key_pt.1 - mouse_pt.1) * kb_weight,
+    );
+    let tucked_left = layout.tucked_chest_paw(-1.0);
+    let raw_left = (
+        tucked_left.0 + (active_left.0 - tucked_left.0) * ext_left,
+        tucked_left.1 + (active_left.1 - tucked_left.1) * ext_left
+            - 5.0 * ext_left * (1.0 - ext_left),
+    );
+
+    let ext_right = right_reach;
+    let tucked_right = layout.tucked_chest_paw(1.0);
+    let raw_right = (
+        tucked_right.0 + (right_key_pt.0 - tucked_right.0) * ext_right,
+        tucked_right.1 + (right_key_pt.1 - tucked_right.1) * ext_right
+            - 5.0 * ext_right * (1.0 - ext_right),
+    );
+
+    (
+        layout.adjust_paw_for_pose(raw_left, -1.0),
+        left_strike_u.max(pose.mouse_click_impulse),
+        layout.adjust_paw_for_pose(raw_right, 1.0),
+        right_strike_u,
+    )
 }
 
 #[allow(clippy::type_complexity)]
@@ -1284,20 +1447,21 @@ fn emit_arm_and_paw_analytic(
     let dx = paw_pos.0 - shoulder.0;
     let dy = paw_pos.1 - shoulder.1;
     let len = dx.hypot(dy).max(1.0);
-    let bow = (len * 0.06).min(6.0);
+    let tuck_u = ((50.0 - len) / 22.0).clamp(0.0, 1.0);
+    let bow = (len * 0.065 + tuck_u * 2.2).min(6.0);
     let mid = (
         (shoulder.0 + paw_pos.0) * 0.5 + side_sign * bow,
-        (shoulder.1 + paw_pos.1) * 0.5 - 2.5,
+        (shoulder.1 + paw_pos.1) * 0.5 - (2.0 - tuck_u * 0.8),
     );
     emit(AnalyticPrimitive::Capsule {
         a: shoulder,
         b: mid,
-        radius: 12.2,
+        radius: 12.8,
     });
     emit(AnalyticPrimitive::Capsule {
         a: mid,
         b: paw_pos,
-        radius: 9.8,
+        radius: 10.8,
     });
 
     if strike_impulse > 0.12 {
@@ -1312,8 +1476,8 @@ fn emit_arm_and_paw_analytic(
         emit(AnalyticPrimitive::Ellipse {
             cx: paw_pos.0,
             cy: paw_pos.1,
-            rx: 12.5,
-            ry: 9.8,
+            rx: 12.6,
+            ry: 12.2,
         });
     }
 }
@@ -1500,7 +1664,7 @@ fn draw_main_scene(
 
     // 4. Desk 65% compact keyboard + mouse/trackpad (or natural resting paws in pure mode)
     if let (Some(kb_rect), Some(mp_rect)) = (layout.keyboard_rect, layout.mouse_pad_rect) {
-        let pressed_slots = draw_compact_65_keyboard(
+        draw_compact_65_keyboard(
             pixmap,
             palette,
             kb_rect,
@@ -1520,8 +1684,8 @@ fn draw_main_scene(
             xf,
         );
 
-        // 5. Tapered plush forelimbs melting seamlessly from chest torso onto peripherals
-        draw_main_forepaws(pixmap, layout, kb_rect, pointer_anchor, &pressed_slots, xf);
+        // 5. Tapered plush forelimbs tucked at chest when idle or reaching onto peripherals
+        draw_main_forepaws(pixmap, layout, kb_rect, pointer_anchor, pet, xf);
     } else {
         let (left_target, left_impulse, right_target, right_impulse) =
             compute_pure_main_forepaws(layout);
@@ -1813,27 +1977,31 @@ fn draw_mochi_cat_body(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform)
 fn build_continuous_mochi_path(layout: &SceneLayout) -> Option<Path> {
     let (sin_h, cos_h) = layout.pose.head_tilt.sin_cos();
     let l0 = layout.left_pts[0];
+    let l1 = layout.left_pts[1];
     let r0 = layout.right_pts[0];
+    let r1 = layout.right_pts[1];
+    let mid_l01 = ((l0.0 + l1.0) * 0.5, (l0.1 + l1.1) * 0.5);
+    let mid_r01 = ((r0.0 + r1.0) * 0.5, (r0.1 + r1.1) * 0.5);
+    let crown_ctrl = (
+        layout.crown_pt.0 + 4.2 * sin_h,
+        layout.crown_pt.1 - 4.2 * cos_h,
+    );
     let crown_left = (
-        l0.0 + 10.5 * cos_h + 4.5 * sin_h,
-        l0.1 + 10.5 * sin_h - 4.5 * cos_h,
+        l0.0 + 12.0 * cos_h + 6.2 * sin_h,
+        l0.1 + 12.0 * sin_h - 6.2 * cos_h,
     );
     let crown_right = (
-        r0.0 - 10.5 * cos_h + 4.5 * sin_h,
-        r0.1 - 10.5 * sin_h - 4.5 * cos_h,
+        r0.0 - 12.0 * cos_h + 6.2 * sin_h,
+        r0.1 - 12.0 * sin_h - 6.2 * cos_h,
     );
 
     let mut pb = PathBuilder::new();
-    pb.move_to(crown_left.0, crown_left.1);
-    pb.quad_to(
-        layout.crown_pt.0,
-        layout.crown_pt.1 - 1.8,
-        crown_right.0,
-        crown_right.1,
-    );
-    pb.line_to(r0.0, r0.1);
+    pb.move_to(mid_l01.0, mid_l01.1);
+    pb.quad_to(l0.0, l0.1, crown_left.0, crown_left.1);
+    pb.quad_to(crown_ctrl.0, crown_ctrl.1, crown_right.0, crown_right.1);
+    pb.quad_to(r0.0, r0.1, mid_r01.0, mid_r01.1);
 
-    for i in 0..10 {
+    for i in 1..10 {
         let p0 = layout.right_pts[i];
         let p1 = layout.right_pts[i + 1];
         pb.quad_to(p0.0, p0.1, (p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
@@ -1843,12 +2011,11 @@ fn build_continuous_mochi_path(layout: &SceneLayout) -> Option<Path> {
     pb.line_to(last_r.0, last_r.1);
     pb.quad_to(layout.base_pt.0, layout.base_pt.1 + 4.5, last_l.0, last_l.1);
 
-    for i in (1..=10).rev() {
+    for i in (1..=9).rev() {
         let p0 = layout.left_pts[i];
         let p1 = layout.left_pts[i - 1];
         pb.quad_to(p0.0, p0.1, (p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
     }
-    pb.line_to(l0.0, l0.1);
     pb.close();
     pb.finish()
 }
@@ -1931,9 +2098,9 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         CANONICAL_CAT_TOP_Y,
         CANONICAL_CAT_HEIGHT,
     );
-    let swell = pose.belly_swell * (1.0 + pose.squash * 0.06);
-    let muzzle_pt = layout.face_pt(0.0, 16.0);
-    let crown_sheen = layout.head_pt(0.0, -19.0);
+    let swell = pose.belly_swell * (1.0 + pose.squash * 0.048);
+    let muzzle_pt = layout.face_pt(0.0, 16.5);
+    let crown_sheen = layout.head_pt(0.0, -21.0);
 
     match palette.pattern {
         BreedPattern::Solid => {
@@ -1941,8 +2108,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 crown_sheen.0,
                 crown_sheen.1,
-                16.5,
-                5.0,
+                19.0,
+                5.4,
                 with_alpha(palette.fur_secondary, 175),
                 xf,
             );
@@ -1950,8 +2117,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 muzzle_pt.0,
                 muzzle_pt.1,
-                15.5,
-                10.5,
+                17.5,
+                11.5,
                 palette.belly_muzzle,
                 xf,
             );
@@ -1968,8 +2135,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         BreedPattern::Bicolor => {
             // Ragdoll inverted-V bicolor mask following deformed temple/cheek slices
             for &(sign, side_pts) in &[(-1.0_f32, &layout.left_pts), (1.0, &layout.right_pts)] {
-                let top_anchor = layout.head_pt(sign * 2.5, -23.0);
-                let inner_eye = layout.face_pt(sign * 10.5, -3.5);
+                let top_anchor = layout.head_pt(sign * 2.5, -25.5);
+                let inner_eye = layout.face_pt(sign * 11.5, -3.5);
                 let cheek_mid = side_pts[2];
                 let mut patch = PathBuilder::new();
                 patch.move_to(top_anchor.0, top_anchor.1);
@@ -1990,8 +2157,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 muzzle_pt.0,
                 muzzle_pt.1,
-                18.0,
-                12.0,
+                20.0,
+                13.0,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2010,8 +2177,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 muzzle_pt.0,
                 muzzle_pt.1 + 0.5,
-                18.5,
-                11.5,
+                20.5,
+                12.5,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2026,9 +2193,9 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
             );
             // Forehead tabby "M" stripes rotating with head_tilt + parallax
             for &(ox, top_y, bot_y, w) in &[
-                (0.0_f32, -23.0_f32, -10.5_f32, 3.0_f32),
-                (-8.8, -21.5, -11.5, 2.6),
-                (8.8, -21.5, -11.5, 2.6),
+                (0.0_f32, -25.0_f32, -11.5_f32, 3.1_f32),
+                (-9.8, -23.5, -12.5, 2.7),
+                (9.8, -23.5, -12.5, 2.7),
             ] {
                 draw_line(
                     pixmap,
@@ -2043,16 +2210,16 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
             for &sign in &[-1.0_f32, 1.0] {
                 draw_line(
                     pixmap,
-                    layout.face_pt(sign * 30.0, 4.0),
-                    layout.face_pt(sign * 39.0, 2.0),
+                    layout.face_pt(sign * 34.5, 4.2),
+                    layout.face_pt(sign * 44.5, 2.0),
                     palette.fur_secondary,
                     2.3,
                     xf,
                 );
                 draw_line(
                     pixmap,
-                    layout.face_pt(sign * 29.0, 9.5),
-                    layout.face_pt(sign * 38.0, 10.2),
+                    layout.face_pt(sign * 33.5, 10.0),
+                    layout.face_pt(sign * 43.5, 10.8),
                     palette.fur_secondary,
                     2.3,
                     xf,
@@ -2085,39 +2252,39 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         }
         BreedPattern::Calico => {
             // Ginger left-temple patch + dark charcoal right-temple patch
-            let lp = layout.head_pt(-19.0, -10.5);
-            let rp = layout.head_pt(19.5, -10.0);
-            fill_ellipse(pixmap, lp.0, lp.1, 14.8, 11.5, palette.fur_secondary, xf);
-            fill_ellipse(pixmap, rp.0, rp.1, 14.2, 12.0, palette.fur_patch_alt, xf);
+            let lp = layout.head_pt(-22.0, -11.5);
+            let rp = layout.head_pt(22.5, -11.0);
+            fill_ellipse(pixmap, lp.0, lp.1, 16.8, 12.8, palette.fur_secondary, xf);
+            fill_ellipse(pixmap, rp.0, rp.1, 16.2, 13.2, palette.fur_patch_alt, xf);
 
-            // Spine-anchored asymmetric torso patches
+            // Spine-anchored asymmetric flank/hip patches (below shoulder merge root)
             let sh_sp = pose.spine_point_in(
-                0.60,
+                0.71,
                 layout.cat_cx,
                 CANONICAL_CAT_TOP_Y,
                 CANONICAL_CAT_HEIGHT,
             );
             let hip_sp = pose.spine_point_in(
-                0.78,
+                0.81,
                 layout.cat_cx,
                 CANONICAL_CAT_TOP_Y,
                 CANONICAL_CAT_HEIGHT,
             );
             fill_ellipse(
                 pixmap,
-                sh_sp.0 - 27.0 * swell,
+                sh_sp.0 - 33.5 * swell,
                 sh_sp.1,
-                13.8 * swell,
-                17.0,
+                12.5 * swell,
+                15.0,
                 palette.fur_patch_alt,
                 xf,
             );
             fill_ellipse(
                 pixmap,
-                hip_sp.0 + 28.5 * swell,
+                hip_sp.0 + 31.0 * swell,
                 hip_sp.1,
-                15.5 * swell,
-                18.0,
+                15.0 * swell,
+                16.5,
                 palette.fur_secondary,
                 xf,
             );
@@ -2125,9 +2292,9 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         BreedPattern::Tuxedo => {
             // Crisp white inverted-V muzzle blaze + tuxedo dress-shirt chest bib
             let top = layout.face_pt(0.0, 1.0);
-            let br = layout.face_pt(17.5, 25.0);
-            let bot = layout.face_pt(0.0, 29.0);
-            let bl = layout.face_pt(-17.5, 25.0);
+            let br = layout.face_pt(19.8, 26.0);
+            let bot = layout.face_pt(0.0, 30.0);
+            let bl = layout.face_pt(-19.8, 26.0);
             let mut blaze = PathBuilder::new();
             blaze.move_to(top.0, top.1);
             blaze.quad_to(br.0 + 3.0, (top.1 + br.1) * 0.5, br.0, br.1);
@@ -2171,8 +2338,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 mask_c.0,
                 mask_c.1,
-                30.5,
-                19.5,
+                34.5,
+                21.5,
                 palette.fur_secondary,
                 xf,
             );
@@ -2243,26 +2410,26 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
 
     // Rosy mochi blush cheeks
     for &sign in &[-1.0_f32, 1.0] {
-        let bp = layout.face_pt(sign * 29.5, 13.0);
+        let bp = layout.face_pt(sign * 33.2, 13.5);
         fill_ellipse(
             pixmap,
             bp.0,
             bp.1,
-            8.2,
-            4.6,
+            9.4,
+            5.2,
             [0xFF, 0x82, 0xA4, blush_alpha],
             xf,
         );
     }
 
     // Spring-smoothed gaze (+ cross-eyed convergence during first half of nose-boop!)
-    let base_gaze_x = pose.eye_gaze[0] * 2.8;
-    let base_gaze_y = pose.eye_gaze[1] * 1.9;
+    let base_gaze_x = pose.eye_gaze[0] * 3.0;
+    let base_gaze_y = pose.eye_gaze[1] * 2.0;
 
     for (idx, &sign) in [-1.0_f32, 1.0].iter().enumerate() {
-        let eye_center = layout.face_pt(sign * 19.5, 0.5);
+        let eye_center = layout.face_pt(sign * 21.6, 0.8);
         let cross_inward = if pose.boop_sneeze_amount > 0.45 {
-            -sign * 3.2 * ((pose.boop_sneeze_amount - 0.45) / 0.55)
+            -sign * 3.5 * ((pose.boop_sneeze_amount - 0.45) / 0.55)
         } else {
             0.0
         };
@@ -2290,29 +2457,16 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
     // Delicate cheek whiskers rotating with head_tilt
     let whisker_col = with_alpha(palette.outline, 195);
     for &sign in &[-1.0_f32, 1.0] {
-        draw_line(
-            pixmap,
-            layout.face_pt(sign * 33.5, 11.0),
-            layout.face_pt(sign * 48.5, 8.5),
-            whisker_col,
-            1.4,
-            xf,
-        );
-        draw_line(
-            pixmap,
-            layout.face_pt(sign * 33.5, 15.5),
-            layout.face_pt(sign * 48.0, 17.5),
-            whisker_col,
-            1.4,
-            xf,
-        );
+        for (wa, wb) in whisker_segments(layout, sign) {
+            draw_line(pixmap, wa, wb, whisker_col, 1.4, xf);
+        }
     }
 
     // Floating sleepy "zZ"
     if pose.expression == PetExpression::Sleepy || pose.sleep_amount > 0.55 {
         let z_col = with_alpha(palette.collar_accent, 215);
-        let z1 = layout.head_pt(36.0, -20.0);
-        let z2 = layout.head_pt(44.0, -29.0);
+        let z1 = layout.head_pt(40.0, -22.0);
+        let z2 = layout.head_pt(48.0, -31.0);
         draw_tiny_z(pixmap, z1.0, z1.1, 5.5, z_col, xf);
         draw_tiny_z(pixmap, z2.0, z2.1, 7.5, z_col, xf);
     }
@@ -2321,21 +2475,21 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
     if pose.dizzy_amount > 0.08 {
         let star_a = (pose.dizzy_amount * 235.0).round() as u8;
         let star_col = [0xFF, 0xD8, 0x4D, star_a];
-        let halo_c = layout.head_pt(0.0, -40.0);
+        let halo_c = layout.head_pt(0.0, -43.0);
         stroke_ellipse(
             pixmap,
             halo_c.0,
             halo_c.1,
-            24.0,
-            6.0,
+            26.0,
+            6.5,
             with_alpha(star_col, star_a / 2),
             1.2,
             xf,
         );
         for k in 0..3 {
             let ang = pose.dizzy_phase * 0.65 + (k as f32) * (TAU / 3.0);
-            let sx = halo_c.0 + ang.cos() * 24.0;
-            let sy = halo_c.1 + ang.sin() * 6.0;
+            let sx = halo_c.0 + ang.cos() * 26.0;
+            let sy = halo_c.1 + ang.sin() * 6.5;
             fill_circle(pixmap, sx, sy, 2.8, star_col, xf);
         }
     }
@@ -2346,8 +2500,8 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
         let ha = (heart_amt * 230.0).round() as u8;
         let rise = (1.0 - heart_amt) * 8.0;
         for &sign in &[-1.0_f32, 1.0] {
-            let hp = layout.head_pt(sign * 41.0, -14.0 - rise);
-            draw_mini_heart(pixmap, hp.0, hp.1, 4.4, [0xFF, 0x74, 0xA6, ha], xf);
+            let hp = layout.head_pt(sign * 46.5, -15.0 - rise);
+            draw_mini_heart(pixmap, hp.0, hp.1, 4.6, [0xFF, 0x74, 0xA6, ha], xf);
         }
     }
 }
@@ -2379,16 +2533,16 @@ fn draw_single_eye(
     if !force_open && (pose.expression == PetExpression::Squint || is_sneeze_squint) {
         let mut pb = PathBuilder::new();
         if side_sign < 0.0 {
-            pb.move_to(ex - 8.8, ey - 4.4);
-            pb.line_to(ex + 7.2, ey + 0.5);
-            pb.line_to(ex - 8.8, ey + 5.2);
+            pb.move_to(ex - 9.6, ey - 4.8);
+            pb.line_to(ex + 7.8, ey + 0.5);
+            pb.line_to(ex - 9.6, ey + 5.6);
         } else {
-            pb.move_to(ex + 8.8, ey - 4.4);
-            pb.line_to(ex - 7.2, ey + 0.5);
-            pb.line_to(ex + 8.8, ey + 5.2);
+            pb.move_to(ex + 9.6, ey - 4.8);
+            pb.line_to(ex - 7.8, ey + 0.5);
+            pb.line_to(ex + 9.6, ey + 5.6);
         }
         if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.6, LineCap::Round, xf);
+            stroke_path(pixmap, &p, arc_stroke, 2.7, LineCap::Round, xf);
         }
         return;
     }
@@ -2401,10 +2555,10 @@ fn draw_single_eye(
         || pose.head_pet_amount > 0.35;
     if !force_open && happy_arc {
         let mut pb = PathBuilder::new();
-        pb.move_to(ex - 10.2, ey + 2.4);
-        pb.quad_to(ex, ey - 7.2, ex + 10.2, ey + 2.4);
+        pb.move_to(ex - 11.2, ey + 2.6);
+        pb.quad_to(ex, ey - 7.8, ex + 11.2, ey + 2.6);
         if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.8, LineCap::Round, xf);
+            stroke_path(pixmap, &p, arc_stroke, 2.9, LineCap::Round, xf);
         }
         return;
     }
@@ -2419,10 +2573,10 @@ fn draw_single_eye(
     };
     if effective_close >= 0.86 {
         let mut pb = PathBuilder::new();
-        pb.move_to(ex - 10.2, ey - 0.4);
-        pb.quad_to(ex, ey + 4.8, ex + 10.2, ey - 0.4);
+        pb.move_to(ex - 11.2, ey - 0.4);
+        pb.quad_to(ex, ey + 5.2, ex + 11.2, ey - 0.4);
         if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.7, LineCap::Round, xf);
+            stroke_path(pixmap, &p, arc_stroke, 2.8, LineCap::Round, xf);
         }
         return;
     }
@@ -2436,16 +2590,16 @@ fn draw_single_eye(
     } else {
         1.0
     };
-    let rx = 11.2 * wide_mul;
-    let ry = (10.4 * wide_mul * (1.0 - effective_close * 0.82)).max(2.2);
+    let rx = 12.2 * wide_mul;
+    let ry = (11.3 * wide_mul * (1.0 - effective_close * 0.82)).max(2.2);
 
     // Outer dark eye socket rim + luminous breed iris
     fill_ellipse(
         pixmap,
         ex,
         ey,
-        rx + 1.35,
-        ry + 1.35,
+        rx + 1.4,
+        ry + 1.4,
         [0x15, 0x16, 0x1C, 0xFF],
         xf,
     );
@@ -2481,9 +2635,9 @@ fn draw_single_eye(
     // 5. Dilated round vs contracted slit pupil
     let dil = pose.pupil_dilation.clamp(0.5, 1.35);
     let pupil_rx = if dil < 0.75 {
-        2.6 // sleek vertical slit / startled narrow pupil
+        2.8 // sleek vertical slit / startled narrow pupil
     } else {
-        5.2 * dil
+        5.65 * dil
     };
     let pupil_ry = (ry * (0.68 + 0.10 * dil)).min(ry - 1.0).max(1.8);
     fill_ellipse(
@@ -2499,26 +2653,26 @@ fn draw_single_eye(
     if pose.expression == PetExpression::Love {
         draw_mini_heart(
             pixmap,
-            ex - 2.5 + gaze.0 * 0.4,
-            ey - 2.6 + gaze.1 * 0.4,
-            4.1,
+            ex - 2.6 + gaze.0 * 0.4,
+            ey - 2.7 + gaze.1 * 0.4,
+            4.4,
             [0xFF, 0x7A, 0xAA, 0xFF],
             xf,
         );
     } else {
         fill_circle(
             pixmap,
-            ex - 3.5 + gaze.0 * 0.35,
+            ex - 3.8 + gaze.0 * 0.35,
             ey - ry * 0.32 + gaze.1 * 0.35,
-            2.65,
+            2.85,
             [0xFF, 0xFF, 0xFF, 0xFF],
             xf,
         );
         fill_circle(
             pixmap,
-            ex + 3.3 + gaze.0 * 0.35,
+            ex + 3.6 + gaze.0 * 0.35,
             ey + ry * 0.28 + gaze.1 * 0.35,
-            1.3,
+            1.4,
             [0xFF, 0xFF, 0xFF, 0xE8],
             xf,
         );
@@ -2709,13 +2863,6 @@ fn draw_tiny_z(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, rgba: Rgba, xf: T
 // 65% Compact Desk Keyboard, Mouse / Trackpad & Tapered Plush Forelimbs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-struct PressedKeyVisual {
-    center_x: f32,
-    center_y: f32,
-    is_left_half: bool,
-}
-
 fn draw_compact_65_keyboard(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
@@ -2724,7 +2871,7 @@ fn draw_compact_65_keyboard(
     pressed_keys: &BTreeSet<String>,
     guest_ambient_glow: bool,
     xf: Transform,
-) -> Vec<PressedKeyVisual> {
+) {
     let (case_base, case_top, case_border, key_fill, key_border) = if white_keyboard {
         (
             [0xCB, 0xD5, 0xE1, 0xFF],
@@ -2771,8 +2918,6 @@ fn draw_compact_65_keyboard(
     let row_h = (inner_h - gap * ((rows - 1) as f32)) / (rows as f32);
     let unit_w = (inner_w - gap * ((cols - 1) as f32)) / (cols as f32);
 
-    let mut pressed_visuals = Vec::new();
-
     for r in 0..rows {
         let ky0 = rect.y + pad_y + (r as f32) * (row_h + gap);
         if r < 4 {
@@ -2787,13 +2932,6 @@ fn draw_compact_65_keyboard(
                 };
                 let kr = DesignRect::new(kx0, ky0 + y_shift, unit_w, row_h);
                 fill_and_stroke_rounded_rect(pixmap, kr, 1.8, fill, key_border, 0.8, xf);
-                if is_pressed {
-                    pressed_visuals.push(PressedKeyVisual {
-                        center_x: kx0 + unit_w * 0.5,
-                        center_y: ky0 + row_h * 0.5,
-                        is_left_half: c < 7,
-                    });
-                }
             }
         } else {
             let spans: &[(usize, usize)] = &[
@@ -2821,18 +2959,9 @@ fn draw_compact_65_keyboard(
                 };
                 let kr = DesignRect::new(kx0, ky0 + y_shift, kw, row_h);
                 fill_and_stroke_rounded_rect(pixmap, kr, 1.8, fill, key_border, 0.8, xf);
-                if is_pressed {
-                    pressed_visuals.push(PressedKeyVisual {
-                        center_x: kx0 + kw * 0.5,
-                        center_y: ky0 + row_h * 0.5,
-                        is_left_half: start_c < 7,
-                    });
-                }
             }
         }
     }
-
-    pressed_visuals
 }
 
 /// Deterministic key-name mapper onto the 5×15 65% compact keyboard matrix.
@@ -3019,59 +3148,18 @@ fn draw_main_forepaws(
     layout: &SceneLayout,
     kb_rect: DesignRect,
     pointer_anchor: (f32, f32),
-    pressed_slots: &[PressedKeyVisual],
+    pet: &PetState,
     xf: Transform,
 ) {
-    let pose = &layout.pose;
-    let left_strike_u = pose.left_paw_strike;
-    let right_strike_u = pose.right_paw_strike;
-
-    let raw_left = if left_strike_u > 0.02 {
-        let key_pt = pressed_slots
-            .iter()
-            .find(|k| k.is_left_half)
-            .or_else(|| pressed_slots.first())
-            .map(|k| (k.center_x, k.center_y))
-            .unwrap_or((kb_rect.x + kb_rect.w * 0.30, kb_rect.y + kb_rect.h * 0.52));
-        let blend = (left_strike_u * PI).sin().max(0.45);
-        (
-            pointer_anchor.0 + (key_pt.0 - pointer_anchor.0) * blend,
-            pointer_anchor.1 + (key_pt.1 - pointer_anchor.1) * blend,
-        )
-    } else {
-        (
-            pointer_anchor.0,
-            pointer_anchor.1 + pose.mouse_click_impulse * 4.2,
-        )
-    };
-
-    let right_idle = (kb_rect.x + kb_rect.w * 0.77, kb_rect.y + 4.0);
-    let raw_right = if right_strike_u > 0.02 {
-        let key_pt = pressed_slots
-            .iter()
-            .rev()
-            .find(|k| !k.is_left_half)
-            .or_else(|| pressed_slots.last())
-            .map(|k| (k.center_x, k.center_y))
-            .unwrap_or((kb_rect.x + kb_rect.w * 0.68, kb_rect.y + kb_rect.h * 0.52));
-        let blend = (right_strike_u * PI).sin().max(0.5);
-        (
-            right_idle.0 + (key_pt.0 - right_idle.0) * blend,
-            right_idle.1 + (key_pt.1 - right_idle.1) * blend,
-        )
-    } else {
-        right_idle
-    };
-
-    let left_target = layout.adjust_paw_for_pose(raw_left, -1.0);
-    let right_target = layout.adjust_paw_for_pose(raw_right, 1.0);
+    let (left_target, left_impulse, right_target, right_impulse) =
+        compute_main_forepaw_targets(layout, kb_rect, pointer_anchor, pet);
 
     draw_tapered_plush_arm(
         pixmap,
         &layout.palette,
         layout.left_shoulder,
         left_target,
-        left_strike_u.max(pose.mouse_click_impulse),
+        left_impulse,
         -1.0,
         xf,
     );
@@ -3080,14 +3168,145 @@ fn draw_main_forepaws(
         &layout.palette,
         layout.right_shoulder,
         right_target,
-        right_strike_u,
+        right_impulse,
         1.0,
         xf,
     );
 }
 
-/// Draw a tapered plush forelimb (`r_shoulder = 11.2` -> `r_wrist = 7.8`) whose shoulder base
-/// remains un-stroked so it melts seamlessly out of the chest torso fur without a stiff seam.
+#[inline]
+fn eval_quad(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), t: f32) -> (f32, f32) {
+    let u = 1.0 - t;
+    (
+        u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
+        u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
+    )
+}
+
+/// Stroke only the lower portion (`t = 0.36..=1.0`) of a quadratic Bézier sleeve edge,
+/// feathering both alpha and stroke width from `0` into full lineart so the shoulder root
+/// melts invisibly out of the chest coat fur.
+fn stroke_faded_quad_edge(
+    pixmap: &mut Pixmap,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    outline: Rgba,
+    max_width: f32,
+    xf: Transform,
+) {
+    const T_START: f32 = 0.36;
+    const T_FULL: f32 = 0.74;
+    const SEGMENTS: usize = 10;
+
+    for idx in 0..SEGMENTS {
+        let t0 = T_START + (1.0 - T_START) * (idx as f32 / SEGMENTS as f32);
+        let t1 = T_START + (1.0 - T_START) * ((idx + 1) as f32 / SEGMENTS as f32);
+        let tm = (t0 + t1) * 0.5;
+        let u = ((tm - T_START) / (T_FULL - T_START)).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        let alpha = (f32::from(outline[3]) * smooth).round() as u8;
+        if alpha == 0 {
+            continue;
+        }
+        let a = eval_quad(p0, p1, p2, t0);
+        let b = eval_quad(p0, p1, p2, t1);
+        let mut pb = PathBuilder::new();
+        pb.move_to(a.0, a.1);
+        pb.line_to(b.0, b.1);
+        if let Some(seg) = pb.finish() {
+            let cap = if idx + 1 == SEGMENTS {
+                LineCap::Round
+            } else {
+                LineCap::Butt
+            };
+            stroke_path(
+                pixmap,
+                &seg,
+                with_alpha(outline, alpha),
+                max_width * (0.52 + 0.48 * smooth),
+                cap,
+                xf,
+            );
+        }
+    }
+}
+
+fn build_oriented_ellipse_path(
+    center: (f32, f32),
+    axis_u: (f32, f32),
+    axis_n: (f32, f32),
+    r_u: f32,
+    r_n: f32,
+) -> Option<Path> {
+    if r_u <= 0.0 || r_n <= 0.0 {
+        return None;
+    }
+    const KAPPA: f32 = 0.552_284_8;
+    let map = |cu: f32, cn: f32| -> (f32, f32) {
+        (
+            center.0 + axis_u.0 * (cu * r_u) + axis_n.0 * (cn * r_n),
+            center.1 + axis_u.1 * (cu * r_u) + axis_n.1 * (cn * r_n),
+        )
+    };
+
+    let p_front = map(1.0, 0.0);
+    let p_pos = map(0.0, 1.0);
+    let p_back = map(-1.0, 0.0);
+    let p_neg = map(0.0, -1.0);
+
+    let c0a = map(1.0, KAPPA);
+    let c0b = map(KAPPA, 1.0);
+    let c1a = map(-KAPPA, 1.0);
+    let c1b = map(-1.0, KAPPA);
+    let c2a = map(-1.0, -KAPPA);
+    let c2b = map(-KAPPA, -1.0);
+    let c3a = map(KAPPA, -1.0);
+    let c3b = map(1.0, -KAPPA);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(p_front.0, p_front.1);
+    pb.cubic_to(c0a.0, c0a.1, c0b.0, c0b.1, p_pos.0, p_pos.1);
+    pb.cubic_to(c1a.0, c1a.1, c1b.0, c1b.1, p_back.0, p_back.1);
+    pb.cubic_to(c2a.0, c2a.1, c2b.0, c2b.1, p_neg.0, p_neg.1);
+    pb.cubic_to(c3a.0, c3a.1, c3b.0, c3b.1, p_front.0, p_front.1);
+    pb.close();
+    pb.finish()
+}
+
+/// Build an open C-arc around the outer ~240° of the mitten paw (`-0.66*PI..=+0.66*PI` around
+/// the front toe tip `theta = 0`), leaving the inner wrist junction open so the forearm melts
+/// directly into the paw without a sticker ring.
+fn build_open_paw_contour_path(
+    center: (f32, f32),
+    axis_u: (f32, f32),
+    axis_n: (f32, f32),
+    r_u: f32,
+    r_n: f32,
+) -> Option<Path> {
+    if r_u <= 0.0 || r_n <= 0.0 {
+        return None;
+    }
+    const STEPS: usize = 20;
+    let max_ang = 0.66 * PI;
+    let mut pb = PathBuilder::new();
+    for i in 0..=STEPS {
+        let frac = (i as f32) / (STEPS as f32);
+        let theta = -max_ang + 2.0 * max_ang * frac;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let px = center.0 + axis_u.0 * (r_u * cos_t) + axis_n.0 * (r_n * sin_t);
+        let py = center.1 + axis_u.1 * (r_u * cos_t) + axis_n.1 * (r_n * sin_t);
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.finish()
+}
+
+/// Draw a tapered plush forelimb with a fur-colored shoulder merge cap, graduated outline fade
+/// starting past ~36% down the sleeve, and an open-wrist rounded mitten paw.
 fn draw_tapered_plush_arm(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
@@ -3105,30 +3324,35 @@ fn draw_tapered_plush_arm(
     let nx = -uy;
     let ny = ux;
 
-    let wrist_dist = (len - 5.5).max(4.0);
+    let tuck_u = ((50.0 - len) / 22.0).clamp(0.0, 1.0);
+    let wrist_dist = (len - (4.8 - tuck_u * 1.2)).max(4.0);
     let wx = shoulder.0 + ux * wrist_dist;
     let wy = shoulder.1 + uy * wrist_dist;
 
-    let r_shoulder = 11.2_f32;
-    let r_wrist = 7.8_f32;
-    let bow = (len * 0.055).min(5.8);
+    let r_shoulder = 11.4_f32;
+    let r_wrist = 7.9 + tuck_u * 0.9;
+    let bow = (len * 0.065 + tuck_u * 2.2).min(6.0);
     let mid_x = (shoulder.0 + wx) * 0.5 + side_sign * bow;
-    let mid_y = (shoulder.1 + wy) * 0.5 - 2.0;
+    let mid_y = (shoulder.1 + wy) * 0.5 - (1.8 - tuck_u * 0.8);
 
+    let r_mid = r_shoulder * (0.90 + tuck_u * 0.04);
     let s_pos = (shoulder.0 + nx * r_shoulder, shoulder.1 + ny * r_shoulder);
     let s_neg = (shoulder.0 - nx * r_shoulder, shoulder.1 - ny * r_shoulder);
-    let m_pos = (
-        mid_x + nx * (r_shoulder * 0.88),
-        mid_y + ny * (r_shoulder * 0.88),
-    );
-    let m_neg = (
-        mid_x - nx * (r_shoulder * 0.88),
-        mid_y - ny * (r_shoulder * 0.88),
-    );
+    let m_pos = (mid_x + nx * r_mid, mid_y + ny * r_mid);
+    let m_neg = (mid_x - nx * r_mid, mid_y - ny * r_mid);
     let w_pos = (wx + nx * r_wrist, wy + ny * r_wrist);
     let w_neg = (wx - nx * r_wrist, wy - ny * r_wrist);
 
-    // Filled tapered sleeve polygon
+    // 1. Fur-colored shoulder merge cap + plush tapered sleeve fill (erases any body-outline seam)
+    fill_circle(
+        pixmap,
+        shoulder.0,
+        shoulder.1,
+        r_shoulder * 1.06,
+        palette.fur_primary,
+        xf,
+    );
+
     let mut sleeve = PathBuilder::new();
     sleeve.move_to(s_pos.0, s_pos.1);
     sleeve.quad_to(m_pos.0, m_pos.1, w_pos.0, w_pos.1);
@@ -3137,20 +3361,6 @@ fn draw_tapered_plush_arm(
     sleeve.close();
     if let Some(p) = sleeve.finish() {
         fill_path(pixmap, &p, palette.fur_primary, xf);
-    }
-
-    // Stroke ONLY the two outer edges (leaving the shoulder cap open to melt into the torso!)
-    let mut edge_a = PathBuilder::new();
-    edge_a.move_to(s_pos.0, s_pos.1);
-    edge_a.quad_to(m_pos.0, m_pos.1, w_pos.0, w_pos.1);
-    if let Some(p) = edge_a.finish() {
-        stroke_path(pixmap, &p, palette.outline, 2.1, LineCap::Round, xf);
-    }
-    let mut edge_b = PathBuilder::new();
-    edge_b.move_to(s_neg.0, s_neg.1);
-    edge_b.quad_to(m_neg.0, m_neg.1, w_neg.0, w_neg.1);
-    if let Some(p) = edge_b.finish() {
-        stroke_path(pixmap, &p, palette.outline, 2.1, LineCap::Round, xf);
     }
 
     let paw_color = match palette.pattern {
@@ -3173,37 +3383,43 @@ fn draw_tapered_plush_arm(
         );
     }
 
-    let squash = 1.0 + strike_impulse * 0.15;
-    fill_and_stroke_ellipse(
-        pixmap,
-        paw_pos.0,
-        paw_pos.1,
-        10.6 * squash,
-        8.3 / squash.sqrt(),
-        paw_color,
-        palette.outline,
-        2.0,
-        xf,
-    );
+    // 2. Rounded plush mitten paw oriented along the limb direction
+    let squash = 1.0 + strike_impulse * 0.14;
+    let paw_along = (8.7 + tuck_u * 0.7) / squash.sqrt();
+    let paw_across = (10.4 + tuck_u * 0.5) * squash;
+    fill_circle(pixmap, wx, wy, r_wrist * 0.96, paw_color, xf);
+    if let Some(paw_fill) =
+        build_oriented_ellipse_path(paw_pos, (ux, uy), (nx, ny), paw_along, paw_across)
+    {
+        fill_path(pixmap, &paw_fill, paw_color, xf);
+    }
 
-    // Cute toe-bean creases
-    let crease_col = with_alpha(palette.outline, 175);
-    draw_line(
-        pixmap,
-        (paw_pos.0 - 3.2, paw_pos.1 + 1.8),
-        (paw_pos.0 - 3.6, paw_pos.1 + 6.0),
-        crease_col,
-        1.3,
-        xf,
-    );
-    draw_line(
-        pixmap,
-        (paw_pos.0 + 3.2, paw_pos.1 + 1.8),
-        (paw_pos.0 + 3.6, paw_pos.1 + 6.0),
-        crease_col,
-        1.3,
-        xf,
-    );
+    // 3. Graduated faded sleeve outlines (0% over upper 36% shoulder root -> 100% toward wrist)
+    stroke_faded_quad_edge(pixmap, s_pos, m_pos, w_pos, palette.outline, 2.05, xf);
+    stroke_faded_quad_edge(pixmap, s_neg, m_neg, w_neg, palette.outline, 2.05, xf);
+
+    // 4. Open-wrist rounded mitten outline + oriented toe-bean creases
+    if let Some(paw_arc) =
+        build_open_paw_contour_path(paw_pos, (ux, uy), (nx, ny), paw_along, paw_across)
+    {
+        stroke_path(pixmap, &paw_arc, palette.outline, 2.0, LineCap::Round, xf);
+    }
+
+    let crease_col = with_alpha(palette.outline, 170);
+    for &bean_sign in &[-1.0_f32, 1.0] {
+        let u0 = paw_along * 0.24;
+        let u1 = paw_along * 0.78;
+        let n0 = bean_sign * paw_across * 0.30;
+        let n1 = bean_sign * paw_across * 0.33;
+        draw_line(
+            pixmap,
+            (paw_pos.0 + ux * u0 + nx * n0, paw_pos.1 + uy * u0 + ny * n0),
+            (paw_pos.0 + ux * u1 + nx * n1, paw_pos.1 + uy * u1 + ny * n1),
+            crease_col,
+            1.3,
+            xf,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3267,48 +3483,16 @@ fn draw_guest_foreground_prop_and_paws(
 ) {
     let cx = layout.cat_cx;
     let palette = &layout.palette;
+    let (l_pt, l_pulse, r_pt, r_pulse) = compute_guest_forepaws(layout, guest);
 
     match guest.prop {
-        CompanionProp::Pure => {
-            let pure_alpha = guest.pure_tap_alpha();
-            let (left_dy, left_pulse, right_dy, right_pulse) = if pure_alpha > 0.0 {
-                let lift = (pure_alpha * PI).sin() * 6.5;
-                match guest.pure_paw_side {
-                    PawSide::Left => (lift, pure_alpha, 0.0, 0.0),
-                    PawSide::Right => (0.0, 0.0, lift, pure_alpha),
-                }
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
-
-            let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0 + left_dy), -1.0);
-            let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0 + right_dy), 1.0);
-            draw_tapered_plush_arm(
-                pixmap,
-                palette,
-                layout.left_shoulder,
-                l_pt,
-                left_pulse,
-                -1.0,
-                xf,
-            );
-            draw_tapered_plush_arm(
-                pixmap,
-                palette,
-                layout.right_shoulder,
-                r_pt,
-                right_pulse,
-                1.0,
-                xf,
-            );
-        }
         CompanionProp::Keyboard => {
             let kb_rect = layout
                 .keyboard_rect
                 .unwrap_or(DesignRect::new(75.5, 222.0, 164.0, 54.0));
             let empty = BTreeSet::new();
             let typing_active = guest.is_typing_badge_visible();
-            let _ = draw_compact_65_keyboard(
+            draw_compact_65_keyboard(
                 pixmap,
                 palette,
                 kb_rect,
@@ -3317,17 +3501,6 @@ fn draw_guest_foreground_prop_and_paws(
                 typing_active,
                 xf,
             );
-            let bob = if typing_active {
-                (guest.typing_badge_timer_secs * 18.0).sin() * 3.0
-            } else {
-                0.0
-            };
-            let l_pt =
-                layout.adjust_paw_for_pose((cx - 24.0, kb_rect.y + 16.0 + bob.max(0.0)), -1.0);
-            let r_pt =
-                layout.adjust_paw_for_pose((cx + 24.0, kb_rect.y + 16.0 + (-bob).max(0.0)), 1.0);
-            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
-            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
         }
         CompanionProp::Book => {
             let book = DesignRect::new(cx - 48.0, 222.0, 96.0, 36.0);
@@ -3352,52 +3525,62 @@ fn draw_guest_foreground_prop_and_paws(
                 2.2,
                 xf,
             );
-            let l_pt = layout.adjust_paw_for_pose((cx - 24.0, 224.0), -1.0);
-            let r_pt = layout.adjust_paw_for_pose((cx + 24.0, 224.0), 1.0);
-            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
-            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
         }
-        CompanionProp::Cafe => {
-            let l_pt = layout.adjust_paw_for_pose((cx - 22.0, 220.0), -1.0);
-            let r_pt = layout.adjust_paw_for_pose((cx + 12.0, 220.0), 1.0);
-            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
-            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
-            let mug_x = cx + 30.0;
-            let mug_y = 229.0;
-            fill_ellipse(
-                pixmap,
-                mug_x,
-                mug_y + 11.0,
-                14.0,
-                4.5,
-                [0x8B, 0x5A, 0x2B, 0xFF],
-                xf,
-            );
-            fill_and_stroke_rounded_rect(
-                pixmap,
-                DesignRect::new(mug_x - 9.5, mug_y - 6.0, 19.0, 17.0),
-                4.0,
-                [0xFF, 0xF7, 0xED, 0xFF],
-                [0x47, 0x38, 0x2E, 0xFF],
-                1.6,
-                xf,
-            );
-            fill_ellipse(
-                pixmap,
-                mug_x,
-                mug_y - 4.5,
-                7.2,
-                2.5,
-                [0x7C, 0x4A, 0x27, 0xFF],
-                xf,
-            );
-        }
-        CompanionProp::Cushion | CompanionProp::Scratcher => {
-            let l_pt = layout.adjust_paw_for_pose((cx - 19.0, 219.0), -1.0);
-            let r_pt = layout.adjust_paw_for_pose((cx + 19.0, 219.0), 1.0);
-            draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, l_pt, 0.0, -1.0, xf);
-            draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, r_pt, 0.0, 1.0, xf);
-        }
+        CompanionProp::Pure
+        | CompanionProp::Cafe
+        | CompanionProp::Cushion
+        | CompanionProp::Scratcher => {}
+    }
+
+    draw_tapered_plush_arm(
+        pixmap,
+        palette,
+        layout.left_shoulder,
+        l_pt,
+        l_pulse,
+        -1.0,
+        xf,
+    );
+    draw_tapered_plush_arm(
+        pixmap,
+        palette,
+        layout.right_shoulder,
+        r_pt,
+        r_pulse,
+        1.0,
+        xf,
+    );
+
+    if guest.prop == CompanionProp::Cafe {
+        let mug_x = cx + 30.0;
+        let mug_y = 229.0;
+        fill_ellipse(
+            pixmap,
+            mug_x,
+            mug_y + 11.0,
+            14.0,
+            4.5,
+            [0x8B, 0x5A, 0x2B, 0xFF],
+            xf,
+        );
+        fill_and_stroke_rounded_rect(
+            pixmap,
+            DesignRect::new(mug_x - 9.5, mug_y - 6.0, 19.0, 17.0),
+            4.0,
+            [0xFF, 0xF7, 0xED, 0xFF],
+            [0x47, 0x38, 0x2E, 0xFF],
+            1.6,
+            xf,
+        );
+        fill_ellipse(
+            pixmap,
+            mug_x,
+            mug_y - 4.5,
+            7.2,
+            2.5,
+            [0x7C, 0x4A, 0x27, 0xFF],
+            xf,
+        );
     }
 }
 

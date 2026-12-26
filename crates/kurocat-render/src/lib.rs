@@ -1129,4 +1129,251 @@ mod tests {
             "expected ~12.5% guest hover-faded alpha (~32), got {guest_max_alpha}"
         );
     }
+
+    #[test]
+    fn idle_paws_stay_tucked_at_chest_reach_keyboard_or_mouse_on_input_and_tuck_back_cleanly() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        let base_pet = PetState::new("ragdoll");
+        let rest_frame = renderer.render_frame(&RenderScene::main(base_pet.clone()), 315, 330, 1.0);
+
+        // 1. Right-hand keystroke reaches right paw down onto right keyboard, then tucks completely
+        // back off the keyboard ~0.55-0.70s after key release so keyboard pixels return to bare rest!
+        let mut typing_pet = base_pet.clone();
+        typing_pet.set_show_key_bubbles(false);
+        typing_pet.on_key_down("KeyK", Some(PawSide::Right));
+        typing_pet.tick(0.06);
+        let strike_frame =
+            renderer.render_frame(&RenderScene::main(typing_pet.clone()), 315, 330, 1.0);
+
+        let mut kb_reach_diffs = 0_usize;
+        for y in 222..264 {
+            for x in 168..244 {
+                if rest_frame.surface.pixel_at(x, y) != strike_frame.surface.pixel_at(x, y) {
+                    kb_reach_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            kb_reach_diffs >= 250,
+            "expected right paw to visibly reach onto right keyboard keycaps, got {kb_reach_diffs} diff px"
+        );
+
+        // Release key and wait ~0.70s: paw must tuck all the way back off the keyboard!
+        typing_pet.on_key_up("KeyK");
+        for _ in 0..24 {
+            typing_pet.tick(1.0 / 30.0); // 0.80s
+        }
+        assert_eq!(typing_pet.pose().right_paw_reach, 0.0);
+        let post_type_frame = renderer.render_frame(&RenderScene::main(typing_pet), 315, 330, 1.0);
+        let mut kb_lingering_diffs = 0_usize;
+        for y in 222..264 {
+            for x in 168..244 {
+                if rest_frame.surface.pixel_at(x, y) != post_type_frame.surface.pixel_at(x, y) {
+                    kb_lingering_diffs += 1;
+                }
+            }
+        }
+        assert_eq!(
+            kb_lingering_diffs, 0,
+            "expected keyboard region to be 100% clear of right paw after tucking back, got {kb_lingering_diffs} diff px"
+        );
+
+        // 2. At rest, left paw must NOT sit on the mouse pad (x: 24..76, y: 228..274):
+        // clicking mouse at default centered cursor reaches paw onto the mouse pad, and waiting ~0.90s
+        // tucks the paw back off the mouse pad so mouse pad pixels match bare rest!
+        let mut mouse_pet = base_pet;
+        mouse_pet.on_mouse_click();
+        mouse_pet.tick(0.08);
+        let mouse_reach_frame =
+            renderer.render_frame(&RenderScene::main(mouse_pet.clone()), 315, 330, 1.0);
+
+        // Even past the 0.14s click highlight (at t = 0.22s while paw is still holding on mouse),
+        // the mouse pad has the cat's paw visibly resting on it compared to tucked idle!
+        mouse_pet.tick(0.14);
+        let mouse_hold_frame =
+            renderer.render_frame(&RenderScene::main(mouse_pet.clone()), 315, 330, 1.0);
+        let mut pad_paw_diffs = 0_usize;
+        for y in 228..272 {
+            for x in 24..76 {
+                if rest_frame.surface.pixel_at(x, y) != mouse_hold_frame.surface.pixel_at(x, y) {
+                    pad_paw_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            pad_paw_diffs >= 220,
+            "expected mouse paw on mouse pad during active hold vs bare mouse pad at rest, got {pad_paw_diffs}"
+        );
+
+        // Wait until mouse inactivity tuck completes (~0.90s total): mouse pad returns to bare rest!
+        for _ in 0..24 {
+            mouse_pet.tick(1.0 / 30.0);
+        }
+        assert_eq!(mouse_pet.pose().mouse_paw_reach, 0.0);
+        let mouse_tucked_frame =
+            renderer.render_frame(&RenderScene::main(mouse_pet), 315, 330, 1.0);
+        let mut pad_lingering_diffs = 0_usize;
+        for y in 228..272 {
+            for x in 24..76 {
+                if rest_frame.surface.pixel_at(x, y) != mouse_tucked_frame.surface.pixel_at(x, y) {
+                    pad_lingering_diffs += 1;
+                }
+            }
+        }
+        assert_eq!(
+            pad_lingering_diffs, 0,
+            "expected mouse pad to return to bare paw-free pixels after tucking back, got {pad_lingering_diffs}"
+        );
+
+        // Analytic Hit-Mask recall stays >= 98.5% during active reach frames
+        for frame in [
+            &rest_frame,
+            &strike_frame,
+            &mouse_reach_frame,
+            &mouse_hold_frame,
+        ] {
+            assert_transparent_corners_and_premultiplied(&frame.surface);
+            assert_compact_valid_hit_mask(frame);
+            let mut visible = 0_usize;
+            let mut covered = 0_usize;
+            for py in 0..330 {
+                for px in 0..315 {
+                    if frame.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                        visible += 1;
+                        if frame
+                            .hit_mask
+                            .iter()
+                            .any(|r| r.contains(px as i32, py as i32))
+                        {
+                            covered += 1;
+                        }
+                    }
+                }
+            }
+            let recall = (covered as f64) / (visible.max(1) as f64);
+            assert!(
+                recall >= 0.985,
+                "expected hit-mask recall >= 98.5% across paw reach states, got {:.4}",
+                recall
+            );
+        }
+    }
+
+    #[test]
+    fn chibi_head_ears_and_seamless_faded_shoulder_arms_render_without_seams_or_clipping() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        // 1. Snow-white solid coat exposes any harsh dark outline seam at the shoulder root!
+        let idle_white = PetState::new("white");
+        let idle_frame =
+            renderer.render_frame(&RenderScene::main(idle_white.clone()), 315, 330, 1.0);
+
+        // Upper left & right shoulder roots (inside chest fur, t = 0..0.30 of arm) must melt
+        // seamlessly into the coat with ZERO dark outline pixels (r < 195).
+        let mut idle_shoulder_seam_px = 0_usize;
+        for y in 147..160 {
+            for x in (123..146).chain(182..205) {
+                if let Some([r, _g, _b, a]) = idle_frame.surface.pixel_at(x, y) {
+                    assert_eq!(a, 255, "expected solid coat pixel at ({x}, {y})");
+                    if r < 195 {
+                        idle_shoulder_seam_px += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            idle_shoulder_seam_px, 0,
+            "expected zero harsh dark outline seam pixels at tucked shoulder root, got {idle_shoulder_seam_px}"
+        );
+
+        // Lower tucked mitten paws (y: 182..195, x: 136..192) still have crisp outline/toe-bean ink!
+        let mut lower_paw_ink_px = 0_usize;
+        for y in 182..195 {
+            for x in 136..192 {
+                if let Some([r, _g, _b, a]) = idle_frame.surface.pixel_at(x, y) {
+                    if a == 255 && r < 185 {
+                        lower_paw_ink_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            lower_paw_ink_px >= 24,
+            "expected defined lower mitten contour & toe-beans, got only {lower_paw_ink_px} ink px"
+        );
+
+        // Even when left arm reaches outward to the mouse, the shoulder merge cap erases the body
+        // contour seam across the shoulder root interior!
+        let mut reaching_white = idle_white;
+        reaching_white.on_mouse_click();
+        reaching_white.tick(0.08);
+        let reach_frame = renderer.render_frame(&RenderScene::main(reaching_white), 315, 330, 1.0);
+        let mut reach_shoulder_seam_px = 0_usize;
+        for y in 149..159 {
+            for x in 124..140 {
+                if let Some([r, _g, _b, a]) = reach_frame.surface.pixel_at(x, y) {
+                    if a == 255 && r < 195 {
+                        reach_shoulder_seam_px += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            reach_shoulder_seam_px, 0,
+            "expected shoulder merge cap to eliminate dark body-outline seam when arm reaches out, got {reach_shoulder_seam_px}"
+        );
+
+        // 2. Proportional chibi ears & fuller cheeks on larger head without canvas clipping
+        let mut min_ear_x = 315_u32;
+        let mut max_ear_x = 0_u32;
+        for x in 0..315 {
+            if idle_frame.surface.alpha_at(x, 66) >= 200 {
+                min_ear_x = min_ear_x.min(x);
+                max_ear_x = max_ear_x.max(x);
+            }
+        }
+        let ear_span = max_ear_x.saturating_sub(min_ear_x);
+        assert!(
+            ear_span >= 80,
+            "expected wider chibi ear span (>= 80px at y=66) matching larger head, got {ear_span}"
+        );
+
+        // Widest plush British Shorthair ("gray", width_scale=1.04) leaned/tilted stays strictly
+        // inside 315x330 with >= 10px transparent outer margin at 1.0x, 2.0x, and 2.6667x
+        let mut widest_pet = PetState::new("gray");
+        widest_pet.set_cursor_target(0.0, 0.2);
+        for _ in 0..20 {
+            widest_pet.tick(1.0 / 30.0);
+        }
+        let widest_scene = RenderScene::main(widest_pet);
+        for (pw, ph, scale) in [
+            (315_u32, 330_u32, 1.0_f32),
+            (630, 660, 2.0),
+            (840, 880, 2.6667),
+        ] {
+            let f = renderer.render_frame(&widest_scene, pw, ph, scale);
+            assert_transparent_corners_and_premultiplied(&f.surface);
+            assert_compact_valid_hit_mask(&f);
+            let margin = (8.0 * scale).floor() as u32;
+            for x in 0..pw {
+                for y in (0..margin).chain((ph - margin)..ph) {
+                    assert_eq!(
+                        f.surface.alpha_at(x, y),
+                        0,
+                        "clipping near top/bottom border ({x}, {y}) at scale {scale}"
+                    );
+                }
+            }
+            for y in 0..ph {
+                for x in (0..margin).chain((pw - margin)..pw) {
+                    assert_eq!(
+                        f.surface.alpha_at(x, y),
+                        0,
+                        "clipping near left/right border ({x}, {y}) at scale {scale}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Pure deterministic domain state machines for the host pet (`PetState`) and
 //! visiting friend (`GuestPetState`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,14 @@ pub struct PetState {
     pub cursor_position: [f32; 2],
     /// Active logical key identifiers currently held down.
     pub pressed_keys: BTreeSet<String>,
+    /// Most recent key identifier struck by the left paw (keeps reach target steady during linger/tuck).
+    #[serde(default)]
+    pub last_left_key_id: Option<String>,
+    /// Most recent key identifier struck by the right paw (keeps reach target steady during linger/tuck).
+    #[serde(default)]
+    pub last_right_key_id: Option<String>,
+    #[serde(default)]
+    held_key_paws: BTreeMap<String, PawSide>,
     /// Active rising/fading floating keycap pop-up bubbles (`showKeyBubbles`).
     #[serde(default)]
     pub key_bubbles: Vec<FloatingKeyBubble>,
@@ -90,6 +98,9 @@ impl PetState {
             cursor_target: [0.5, 0.5],
             cursor_position: [0.5, 0.5],
             pressed_keys: BTreeSet::new(),
+            last_left_key_id: None,
+            last_right_key_id: None,
+            held_key_paws: BTreeMap::new(),
             key_bubbles: Vec::new(),
             left_paw_timer_secs: 0.0,
             right_paw_timer_secs: 0.0,
@@ -145,6 +156,7 @@ impl PetState {
         self.rig.set_paused(paused);
         if paused {
             self.pressed_keys.clear();
+            self.held_key_paws.clear();
             self.key_bubbles.clear();
             self.left_paw_timer_secs = 0.0;
             self.right_paw_timer_secs = 0.0;
@@ -152,6 +164,13 @@ impl PetState {
             self.rig.right_paw_timer_secs = 0.0;
             self.rig.mouse_click_timer_secs = 0.0;
         }
+    }
+
+    fn sync_held_key_paws(&mut self) {
+        let has_left = self.held_key_paws.values().any(|&p| p == PawSide::Left);
+        let has_right = self.held_key_paws.values().any(|&p| p == PawSide::Right);
+        self.rig.set_key_held(PawSide::Left, has_left);
+        self.rig.set_key_held(PawSide::Right, has_right);
     }
 
     /// Toggle `paused` state and return the new `paused` boolean.
@@ -192,10 +211,18 @@ impl PetState {
 
         let paw = preferred_paw.unwrap_or_else(|| self.last_strike_paw.opposite());
         self.last_strike_paw = paw;
+        self.held_key_paws.insert(key.clone(), paw);
         match paw {
-            PawSide::Left => self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
-            PawSide::Right => self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS,
+            PawSide::Left => {
+                self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                self.last_left_key_id = Some(key.clone());
+            }
+            PawSide::Right => {
+                self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                self.last_right_key_id = Some(key.clone());
+            }
         }
+        self.sync_held_key_paws();
         if self.show_key_bubbles {
             if let Some(bubble) = FloatingKeyBubble::from_key_id(&key) {
                 if self.key_bubbles.len() >= MAX_ACTIVE_KEY_BUBBLES {
@@ -215,9 +242,17 @@ impl PetState {
         self.rig.on_mouse_click();
     }
 
+    /// Update whether at least one global mouse/trackpad button is held down.
+    pub fn set_mouse_button_held(&mut self, held: bool) {
+        self.rig.set_mouse_button_held(!self.paused && held);
+    }
+
     /// Record a key-up event, removing `key_id` from `pressed_keys`.
     pub fn on_key_up(&mut self, key_id: &str) {
-        self.pressed_keys.remove(key_id.trim());
+        let trimmed = key_id.trim();
+        self.pressed_keys.remove(trimmed);
+        self.held_key_paws.remove(trimmed);
+        self.sync_held_key_paws();
     }
 
     /// Trigger an immediate blink closure.
@@ -1086,6 +1121,97 @@ mod tests {
         assert_eq!(
             pose1, pose2,
             "guest CatPose must remain static across ticks in DeepSleepStatic"
+        );
+    }
+
+    #[test]
+    fn paws_stay_tucked_at_rest_reach_on_key_or_mouse_hold_and_tuck_back_after_inactivity() {
+        let mut pet = PetState::new("ragdoll");
+        let rest = pet.pose();
+        assert_eq!(rest.left_paw_reach, 0.0);
+        assert_eq!(rest.right_paw_reach, 0.0);
+        assert_eq!(rest.mouse_paw_reach, 0.0);
+
+        // 1. Holding a left-hand key keeps left_paw_reach extended well past 0.55s until released
+        pet.on_key_down("KeyF", Some(PawSide::Left));
+        for _ in 0..30 {
+            pet.tick(1.0 / 30.0); // 1.0s held
+        }
+        let held_pose = pet.pose();
+        assert!(
+            held_pose.left_paw_reach > 0.92,
+            "held left key must keep left_paw_reach extended, got {}",
+            held_pose.left_paw_reach
+        );
+        assert_eq!(held_pose.right_paw_reach, 0.0);
+        assert_eq!(held_pose.mouse_paw_reach, 0.0);
+        assert_eq!(pet.last_left_key_id.as_deref(), Some("KeyF"));
+
+        // Release key -> smoothly tucks back to chest around ~0.55s..0.65s
+        pet.on_key_up("KeyF");
+        pet.tick(0.20);
+        assert!(
+            pet.pose().left_paw_reach > 0.85,
+            "paw should stay poised briefly for follow-up typing"
+        );
+        for _ in 0..15 {
+            pet.tick(0.03); // +0.45s => 0.65s total after key release
+        }
+        assert!(
+            pet.pose().left_paw_reach < 0.08,
+            "expected left paw to tuck back to chest ~0.55-0.65s after typing stops, got {}",
+            pet.pose().left_paw_reach
+        );
+
+        // 2. Zero-delta cursor updates do NOT extend mouse paw; real movement smoothly reaches out
+        pet.set_cursor_target(0.5, 0.5);
+        pet.tick(0.10);
+        assert_eq!(
+            pet.pose().mouse_paw_reach,
+            0.0,
+            "unchanged cursor_target must keep mouse paw tucked"
+        );
+
+        pet.set_cursor_target(0.78, 0.32);
+        for _ in 0..8 {
+            pet.tick(1.0 / 30.0);
+        }
+        assert!(
+            pet.pose().mouse_paw_reach > 0.85,
+            "active mouse movement should smoothly extend mouse_paw_reach, got {}",
+            pet.pose().mouse_paw_reach
+        );
+
+        // Holding mouse button keeps mouse paw extended; releasing tucks back after ~0.75-0.85s
+        pet.set_mouse_button_held(true);
+        for _ in 0..30 {
+            pet.tick(1.0 / 30.0); // 1.0s held
+        }
+        assert!(pet.pose().mouse_paw_reach > 0.95);
+
+        pet.set_mouse_button_held(false);
+        pet.tick(0.35);
+        assert!(pet.pose().mouse_paw_reach > 0.85);
+        for _ in 0..17 {
+            pet.tick(0.03); // +0.51s => 0.86s total after mouse release
+        }
+        assert!(
+            pet.pose().mouse_paw_reach < 0.08,
+            "expected mouse paw to tuck back ~0.75-0.85s after mouse activity stops, got {}",
+            pet.pose().mouse_paw_reach
+        );
+
+        // 3. Starting scruff drag while mouse paw is extended smoothly tucks mouse_paw_reach
+        pet.on_mouse_click();
+        pet.tick(0.05);
+        assert!(pet.pose().mouse_paw_reach > 0.80);
+        pet.on_drag_start();
+        for _ in 0..18 {
+            pet.tick(1.0 / 30.0);
+        }
+        assert!(
+            pet.pose().mouse_paw_reach < 0.05,
+            "scruff drag should smoothly clear mouse_paw_reach so release lands in chest tuck"
         );
     }
 }

@@ -299,6 +299,7 @@ pub struct DaemonCore {
     compositor_hidden: bool,
     pub input_status: InputAccessStatus,
     pub virtual_cursor: [f32; 2],
+    held_mouse_buttons: std::collections::BTreeSet<kurocat_input::MouseBtn>,
     pub visit: VisitStatusSummary,
     pub door_policy: DoorPolicy,
     pub pending_incoming_knock: Option<VisitIncomingKnock>,
@@ -369,6 +370,7 @@ impl DaemonCore {
             compositor_hidden: false,
             input_status,
             virtual_cursor: [0.5, 0.5],
+            held_mouse_buttons: std::collections::BTreeSet::new(),
             visit,
             door_policy,
             pending_incoming_knock: None,
@@ -1293,7 +1295,9 @@ impl DaemonCore {
 
         match event {
             GlobalInputEvent::PauseHotkeyTriggered => {
-                self.pet.toggle_paused();
+                if self.pet.toggle_paused() {
+                    self.held_mouse_buttons.clear();
+                }
                 if self.effective_visible() {
                     effects.push(self.update_main_scene_effect());
                 }
@@ -1355,8 +1359,13 @@ impl DaemonCore {
                     self.pet.set_cursor_target(nx, ny);
                 }
             }
-            GlobalInputEvent::MouseButton { pressed: true, .. } => {
+            GlobalInputEvent::MouseButton {
+                button,
+                pressed: true,
+            } => {
                 if !self.pet.paused {
+                    self.held_mouse_buttons.insert(button);
+                    self.pet.set_mouse_button_held(true);
                     self.pet.on_mouse_click();
                     effects.push(DaemonEffect::PlaySound(SoundCue::MouseClick));
                     if self.effective_visible() {
@@ -1364,7 +1373,14 @@ impl DaemonCore {
                     }
                 }
             }
-            GlobalInputEvent::MouseButton { pressed: false, .. } => {}
+            GlobalInputEvent::MouseButton {
+                button,
+                pressed: false,
+            } => {
+                self.held_mouse_buttons.remove(&button);
+                self.pet
+                    .set_mouse_button_held(!self.held_mouse_buttons.is_empty());
+            }
         }
 
         effects
@@ -1721,6 +1737,9 @@ impl DaemonCore {
             }
             PanelCommand::SetPaused { paused } => {
                 if self.pet.paused != paused {
+                    if paused {
+                        self.held_mouse_buttons.clear();
+                    }
                     self.pet.set_paused(paused);
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
