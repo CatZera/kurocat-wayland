@@ -1335,14 +1335,29 @@ mod tests {
         }
         let ear_span = max_ear_x.saturating_sub(min_ear_x);
         assert!(
-            ear_span >= 80,
-            "expected wider chibi ear span (>= 80px at y=66) matching larger head, got {ear_span}"
+            ear_span >= 86,
+            "expected wider chibi ear span (>= 86px at y=66) matching larger head, got {ear_span}"
         );
 
-        // Widest plush British Shorthair ("gray", width_scale=1.04) leaned/tilted stays strictly
-        // inside 315x330 with >= 10px transparent outer margin at 1.0x, 2.0x, and 2.6667x
+        // Rendered opaque chibi cheek half-width (y=113) exceeds trimmed lower-body thigh half-width (y=192)
+        let left_opaque_extent = |y: u32| -> u32 {
+            (0..164)
+                .find(|&x| idle_frame.surface.alpha_at(x, y) == 255)
+                .map(|min_x| 164 - min_x)
+                .unwrap_or(0)
+        };
+        let cheek_hw = left_opaque_extent(113);
+        let thigh_hw = left_opaque_extent(192);
+        assert!(
+            cheek_hw > thigh_hw,
+            "expected rendered chibi cheek half-width ({cheek_hw}) > thigh half-width ({thigh_hw})"
+        );
+
+        // Widest plush British Shorthair ("gray", width_scale=1.04) leaned/tilted with chin-scratch
+        // hearts stays strictly inside 315x330 with >= 8px transparent outer margin across 1.0x/2.0x/2.6667x
         let mut widest_pet = PetState::new("gray");
         widest_pet.set_cursor_target(0.0, 0.2);
+        widest_pet.trigger_click_reaction(kurocat_core::ClickTarget::Chin);
         for _ in 0..20 {
             widest_pet.tick(1.0 / 30.0);
         }

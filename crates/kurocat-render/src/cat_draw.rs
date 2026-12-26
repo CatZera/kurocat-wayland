@@ -301,14 +301,14 @@ impl SceneLayout {
         let head_center =
             pose.spine_point_in(0.24, cat_cx, CANONICAL_CAT_TOP_Y, CANONICAL_CAT_HEIGHT);
 
-        let parallax_x = pose.face_turn_x * 7.2;
-        let parallax_y = pose.face_turn_y * 3.0 - pose.chin_lift * 4.5;
+        let parallax_x = pose.face_turn_x * 7.6;
+        let parallax_y = pose.face_turn_y * 3.2 - pose.chin_lift * 4.6;
         let parallax = (parallax_x, parallax_y);
 
-        let nose_center = pose.rotate_around_head(head_center, parallax_x, 12.2 + parallax_y);
+        let nose_center = pose.rotate_around_head(head_center, parallax_x, 12.6 + parallax_y);
         let chin_center =
-            pose.rotate_around_head(head_center, parallax_x * 0.72, 31.0 + parallax_y * 0.6);
-        let head_zone_center = pose.rotate_around_head(head_center, 0.0, -11.5);
+            pose.rotate_around_head(head_center, parallax_x * 0.72, 31.8 + parallax_y * 0.6);
+        let head_zone_center = pose.rotate_around_head(head_center, 0.0, -12.0);
 
         let ears = [
             compute_ear_geom(&pose, head_center, -1.0, width_scale),
@@ -319,8 +319,8 @@ impl SceneLayout {
         let foot_drop = sc * 6.5;
         let foot_sway = sc * pose.scruff_swing * 7.0;
         let hind_paws = [
-            (base_pt.0 - 34.0 + foot_sway, base_pt.1 - 5.0 + foot_drop),
-            (base_pt.0 + 34.0 + foot_sway, base_pt.1 - 5.0 + foot_drop),
+            (base_pt.0 - 32.8 + foot_sway, base_pt.1 - 5.0 + foot_drop),
+            (base_pt.0 + 32.8 + foot_sway, base_pt.1 - 5.0 + foot_drop),
         ];
 
         let sh_l_contour = (
@@ -442,8 +442,8 @@ fn compute_ear_geom(
     };
     let twitch_ang = side_sign * (twitch * PI).sin() * 0.24;
 
-    let bo_local = (side_sign * 46.2 * asym + ear_px, -10.0);
-    let bi_local = (side_sign * 12.5 * asym + ear_px, -29.0);
+    let bo_local = (side_sign * 49.8 * asym + ear_px, -10.5);
+    let bi_local = (side_sign * 13.6 * asym + ear_px, -30.5);
     let pivot = (
         (bo_local.0 + bi_local.0) * 0.5,
         (bo_local.1 + bi_local.1) * 0.5,
@@ -457,16 +457,16 @@ fn compute_ear_geom(
     };
 
     let tip_raw = (
-        side_sign * (38.2 * asym + airplane_spread) + ear_px,
-        -53.2 - perk_lift + airplane_drop,
+        side_sign * (41.4 * asym + airplane_spread) + ear_px,
+        -55.8 - perk_lift + airplane_drop,
     );
     let tip_local = rot_twitch(tip_raw);
 
-    let io_local = (side_sign * 40.4 * asym + ear_px, -15.2);
-    let ib_local = (side_sign * 19.5 * asym + ear_px, -27.0);
+    let io_local = (side_sign * 43.6 * asym + ear_px, -15.8);
+    let ib_local = (side_sign * 21.0 * asym + ear_px, -28.4);
     let it_local = rot_twitch((
-        side_sign * (36.2 * asym + airplane_spread * 0.85) + ear_px,
-        -44.4 - perk_lift * 0.85 + airplane_drop * 0.85,
+        side_sign * (39.2 * asym + airplane_spread * 0.85) + ear_px,
+        -46.6 - perk_lift * 0.85 + airplane_drop * 0.85,
     ));
 
     EarGeom {
@@ -596,8 +596,8 @@ fn hit_test_layout(
     if point_in_rotated_ellipse(
         (dx, dy),
         layout.nose_center,
-        15.8,
-        12.2,
+        16.8,
+        12.6,
         layout.pose.head_tilt,
     ) {
         return HitZone::Nose;
@@ -607,8 +607,8 @@ fn hit_test_layout(
     if point_in_rotated_ellipse(
         (dx, dy),
         layout.chin_center,
-        24.5,
-        11.0,
+        26.4,
+        11.4,
         layout.pose.head_tilt,
     ) {
         return HitZone::Chin;
@@ -665,8 +665,8 @@ fn point_in_cat_head(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
     if point_in_rotated_ellipse(
         (dx, dy),
         layout.head_zone_center,
-        50.5 * layout.width_scale,
-        29.5,
+        54.5 * layout.width_scale,
+        31.0,
         layout.pose.head_tilt,
     ) {
         return true;
@@ -674,8 +674,8 @@ fn point_in_cat_head(layout: &SceneLayout, dx: f32, dy: f32) -> bool {
     point_in_rotated_ellipse(
         (dx, dy),
         layout.head_center,
-        52.5 * layout.width_scale,
-        36.0,
+        56.8 * layout.width_scale,
+        37.5,
         layout.pose.head_tilt,
     )
 }
@@ -891,12 +891,12 @@ pub(crate) fn point_in_triangle_2d(p: (f32, f32), tri: [(f32, f32); 3]) -> bool 
 fn whisker_segments(layout: &SceneLayout, sign: f32) -> [((f32, f32), (f32, f32)); 2] {
     [
         (
-            layout.face_pt(sign * 38.5, 11.2),
-            layout.face_pt(sign * 54.8, 8.4),
+            layout.face_pt(sign * 41.6, 11.6),
+            layout.face_pt(sign * 59.0, 8.8),
         ),
         (
-            layout.face_pt(sign * 38.5, 15.8),
-            layout.face_pt(sign * 54.2, 18.0),
+            layout.face_pt(sign * 41.6, 16.2),
+            layout.face_pt(sign * 58.4, 18.5),
         ),
     ]
 }
@@ -913,13 +913,11 @@ pub(crate) fn for_each_scene_analytic_primitive(
     // 1. Continuous deformed mochi head+torso slices (crown + 11 overlapping horizontal capsules + base)
     emit(AnalyticPrimitive::Ellipse {
         cx: layout.crown_pt.0,
-        cy: layout.crown_pt.1 + 2.5,
-        rx: 33.5 * layout.width_scale,
-        ry: 11.0,
+        cy: layout.crown_pt.1 + 2.2,
+        rx: 36.8 * layout.width_scale,
+        ry: 11.6,
     });
-    for i in 0..11 {
-        let lp = layout.left_pts[i];
-        let rp = layout.right_pts[i];
+    for (&lp, &rp) in layout.left_pts.iter().zip(&layout.right_pts) {
         let dx = rp.0 - lp.0;
         let dy = rp.1 - lp.1;
         let len = dx.hypot(dy).max(1.0);
@@ -929,13 +927,13 @@ pub(crate) fn for_each_scene_analytic_primitive(
         emit(AnalyticPrimitive::Capsule {
             a: (lp.0 + ux * inset, lp.1 + uy * inset),
             b: (rp.0 - ux * inset, rp.1 - uy * inset),
-            radius: 10.2,
+            radius: 10.6,
         });
     }
     emit(AnalyticPrimitive::Ellipse {
         cx: layout.base_pt.0,
         cy: layout.base_pt.1 - 2.0,
-        rx: 35.0,
+        rx: 33.8,
         ry: 8.5,
     });
 
@@ -947,12 +945,12 @@ pub(crate) fn for_each_scene_analytic_primitive(
         emit(AnalyticPrimitive::Capsule {
             a: ear.base_outer,
             b: ear.tip,
-            radius: 4.2,
+            radius: 4.4,
         });
         emit(AnalyticPrimitive::Capsule {
             a: ear.tip,
             b: ear.base_inner,
-            radius: 3.6,
+            radius: 3.8,
         });
     }
     for &sign in &[-1.0_f32, 1.0] {
@@ -1014,29 +1012,29 @@ pub(crate) fn for_each_scene_analytic_primitive(
 
     // 4. Micro-expression FX overlays (sleepy zZ, dizzy stars, chin hearts, head-pet sparkles)
     if pose.expression == PetExpression::Sleepy || pose.sleep_amount > 0.55 {
-        let z_anchor = layout.head_pt(46.0, -27.0);
+        let z_anchor = layout.head_pt(49.5, -28.0);
         emit(AnalyticPrimitive::RoundedRect {
             rect: DesignRect::new(z_anchor.0 - 8.0, z_anchor.1 - 11.0, 22.0, 22.0),
             radius: 3.0,
         });
     }
     if pose.dizzy_amount > 0.08 {
-        let halo = layout.head_pt(0.0, -43.0);
+        let halo = layout.head_pt(0.0, -45.0);
         emit(AnalyticPrimitive::Ellipse {
             cx: halo.0,
             cy: halo.1,
-            rx: 34.0,
-            ry: 11.0,
+            rx: 36.0,
+            ry: 11.5,
         });
     }
     if pose.chin_scratch_amount > 0.10 || pose.head_pet_amount > 0.10 {
         for &sign in &[-1.0_f32, 1.0] {
-            let hp = layout.head_pt(sign * 47.0, -19.0);
+            let hp = layout.head_pt(sign * 50.5, -19.5);
             emit(AnalyticPrimitive::Ellipse {
                 cx: hp.0,
                 cy: hp.1,
-                rx: 9.5,
-                ry: 9.5,
+                rx: 10.0,
+                ry: 10.0,
             });
         }
     }
@@ -1983,16 +1981,16 @@ fn build_continuous_mochi_path(layout: &SceneLayout) -> Option<Path> {
     let mid_l01 = ((l0.0 + l1.0) * 0.5, (l0.1 + l1.1) * 0.5);
     let mid_r01 = ((r0.0 + r1.0) * 0.5, (r0.1 + r1.1) * 0.5);
     let crown_ctrl = (
-        layout.crown_pt.0 + 4.2 * sin_h,
-        layout.crown_pt.1 - 4.2 * cos_h,
+        layout.crown_pt.0 + 4.6 * sin_h,
+        layout.crown_pt.1 - 4.6 * cos_h,
     );
     let crown_left = (
-        l0.0 + 12.0 * cos_h + 6.2 * sin_h,
-        l0.1 + 12.0 * sin_h - 6.2 * cos_h,
+        l0.0 + 13.0 * cos_h + 6.7 * sin_h,
+        l0.1 + 13.0 * sin_h - 6.7 * cos_h,
     );
     let crown_right = (
-        r0.0 - 12.0 * cos_h + 6.2 * sin_h,
-        r0.1 - 12.0 * sin_h - 6.2 * cos_h,
+        r0.0 - 13.0 * cos_h + 6.7 * sin_h,
+        r0.1 - 13.0 * sin_h - 6.7 * cos_h,
     );
 
     let mut pb = PathBuilder::new();
@@ -2099,8 +2097,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         CANONICAL_CAT_HEIGHT,
     );
     let swell = pose.belly_swell * (1.0 + pose.squash * 0.048);
-    let muzzle_pt = layout.face_pt(0.0, 16.5);
-    let crown_sheen = layout.head_pt(0.0, -21.0);
+    let muzzle_pt = layout.face_pt(0.0, 17.0);
+    let crown_sheen = layout.head_pt(0.0, -22.2);
 
     match palette.pattern {
         BreedPattern::Solid => {
@@ -2108,8 +2106,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 crown_sheen.0,
                 crown_sheen.1,
-                19.0,
-                5.4,
+                20.8,
+                5.8,
                 with_alpha(palette.fur_secondary, 175),
                 xf,
             );
@@ -2117,8 +2115,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 muzzle_pt.0,
                 muzzle_pt.1,
-                17.5,
-                11.5,
+                19.0,
+                12.2,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2126,8 +2124,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 belly_sp.0,
                 belly_sp.1 + 2.0,
-                22.5 * swell,
-                26.5,
+                21.8 * swell,
+                26.0,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2135,8 +2133,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         BreedPattern::Bicolor => {
             // Ragdoll inverted-V bicolor mask following deformed temple/cheek slices
             for &(sign, side_pts) in &[(-1.0_f32, &layout.left_pts), (1.0, &layout.right_pts)] {
-                let top_anchor = layout.head_pt(sign * 2.5, -25.5);
-                let inner_eye = layout.face_pt(sign * 11.5, -3.5);
+                let top_anchor = layout.head_pt(sign * 2.8, -26.8);
+                let inner_eye = layout.face_pt(sign * 12.4, -3.5);
                 let cheek_mid = side_pts[2];
                 let mut patch = PathBuilder::new();
                 patch.move_to(top_anchor.0, top_anchor.1);
@@ -2157,8 +2155,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 muzzle_pt.0,
                 muzzle_pt.1,
-                20.0,
-                13.0,
+                21.6,
+                13.8,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2166,8 +2164,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 belly_sp.0,
                 belly_sp.1 + 1.0,
-                27.5 * swell,
-                30.0,
+                26.5 * swell,
+                29.5,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2177,8 +2175,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 muzzle_pt.0,
                 muzzle_pt.1 + 0.5,
-                20.5,
-                12.5,
+                22.0,
+                13.2,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2186,16 +2184,16 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 belly_sp.0,
                 belly_sp.1 + 2.0,
-                23.5 * swell,
-                27.5,
+                22.6 * swell,
+                27.0,
                 palette.belly_muzzle,
                 xf,
             );
             // Forehead tabby "M" stripes rotating with head_tilt + parallax
             for &(ox, top_y, bot_y, w) in &[
-                (0.0_f32, -25.0_f32, -11.5_f32, 3.1_f32),
-                (-9.8, -23.5, -12.5, 2.7),
-                (9.8, -23.5, -12.5, 2.7),
+                (0.0_f32, -26.4_f32, -12.0_f32, 3.2_f32),
+                (-10.6, -24.8, -13.0, 2.8),
+                (10.6, -24.8, -13.0, 2.8),
             ] {
                 draw_line(
                     pixmap,
@@ -2210,16 +2208,16 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
             for &sign in &[-1.0_f32, 1.0] {
                 draw_line(
                     pixmap,
-                    layout.face_pt(sign * 34.5, 4.2),
-                    layout.face_pt(sign * 44.5, 2.0),
+                    layout.face_pt(sign * 36.0, 4.4),
+                    layout.face_pt(sign * 45.8, 2.1),
                     palette.fur_secondary,
                     2.3,
                     xf,
                 );
                 draw_line(
                     pixmap,
-                    layout.face_pt(sign * 33.5, 10.0),
-                    layout.face_pt(sign * 43.5, 10.8),
+                    layout.face_pt(sign * 35.0, 10.4),
+                    layout.face_pt(sign * 44.8, 11.2),
                     palette.fur_secondary,
                     2.3,
                     xf,
@@ -2227,9 +2225,9 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
             }
             // Deformable spine-anchored flank stripes
             for &(t_row, half_off, w) in &[
-                (0.60_f32, 34.0_f32, 10.0_f32),
-                (0.70, 37.0, 11.5),
-                (0.80, 36.5, 10.0),
+                (0.60_f32, 33.0_f32, 9.7_f32),
+                (0.70, 35.6, 11.1),
+                (0.80, 35.2, 9.7),
             ] {
                 let sp = pose.spine_point_in(
                     t_row,
@@ -2252,10 +2250,10 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         }
         BreedPattern::Calico => {
             // Ginger left-temple patch + dark charcoal right-temple patch
-            let lp = layout.head_pt(-22.0, -11.5);
-            let rp = layout.head_pt(22.5, -11.0);
-            fill_ellipse(pixmap, lp.0, lp.1, 16.8, 12.8, palette.fur_secondary, xf);
-            fill_ellipse(pixmap, rp.0, rp.1, 16.2, 13.2, palette.fur_patch_alt, xf);
+            let lp = layout.head_pt(-24.0, -12.2);
+            let rp = layout.head_pt(24.5, -11.6);
+            fill_ellipse(pixmap, lp.0, lp.1, 18.2, 13.6, palette.fur_secondary, xf);
+            fill_ellipse(pixmap, rp.0, rp.1, 17.6, 14.0, palette.fur_patch_alt, xf);
 
             // Spine-anchored asymmetric flank/hip patches (below shoulder merge root)
             let sh_sp = pose.spine_point_in(
@@ -2272,29 +2270,29 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
             );
             fill_ellipse(
                 pixmap,
-                sh_sp.0 - 33.5 * swell,
+                sh_sp.0 - 32.3 * swell,
                 sh_sp.1,
-                12.5 * swell,
-                15.0,
+                12.0 * swell,
+                14.6,
                 palette.fur_patch_alt,
                 xf,
             );
             fill_ellipse(
                 pixmap,
-                hip_sp.0 + 31.0 * swell,
+                hip_sp.0 + 29.8 * swell,
                 hip_sp.1,
-                15.0 * swell,
-                16.5,
+                14.5 * swell,
+                16.0,
                 palette.fur_secondary,
                 xf,
             );
         }
         BreedPattern::Tuxedo => {
             // Crisp white inverted-V muzzle blaze + tuxedo dress-shirt chest bib
-            let top = layout.face_pt(0.0, 1.0);
-            let br = layout.face_pt(19.8, 26.0);
-            let bot = layout.face_pt(0.0, 30.0);
-            let bl = layout.face_pt(-19.8, 26.0);
+            let top = layout.face_pt(0.0, 0.8);
+            let br = layout.face_pt(21.4, 27.2);
+            let bot = layout.face_pt(0.0, 31.2);
+            let bl = layout.face_pt(-21.4, 27.2);
             let mut blaze = PathBuilder::new();
             blaze.move_to(top.0, top.1);
             blaze.quad_to(br.0 + 3.0, (top.1 + br.1) * 0.5, br.0, br.1);
@@ -2306,7 +2304,7 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
             }
 
             let mut bib = PathBuilder::new();
-            let bw = 20.5 * swell;
+            let bw = 19.8 * swell;
             bib.move_to(chest_sp.0 - bw, chest_sp.1 - 4.0);
             bib.quad_to(
                 chest_sp.0,
@@ -2333,13 +2331,13 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
         }
         BreedPattern::Siamese => {
             // Soft Siamese seal-point facial mask + warm fawn belly highlight
-            let mask_c = layout.face_pt(0.0, 5.5);
+            let mask_c = layout.face_pt(0.0, 5.8);
             fill_ellipse(
                 pixmap,
                 mask_c.0,
                 mask_c.1,
-                34.5,
-                21.5,
+                37.2,
+                23.0,
                 palette.fur_secondary,
                 xf,
             );
@@ -2347,8 +2345,8 @@ fn draw_parametric_coat_markings(pixmap: &mut Pixmap, layout: &SceneLayout, xf: 
                 pixmap,
                 belly_sp.0,
                 belly_sp.1 + 2.0,
-                25.5 * swell,
-                26.0,
+                24.6 * swell,
+                25.5,
                 palette.belly_muzzle,
                 xf,
             );
@@ -2410,26 +2408,26 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
 
     // Rosy mochi blush cheeks
     for &sign in &[-1.0_f32, 1.0] {
-        let bp = layout.face_pt(sign * 33.2, 13.5);
+        let bp = layout.face_pt(sign * 35.8, 14.0);
         fill_ellipse(
             pixmap,
             bp.0,
             bp.1,
-            9.4,
-            5.2,
+            10.2,
+            5.6,
             [0xFF, 0x82, 0xA4, blush_alpha],
             xf,
         );
     }
 
     // Spring-smoothed gaze (+ cross-eyed convergence during first half of nose-boop!)
-    let base_gaze_x = pose.eye_gaze[0] * 3.0;
-    let base_gaze_y = pose.eye_gaze[1] * 2.0;
+    let base_gaze_x = pose.eye_gaze[0] * 3.2;
+    let base_gaze_y = pose.eye_gaze[1] * 2.2;
 
     for (idx, &sign) in [-1.0_f32, 1.0].iter().enumerate() {
-        let eye_center = layout.face_pt(sign * 21.6, 0.8);
+        let eye_center = layout.face_pt(sign * 23.2, 1.0);
         let cross_inward = if pose.boop_sneeze_amount > 0.45 {
-            -sign * 3.5 * ((pose.boop_sneeze_amount - 0.45) / 0.55)
+            -sign * 3.8 * ((pose.boop_sneeze_amount - 0.45) / 0.55)
         } else {
             0.0
         };
@@ -2440,7 +2438,7 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
     // Nose (+ optional nose-boop ripple / sneeze puff) & expressive mouth
     let nose_pt = layout.nose_center;
     if pose.boop_sneeze_amount > 0.05 {
-        let ring_r = 6.8 + (1.0 - pose.boop_sneeze_amount) * 9.0;
+        let ring_r = 7.2 + (1.0 - pose.boop_sneeze_amount) * 9.4;
         let ring_a = (pose.boop_sneeze_amount * 215.0).round() as u8;
         stroke_circle(
             pixmap,
@@ -2465,8 +2463,8 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
     // Floating sleepy "zZ"
     if pose.expression == PetExpression::Sleepy || pose.sleep_amount > 0.55 {
         let z_col = with_alpha(palette.collar_accent, 215);
-        let z1 = layout.head_pt(40.0, -22.0);
-        let z2 = layout.head_pt(48.0, -31.0);
+        let z1 = layout.head_pt(43.5, -23.0);
+        let z2 = layout.head_pt(51.5, -32.0);
         draw_tiny_z(pixmap, z1.0, z1.1, 5.5, z_col, xf);
         draw_tiny_z(pixmap, z2.0, z2.1, 7.5, z_col, xf);
     }
@@ -2475,21 +2473,21 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
     if pose.dizzy_amount > 0.08 {
         let star_a = (pose.dizzy_amount * 235.0).round() as u8;
         let star_col = [0xFF, 0xD8, 0x4D, star_a];
-        let halo_c = layout.head_pt(0.0, -43.0);
+        let halo_c = layout.head_pt(0.0, -45.0);
         stroke_ellipse(
             pixmap,
             halo_c.0,
             halo_c.1,
-            26.0,
-            6.5,
+            28.0,
+            6.8,
             with_alpha(star_col, star_a / 2),
             1.2,
             xf,
         );
         for k in 0..3 {
             let ang = pose.dizzy_phase * 0.65 + (k as f32) * (TAU / 3.0);
-            let sx = halo_c.0 + ang.cos() * 26.0;
-            let sy = halo_c.1 + ang.sin() * 6.5;
+            let sx = halo_c.0 + ang.cos() * 28.0;
+            let sy = halo_c.1 + ang.sin() * 6.8;
             fill_circle(pixmap, sx, sy, 2.8, star_col, xf);
         }
     }
@@ -2500,8 +2498,8 @@ fn draw_cat_face(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform) {
         let ha = (heart_amt * 230.0).round() as u8;
         let rise = (1.0 - heart_amt) * 8.0;
         for &sign in &[-1.0_f32, 1.0] {
-            let hp = layout.head_pt(sign * 46.5, -15.0 - rise);
-            draw_mini_heart(pixmap, hp.0, hp.1, 4.6, [0xFF, 0x74, 0xA6, ha], xf);
+            let hp = layout.head_pt(sign * 50.2, -15.5 - rise);
+            draw_mini_heart(pixmap, hp.0, hp.1, 4.7, [0xFF, 0x74, 0xA6, ha], xf);
         }
     }
 }
@@ -2533,16 +2531,16 @@ fn draw_single_eye(
     if !force_open && (pose.expression == PetExpression::Squint || is_sneeze_squint) {
         let mut pb = PathBuilder::new();
         if side_sign < 0.0 {
-            pb.move_to(ex - 9.6, ey - 4.8);
-            pb.line_to(ex + 7.8, ey + 0.5);
-            pb.line_to(ex - 9.6, ey + 5.6);
+            pb.move_to(ex - 10.3, ey - 5.2);
+            pb.line_to(ex + 8.4, ey + 0.5);
+            pb.line_to(ex - 10.3, ey + 6.0);
         } else {
-            pb.move_to(ex + 9.6, ey - 4.8);
-            pb.line_to(ex - 7.8, ey + 0.5);
-            pb.line_to(ex + 9.6, ey + 5.6);
+            pb.move_to(ex + 10.3, ey - 5.2);
+            pb.line_to(ex - 8.4, ey + 0.5);
+            pb.line_to(ex + 10.3, ey + 6.0);
         }
         if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.7, LineCap::Round, xf);
+            stroke_path(pixmap, &p, arc_stroke, 2.8, LineCap::Round, xf);
         }
         return;
     }
@@ -2555,10 +2553,10 @@ fn draw_single_eye(
         || pose.head_pet_amount > 0.35;
     if !force_open && happy_arc {
         let mut pb = PathBuilder::new();
-        pb.move_to(ex - 11.2, ey + 2.6);
-        pb.quad_to(ex, ey - 7.8, ex + 11.2, ey + 2.6);
+        pb.move_to(ex - 12.0, ey + 2.8);
+        pb.quad_to(ex, ey - 8.4, ex + 12.0, ey + 2.8);
         if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.9, LineCap::Round, xf);
+            stroke_path(pixmap, &p, arc_stroke, 3.0, LineCap::Round, xf);
         }
         return;
     }
@@ -2573,10 +2571,10 @@ fn draw_single_eye(
     };
     if effective_close >= 0.86 {
         let mut pb = PathBuilder::new();
-        pb.move_to(ex - 11.2, ey - 0.4);
-        pb.quad_to(ex, ey + 5.2, ex + 11.2, ey - 0.4);
+        pb.move_to(ex - 12.0, ey - 0.4);
+        pb.quad_to(ex, ey + 5.6, ex + 12.0, ey - 0.4);
         if let Some(p) = pb.finish() {
-            stroke_path(pixmap, &p, arc_stroke, 2.8, LineCap::Round, xf);
+            stroke_path(pixmap, &p, arc_stroke, 2.9, LineCap::Round, xf);
         }
         return;
     }
@@ -2590,8 +2588,8 @@ fn draw_single_eye(
     } else {
         1.0
     };
-    let rx = 12.2 * wide_mul;
-    let ry = (11.3 * wide_mul * (1.0 - effective_close * 0.82)).max(2.2);
+    let rx = 13.1 * wide_mul;
+    let ry = (12.2 * wide_mul * (1.0 - effective_close * 0.82)).max(2.2);
 
     // Outer dark eye socket rim + luminous breed iris
     fill_ellipse(
@@ -2635,9 +2633,9 @@ fn draw_single_eye(
     // 5. Dilated round vs contracted slit pupil
     let dil = pose.pupil_dilation.clamp(0.5, 1.35);
     let pupil_rx = if dil < 0.75 {
-        2.8 // sleek vertical slit / startled narrow pupil
+        3.0 // sleek vertical slit / startled narrow pupil
     } else {
-        5.65 * dil
+        6.05 * dil
     };
     let pupil_ry = (ry * (0.68 + 0.10 * dil)).min(ry - 1.0).max(1.8);
     fill_ellipse(
@@ -2653,26 +2651,26 @@ fn draw_single_eye(
     if pose.expression == PetExpression::Love {
         draw_mini_heart(
             pixmap,
-            ex - 2.6 + gaze.0 * 0.4,
-            ey - 2.7 + gaze.1 * 0.4,
-            4.4,
+            ex - 2.8 + gaze.0 * 0.4,
+            ey - 2.9 + gaze.1 * 0.4,
+            4.7,
             [0xFF, 0x7A, 0xAA, 0xFF],
             xf,
         );
     } else {
         fill_circle(
             pixmap,
-            ex - 3.8 + gaze.0 * 0.35,
+            ex - 4.1 + gaze.0 * 0.35,
             ey - ry * 0.32 + gaze.1 * 0.35,
-            2.85,
+            3.05,
             [0xFF, 0xFF, 0xFF, 0xFF],
             xf,
         );
         fill_circle(
             pixmap,
-            ex + 3.6 + gaze.0 * 0.35,
+            ex + 3.9 + gaze.0 * 0.35,
             ey + ry * 0.28 + gaze.1 * 0.35,
-            1.4,
+            1.5,
             [0xFF, 0xFF, 0xFF, 0xE8],
             xf,
         );
@@ -2759,10 +2757,10 @@ fn draw_nose_and_mouth(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform)
     let (nx, ny) = layout.nose_center;
 
     // Rounded inverted-triangle cat nose rotated with head
-    let nl = layout.face_pt(-4.2, 9.7);
-    let nt = layout.face_pt(0.0, 8.6);
-    let nr = layout.face_pt(4.2, 9.7);
-    let nb = layout.face_pt(0.0, 15.3);
+    let nl = layout.face_pt(-4.5, 10.0);
+    let nt = layout.face_pt(0.0, 8.9);
+    let nr = layout.face_pt(4.5, 10.0);
+    let nb = layout.face_pt(0.0, 15.8);
     let mut nose = PathBuilder::new();
     nose.move_to(nl.0, nl.1);
     nose.quad_to(nt.0, nt.1, nr.0, nr.1);
@@ -2774,10 +2772,10 @@ fn draw_nose_and_mouth(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform)
     }
     fill_ellipse(
         pixmap,
-        nx - 1.0,
+        nx - 1.1,
         ny - 1.1,
-        1.3,
-        0.75,
+        1.4,
+        0.8,
         [0xFF, 0xFF, 0xFF, 0x90],
         xf,
     );
@@ -2792,9 +2790,9 @@ fn draw_nose_and_mouth(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform)
     let open_amt = pose.yawn_amount.max(pose.tail_yowl_amount * 0.85);
     if open_amt > 0.22 || pose.expression == PetExpression::Surprised {
         // Yawn, tail-yowl, or surprised open pink "o"/"O" mouth!
-        let m_pt = layout.face_pt(0.0, 19.2);
-        let rx = 3.4 + open_amt * 3.0;
-        let ry = 3.8 + open_amt * 3.8;
+        let m_pt = layout.face_pt(0.0, 19.8);
+        let rx = 3.6 + open_amt * 3.1;
+        let ry = 4.0 + open_amt * 3.9;
         fill_and_stroke_ellipse(
             pixmap,
             m_pt.0,
@@ -2808,11 +2806,11 @@ fn draw_nose_and_mouth(pixmap: &mut Pixmap, layout: &SceneLayout, xf: Transform)
         );
     } else {
         // Classic goofy-cute "ω" cat mouth
-        let ml = layout.face_pt(-7.8, 17.6);
-        let mcl = layout.face_pt(-3.8, 21.4);
-        let mm = layout.face_pt(0.0, 17.2);
-        let mcr = layout.face_pt(3.8, 21.4);
-        let mr = layout.face_pt(7.8, 17.6);
+        let ml = layout.face_pt(-8.3, 18.1);
+        let mcl = layout.face_pt(-4.1, 22.1);
+        let mm = layout.face_pt(0.0, 17.7);
+        let mcr = layout.face_pt(4.1, 22.1);
+        let mr = layout.face_pt(8.3, 18.1);
         let mut mouth = PathBuilder::new();
         mouth.move_to(ml.0, ml.1);
         mouth.quad_to(mcl.0, mcl.1, mm.0, mm.1);

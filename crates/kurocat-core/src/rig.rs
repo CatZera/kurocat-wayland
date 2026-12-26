@@ -46,17 +46,17 @@ pub const DIZZY_DURATION_SECS: f32 = 3.8;
 /// Official KuroCat 11-slice continuous mochi silhouette half-width profile (`(t, half_width)`),
 /// tuned with plush chibi head proportions (`t = 0.12..=0.38`) inside canonical `315 x 330` design space.
 pub const BODY_SLICES: [(f32, f32); 11] = [
-    (0.12, 41.50), // fuller chibi forehead / ear base
-    (0.21, 48.00), // expressive eye line
-    (0.30, 51.50), // chubby cheeks widest
-    (0.38, 43.00), // soft neck indent, zero seam
-    (0.47, 43.80), // upper chest
+    (0.12, 45.00), // fuller chibi forehead / ear base
+    (0.21, 52.00), // expressive eye line
+    (0.30, 55.50), // chubby cheeks widest
+    (0.38, 45.00), // gentle neck indent, zero seam
+    (0.47, 45.55), // upper chest
     (0.57, 46.80), // mid chest
-    (0.68, 52.50), // plump belly
-    (0.79, 54.75), // widest soft thighs
-    (0.90, 51.75), // lower thigh curve
-    (0.97, 43.50), // tapers softly inward at base
-    (1.00, 34.50), // cozy bottom rest
+    (0.68, 50.60), // plump belly (subtly trimmed for chibi big-head pop)
+    (0.79, 52.75), // widest soft thighs
+    (0.90, 49.80), // lower thigh curve
+    (0.97, 42.00), // tapers softly inward at base
+    (1.00, 33.25), // cozy bottom rest
 ];
 
 /// 240 Hz sub-stepped second-order damped harmonic oscillator (`Spring1D`).
@@ -245,8 +245,8 @@ impl ShakeAxisTracker {
         // Prune timestamps older than 2.4s
         let mut fresh = [0.0_f32; 3];
         let mut count = 0_usize;
-        for i in 0..(self.reversal_count as usize) {
-            let ts = self.reversal_times[i];
+        let active_len = usize::from(self.reversal_count).min(self.reversal_times.len());
+        for &ts in &self.reversal_times[..active_len] {
             if now_secs - ts <= 2.40 {
                 fresh[count] = ts;
                 count += 1;
@@ -478,7 +478,7 @@ impl CatPose {
             }
         }
 
-        let crown_rel_y = self.spine_point_in(0.095, center_x, top_y, height).1 - head_center.1;
+        let crown_rel_y = self.spine_point_in(0.090, center_x, top_y, height).1 - head_center.1;
         let (sin_h, cos_h) = self.head_tilt.sin_cos();
         let crown_pt = (
             head_center.0 - crown_rel_y * sin_h,
@@ -1857,24 +1857,28 @@ mod tests {
         let thigh_w = sil.right_pts[7].0 - sil.left_pts[7].0;
 
         assert!(
-            (81.0..=86.0).contains(&forehead_w),
-            "expected fuller chibi forehead width in 81..=86, got {forehead_w}"
+            (88.0..=93.0).contains(&forehead_w),
+            "expected fuller chibi forehead width in 88..=93, got {forehead_w}"
         );
         assert!(
-            (94.0..=99.0).contains(&eye_line_w),
-            "expected chibi eye-line width in 94..=99, got {eye_line_w}"
+            (101.0..=107.0).contains(&eye_line_w),
+            "expected chibi eye-line width in 101..=107, got {eye_line_w}"
         );
         assert!(
-            (101.0..=106.0).contains(&cheek_w),
-            "expected plush chibi cheek width in 101..=106, got {cheek_w}"
+            (108.0..=114.0).contains(&cheek_w),
+            "expected plush chibi cheek width in 108..=114, got {cheek_w}"
         );
         assert!(
-            cheek_w >= thigh_w * 0.92,
-            "expected chibi head cheeks ({cheek_w}) >= 92% of thigh width ({thigh_w})"
+            (103.0..=108.0).contains(&thigh_w),
+            "expected subtly trimmed lower-body thigh width in 103..=108, got {thigh_w}"
         );
         assert!(
-            (cheek_w - neck_w) >= 15.0,
-            "expected clear round cheek-to-neck chibi contour indent (>= 15px total), got {}",
+            cheek_w >= thigh_w * 1.03,
+            "expected big-head chibi cheeks ({cheek_w}) >= 103% of thigh width ({thigh_w})"
+        );
+        assert!(
+            (cheek_w - neck_w) >= 18.0,
+            "expected clear round cheek-to-neck chibi contour indent (>= 18px total), got {}",
             cheek_w - neck_w
         );
         // Smooth monotonic chest-to-thigh curve without double neck pinch
