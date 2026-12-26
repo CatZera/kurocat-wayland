@@ -44,6 +44,14 @@ _Avoid_: Window sniffer, game mode hack, active-window poller
 Lossless sharing of `~/.config/kuro-cat-pet/settings.json`, `.client-uid`, and (`v0.2.0`+) `wardrobe.json` with official KuroCat via `#[serde(flatten)]` preservation of unknown fields, without touching unimplemented mini-game data files.
 _Avoid_: Separate profile, config migration
 
+**Wardrobe Loadout**:
+The user's equipped 3D accessories (`headTop`, `face`, `neck`, `headset`, slot colors, and anchor transforms) persisted losslessly in `~/.config/kuro-cat-pet/wardrobe.json` alongside heavy `.glb` packages in `wardrobe-accessories/`.
+_Avoid_: Skin config, hat list, cosmetic state
+
+**Overlay Quad**:
+The on-demand premultiplied RGBA texture rasterized via `tiny-skia` and composited over the 3D framebuffer only when speech bubbles, inline chat, floating key bubbles, name tags, or **Guest Typing Feedback** are active, keeping idle 3D frames at zero text/CPU overhead.
+_Avoid_: 3D UI layer, HUD canvas, text mesh
+
 **Guest Typing Feedback**:
 A local-only, user-toggleable visual indicator on a visiting friend's **Overlay Surface** (auto-fading badge plus subtle paw-tap motion in prop-free `pure` mode) driven by official `v_key` events with zero wire-protocol changes.
 _Avoid_: Typing status, remote typing indicator
