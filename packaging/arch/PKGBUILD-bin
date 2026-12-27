@@ -24,9 +24,8 @@ optdepends=(
   'pipewire-alsa: Route procedural audio cues through PipeWire'
 )
 options=('!strip' '!debug')
-# Human-gated release step: replace 'SKIP' with the SHA256SUMS value published on the v${pkgver} GitHub Release.
 source=("${_pkgname}-v${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/${_pkgname}-v${pkgver}-x86_64-linux.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('b34d49ee2789f1c52b1015360624403651b7708f9715fed1017904bfb1316889')
 
 package() {
   install -Dm755 "${srcdir}/bin/kurocat-wayland" \
