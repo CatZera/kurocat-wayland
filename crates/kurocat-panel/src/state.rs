@@ -4,6 +4,8 @@
 //! `menuPinned` focus-loss behavior, status banner synthesis, UID validation, and IPC
 //! command generation from `iced` windowing so every behavior is unit-tested headless.
 
+use std::path::{Path, PathBuf};
+
 use kurocat_core::animation::PetExpression;
 use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
 use kurocat_core::ipc::{
@@ -17,7 +19,8 @@ use kurocat_core::profile::{
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_core::wardrobe::{
-    clamp_wardrobe_offset, clamp_wardrobe_scale, normalize_hex_color, WardrobeSlot,
+    clamp_wardrobe_offset, clamp_wardrobe_scale, has_glb_extension, normalize_hex_color,
+    normalize_local_glb_path, WardrobeSlot,
 };
 
 use crate::ipc::{DoorPolicy, PanelToDaemon};
@@ -286,6 +289,9 @@ pub enum PanelMessage {
     WardrobeOffsetYChanged(f32),
     WardrobeScaleChanged(f32),
     ResetWardrobeSlot(WardrobeSlot),
+    WardrobeGlbPathInputChanged(String),
+    SubmitWardrobeGlbImport,
+    RemoveWardrobeImportedAccessory(String),
 
     // Visit tab controls
     ToggleVisitConnection,
@@ -327,6 +333,9 @@ pub enum PanelMessage {
     WindowFocused,
     WindowUnfocused,
     WindowCloseRequested,
+    WindowFileHovered(PathBuf),
+    WindowFileDropped(PathBuf),
+    WindowFilesHoveredLeft,
 
     // IPC events from daemon
     IpcSnapshotReceived(Box<DaemonSnapshot>),
@@ -355,6 +364,9 @@ pub struct PanelModel {
     pub add_friend_note_input: String,
     pub add_friend_error: Option<String>,
     pub chat_input: String,
+    pub wardrobe_glb_path_input: String,
+    pub wardrobe_glb_error: Option<String>,
+    pub wardrobe_file_hovered: bool,
 }
 
 impl Default for PanelModel {
@@ -395,6 +407,9 @@ impl PanelModel {
             add_friend_note_input: String::new(),
             add_friend_error: None,
             chat_input: String::new(),
+            wardrobe_glb_path_input: String::new(),
+            wardrobe_glb_error: None,
+            wardrobe_file_hovered: false,
         }
     }
 
@@ -1075,6 +1090,54 @@ impl PanelModel {
                 }
             }
 
+            PanelMessage::WardrobeGlbPathInputChanged(value) => {
+                self.wardrobe_glb_path_input = value;
+                self.wardrobe_glb_error = None;
+            }
+
+            PanelMessage::SubmitWardrobeGlbImport => {
+                let normalized = normalize_local_glb_path(&self.wardrobe_glb_path_input);
+                if normalized.is_empty() {
+                    self.wardrobe_glb_error =
+                        Some("请输入本地 .glb 模型路径 · Enter a local .glb file path".to_string());
+                    return effects;
+                }
+                if !has_glb_extension(Path::new(&normalized)) {
+                    self.wardrobe_glb_error = Some(
+                        "仅支持导入 .glb 二进制 3D 模型文件 · Only .glb binary 3D files are supported"
+                            .to_string(),
+                    );
+                    return effects;
+                }
+                self.wardrobe_glb_path_input.clear();
+                self.wardrobe_glb_error = None;
+                self.snapshot.wardrobe_notice = None;
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::ImportWardrobeGlb {
+                        path: normalized,
+                        slot: self.active_wardrobe_slot,
+                        name: None,
+                    }),
+                );
+            }
+
+            PanelMessage::RemoveWardrobeImportedAccessory(item_id) => {
+                let clean = item_id.trim().to_string();
+                if !clean.is_empty() {
+                    self.snapshot
+                        .wardrobe
+                        .remove_imported_accessory_in_memory(&clean);
+                    self.wardrobe_glb_error = None;
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::RemoveWardrobeAccessory {
+                            item_id: clean,
+                        }),
+                    );
+                }
+            }
+
             PanelMessage::ToggleHoverFadeMode(enabled) => {
                 if self.snapshot.settings.hover_fade_enabled() != enabled {
                     self.snapshot.settings.set_hover_fade_enabled(enabled);
@@ -1363,6 +1426,39 @@ impl PanelModel {
                 effects.push(PanelEffect::ExitPanel);
             }
 
+            PanelMessage::WindowFileHovered(_path) => {
+                self.wardrobe_file_hovered = true;
+            }
+
+            PanelMessage::WindowFilesHoveredLeft => {
+                self.wardrobe_file_hovered = false;
+            }
+
+            PanelMessage::WindowFileDropped(path) => {
+                self.wardrobe_file_hovered = false;
+                self.active_tab = PanelTab::Wardrobe;
+                if !has_glb_extension(&path) {
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    self.wardrobe_glb_error = Some(format!(
+                        "不支持的文件格式（{fname}）：仅支持拖入 .glb 二进制 3D 模型 · Unsupported file; only .glb is accepted"
+                    ));
+                    return effects;
+                }
+                self.wardrobe_glb_error = None;
+                self.snapshot.wardrobe_notice = None;
+                self.emit_ipc(
+                    &mut effects,
+                    PanelToDaemon::Command(PanelCommand::ImportWardrobeGlb {
+                        path: path.to_string_lossy().into_owned(),
+                        slot: self.active_wardrobe_slot,
+                        name: None,
+                    }),
+                );
+            }
+
             PanelMessage::IpcSnapshotReceived(mut incoming) => {
                 incoming.settings.normalize();
                 incoming.wardrobe.normalize();
@@ -1395,6 +1491,9 @@ impl PanelModel {
                     (incoming.settings.menu_width, incoming.settings.menu_height)
                 {
                     self.last_persisted_size = clamp_panel_size(w, h);
+                }
+                if incoming.wardrobe_notice.is_some() {
+                    self.wardrobe_glb_error = None;
                 }
                 self.snapshot = *incoming;
             }
@@ -2480,6 +2579,134 @@ mod tests {
         );
         assert_eq!(
             model.snapshot.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            None
+        );
+    }
+
+    #[test]
+    fn wardrobe_glb_path_input_and_file_dropped_validate_extension_and_manage_imported_items() {
+        use kurocat_core::wardrobe::WardrobeImportedAccessory;
+
+        let mut model = PanelModel::default();
+        assert_eq!(model.active_tab, PanelTab::Settings);
+        assert_eq!(model.active_wardrobe_slot, WardrobeSlot::HeadTop);
+
+        // 1. Blank and non-.glb path submissions fail locally with clear validation error
+        assert!(model
+            .update(PanelMessage::SubmitWardrobeGlbImport)
+            .is_empty());
+        assert!(model.wardrobe_glb_error.is_some());
+
+        let _ = model.update(PanelMessage::WardrobeGlbPathInputChanged(
+            "/tmp/not_a_glb.png".to_string(),
+        ));
+        assert!(model.wardrobe_glb_error.is_none());
+        assert!(model
+            .update(PanelMessage::SubmitWardrobeGlbImport)
+            .is_empty());
+        assert!(model
+            .wardrobe_glb_error
+            .as_deref()
+            .is_some_and(|e| e.contains(".glb")));
+
+        // 2. Valid `file://` quoted .glb path normalizes and dispatches ImportWardrobeGlb for active slot
+        let _ = model.update(PanelMessage::SelectWardrobeSlot(WardrobeSlot::Face));
+        let _ = model.update(PanelMessage::WardrobeGlbPathInputChanged(
+            " 'file:///tmp/Cyber%20Shades.GLB' ".to_string(),
+        ));
+        let import_fx = model.update(PanelMessage::SubmitWardrobeGlbImport);
+        assert_eq!(
+            import_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::ImportWardrobeGlb {
+                    path: "/tmp/Cyber Shades.GLB".to_string(),
+                    slot: WardrobeSlot::Face,
+                    name: None,
+                }
+            ))]
+        );
+        assert!(model.wardrobe_glb_path_input.is_empty());
+        assert!(model.wardrobe_glb_error.is_none());
+
+        // 3. Native `iced` window::Event::FileHovered / FilesHoveredLeft / FileDropped:
+        //    Dropping from Settings tab auto-switches to Wardrobe tab, rejects non-.glb, and accepts .glb!
+        let _ = model.update(PanelMessage::SelectTab(PanelTab::Settings));
+        let _ = model.update(PanelMessage::WindowFileHovered(PathBuf::from("/tmp/a.glb")));
+        assert!(model.wardrobe_file_hovered);
+        let _ = model.update(PanelMessage::WindowFilesHoveredLeft);
+        assert!(!model.wardrobe_file_hovered);
+
+        assert!(model
+            .update(PanelMessage::WindowFileDropped(PathBuf::from(
+                "/tmp/avatar.gltf"
+            )))
+            .is_empty());
+        assert_eq!(model.active_tab, PanelTab::Wardrobe);
+        assert!(model
+            .wardrobe_glb_error
+            .as_deref()
+            .is_some_and(|e| e.contains("avatar.gltf")));
+
+        let _ = model.update(PanelMessage::SelectWardrobeSlot(WardrobeSlot::Neck));
+        let drop_fx = model.update(PanelMessage::WindowFileDropped(PathBuf::from(
+            "/tmp/gold_bell.glb",
+        )));
+        assert!(model.wardrobe_glb_error.is_none());
+        assert_eq!(
+            drop_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::ImportWardrobeGlb {
+                    path: "/tmp/gold_bell.glb".to_string(),
+                    slot: WardrobeSlot::Neck,
+                    name: None,
+                }
+            ))]
+        );
+
+        // 4. Receiving imported accessory snapshot + equip / unequip / remove flow
+        let mut snap = model.snapshot.clone();
+        let imported = WardrobeImportedAccessory {
+            id: "acc-3d-neck-community:glb-bell-1234abcd".to_string(),
+            source_skin_id: None,
+            dimension: Some("3d".to_string()),
+            slot: "neck".to_string(),
+            accessory_id: "community:glb-bell-1234abcd".to_string(),
+            name: "金铃铛".to_string(),
+            short_code: None,
+            community_mode: Some("glb_3d".to_string()),
+            has_community_spec: true,
+            color: None,
+            accent: None,
+            transform: None,
+            has_custom_image: false,
+            image_hash: None,
+            imported_at: 1735200000,
+            extra: serde_json::Map::new(),
+        };
+        snap.wardrobe.imported_accessories.push(imported.clone());
+        snap.wardrobe
+            .equip_slot(WardrobeSlot::Neck, Some(imported.accessory_id.clone()));
+        snap.wardrobe_notice = Some("已导入并佩戴：金铃铛".to_string());
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(snap)));
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::Neck),
+            Some("community:glb-bell-1234abcd")
+        );
+
+        let rm_fx = model.update(PanelMessage::RemoveWardrobeImportedAccessory(
+            imported.id.clone(),
+        ));
+        assert_eq!(
+            rm_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::RemoveWardrobeAccessory {
+                    item_id: imported.id,
+                }
+            ))]
+        );
+        assert!(model.snapshot.wardrobe.imported_accessories.is_empty());
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::Neck),
             None
         );
     }

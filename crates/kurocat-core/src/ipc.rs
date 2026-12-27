@@ -193,6 +193,9 @@ pub struct DaemonSnapshot {
     pub compositor_awareness_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_notice: Option<String>,
+    /// Non-fatal diagnostic or feedback notice from the most recent Wardrobe `.glb` import/remove action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wardrobe_notice: Option<String>,
     /// Active **Wardrobe Loadout** (`wardrobe.json`) synchronized between daemon and `Panel Process`.
     #[serde(default)]
     pub wardrobe: WardrobeState,
@@ -232,6 +235,7 @@ impl Default for DaemonSnapshot {
             active_output: None,
             compositor_awareness_active: false,
             status_notice: None,
+            wardrobe_notice: None,
             wardrobe: WardrobeState::default(),
             visit: VisitStatusSummary::default(),
         }
@@ -336,6 +340,15 @@ pub enum PanelCommand {
     ResetWardrobeSlot {
         slot: WardrobeSlot,
     },
+    ImportWardrobeGlb {
+        path: String,
+        slot: WardrobeSlot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    RemoveWardrobeAccessory {
+        item_id: String,
+    },
     VisitConnect,
     VisitDisconnect,
     VisitUpdateNick {
@@ -436,6 +449,14 @@ mod tests {
             },
             PanelCommand::ResetWardrobeSlot {
                 slot: WardrobeSlot::HeadTop,
+            },
+            PanelCommand::ImportWardrobeGlb {
+                path: "/tmp/star_crown.glb".to_string(),
+                slot: WardrobeSlot::HeadTop,
+                name: Some("星光皇冠".to_string()),
+            },
+            PanelCommand::RemoveWardrobeAccessory {
+                item_id: "acc-3d-headTop-community:glb-star-12345678".to_string(),
             },
             PanelCommand::SetMenuGeometry {
                 width: Some(460.0),

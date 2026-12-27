@@ -367,6 +367,31 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
         ..Default::default()
     };
     snap.settings.display_id = Some("DP-2".to_string()); // Also exercises offline monitor badge & banner!
+    snap.wardrobe
+        .imported_accessories
+        .push(kurocat_core::WardrobeImportedAccessory {
+            id: "acc-3d-headTop-community:glb-crown-11223344".to_string(),
+            source_skin_id: None,
+            dimension: Some("3d".to_string()),
+            slot: "headTop".to_string(),
+            accessory_id: "community:glb-crown-11223344".to_string(),
+            name: "测试小皇冠".to_string(),
+            short_code: None,
+            community_mode: Some("glb_3d".to_string()),
+            has_community_spec: true,
+            color: None,
+            accent: None,
+            transform: None,
+            has_custom_image: false,
+            image_hash: None,
+            imported_at: 1735200000,
+            extra: serde_json::Map::new(),
+        });
+    snap.wardrobe.equip_slot(
+        kurocat_core::WardrobeSlot::HeadTop,
+        Some("community:glb-crown-11223344".to_string()),
+    );
+    snap.wardrobe_notice = Some("已导入并佩戴：测试小皇冠".to_string());
 
     let mut model = PanelModel::from_snapshot(snap);
     for compositor_active in [false, true] {
@@ -981,6 +1006,113 @@ async fn keyboard_orientation_and_tail_key_mode_cycle_and_persist_losslessly_in_
             "unknown Drop-In Profile fields must round-trip untouched"
         );
     }
+
+    client.disconnect();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn panel_glb_path_and_file_drop_import_remove_round_trip_over_unix_ipc() {
+    use kurocat_core::{WardrobeImportedAccessory, WardrobeSlot, WardrobeState};
+    use kurocat_panel::PanelEffect;
+    use std::path::PathBuf;
+
+    let dir = tempdir().expect("temp runtime dir");
+    let sock_path = dir.path().join("kurocat-glb-ipc.sock");
+
+    let mut initial_wardrobe = WardrobeState::default();
+    let existing = WardrobeImportedAccessory {
+        id: "acc-3d-face-community:glb-visor-99887766".to_string(),
+        source_skin_id: None,
+        dimension: Some("3d".to_string()),
+        slot: "face".to_string(),
+        accessory_id: "community:glb-visor-99887766".to_string(),
+        name: "霓虹面罩".to_string(),
+        short_code: None,
+        community_mode: Some("glb_3d".to_string()),
+        has_community_spec: true,
+        color: None,
+        accent: None,
+        transform: None,
+        has_custom_image: false,
+        image_hash: None,
+        imported_at: 1735200123,
+        extra: serde_json::Map::new(),
+    };
+    initial_wardrobe.imported_accessories.push(existing.clone());
+    initial_wardrobe.equip_slot(WardrobeSlot::Face, Some(existing.accessory_id.clone()));
+
+    let mut server = PanelIpcServer::bind_at(
+        &sock_path,
+        DaemonSnapshot {
+            wardrobe: initial_wardrobe,
+            ..Default::default()
+        },
+    )
+    .expect("bind server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+
+    let PanelIpcEvent::Snapshot(welcome) =
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected welcome snapshot");
+    };
+
+    let mut model = PanelModel::from_snapshot(*welcome);
+
+    // 1. Path submission on `headTop` + native `WindowFileDropped` on `neck` + `RemoveWardrobeImportedAccessory` on `face`
+    let _ = model.update(PanelMessage::SelectTab(PanelTab::Wardrobe));
+    let _ = model.update(PanelMessage::SelectWardrobeSlot(WardrobeSlot::HeadTop));
+    let _ = model.update(PanelMessage::WardrobeGlbPathInputChanged(
+        "/tmp/star_crown.glb".to_string(),
+    ));
+    let mut outbound = Vec::new();
+    outbound.extend(model.update(PanelMessage::SubmitWardrobeGlbImport));
+    let _ = model.update(PanelMessage::SelectWardrobeSlot(WardrobeSlot::Neck));
+    outbound.extend(model.update(PanelMessage::WindowFileDropped(PathBuf::from(
+        "/tmp/silk_ribbon.glb",
+    ))));
+    outbound.extend(model.update(PanelMessage::RemoveWardrobeImportedAccessory(
+        existing.id.clone(),
+    )));
+
+    for fx in outbound {
+        if let PanelEffect::SendIpc(msg) = fx {
+            client.send(msg).expect("send glb IPC msg");
+        }
+    }
+
+    let expected_cmds = [
+        PanelCommand::ImportWardrobeGlb {
+            path: "/tmp/star_crown.glb".to_string(),
+            slot: WardrobeSlot::HeadTop,
+            name: None,
+        },
+        PanelCommand::ImportWardrobeGlb {
+            path: "/tmp/silk_ribbon.glb".to_string(),
+            slot: WardrobeSlot::Neck,
+            name: None,
+        },
+        PanelCommand::RemoveWardrobeAccessory {
+            item_id: existing.id,
+        },
+    ];
+    for expected in &expected_cmds {
+        let received = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, expected);
+    }
+
+    let cached = server.latest_snapshot();
+    assert!(cached.wardrobe.imported_accessories.is_empty());
+    assert_eq!(cached.wardrobe.equipped_slot(WardrobeSlot::Face), None);
 
     client.disconnect();
     server.shutdown();

@@ -16,9 +16,11 @@ pub use cat_draw::{
 #[cfg(feature = "renderer-3d")]
 pub use egl3d::{
     build_static_wardrobe_mesh_3d, cat_anchors_for_scene, cat_anchors_from_pose,
-    evaluate_wardrobe_draws_3d, keycap_world_target_3d, pointer_world_target_3d,
-    AccessoryMeshParts3d, CatAnchors3d, DynamicEglLibs, Egl3dRenderer, EglError,
-    HeadsetMeshParts3d, StaticWardrobeMesh3d, WardrobeDrawCall3d,
+    evaluate_glb_slot_model_matrix, evaluate_wardrobe_draws_3d, keycap_world_target_3d,
+    load_rigid_glb_for_slot, pointer_world_target_3d, slot_target_extent, AccessoryMeshParts3d,
+    CatAnchors3d, DecodedGlbTexture, DynamicEglLibs, Egl3dRenderer, EglError, GlbAlphaMode,
+    GlbLoadError, GlbPrimitiveDraw3d, HeadsetMeshParts3d, LoadedGlbAccessory, StaticWardrobeMesh3d,
+    WardrobeDrawCall3d, GLB_VERTEX_FLOATS,
 };
 pub use hit_mask::{
     compute_analytic_hit_mask, compute_analytic_hit_mask_tiled, DEFAULT_HIT_ALPHA_THRESHOLD,

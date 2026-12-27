@@ -26,8 +26,8 @@ use kurocat_core::profile::{
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_core::wardrobe::{
     builtin_accessories_for_slot, builtin_accessory_meta, parse_hex_rgb_u8, BuiltinAccessoryMeta,
-    BUILTIN_HEADSET_META, WARDROBE_COLOR_PRESETS, WARDROBE_OFFSET_MAX, WARDROBE_OFFSET_MIN,
-    WARDROBE_SCALE_MAX, WARDROBE_SCALE_MIN,
+    WardrobeImportedAccessory, WardrobeSlot, BUILTIN_HEADSET_META, WARDROBE_COLOR_PRESETS,
+    WARDROBE_OFFSET_MAX, WARDROBE_OFFSET_MIN, WARDROBE_SCALE_MAX, WARDROBE_SCALE_MIN,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -240,6 +240,9 @@ impl PanelRuntime {
                 }),
                 window::Event::Focused => Some(PanelMessage::WindowFocused),
                 window::Event::Unfocused => Some(PanelMessage::WindowUnfocused),
+                window::Event::FileHovered(path) => Some(PanelMessage::WindowFileHovered(path)),
+                window::Event::FileDropped(path) => Some(PanelMessage::WindowFileDropped(path)),
+                window::Event::FilesHoveredLeft => Some(PanelMessage::WindowFilesHoveredLeft),
                 window::Event::CloseRequested | window::Event::Closed => {
                     Some(PanelMessage::WindowCloseRequested)
                 }
@@ -948,6 +951,96 @@ fn render_wardrobe_accessory_card<'a>(
         .into()
 }
 
+fn render_imported_glb_accessory_card<'a>(
+    item: &'a WardrobeImportedAccessory,
+    item_slot: WardrobeSlot,
+    equipped: bool,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let slot_tag = format!("{} {}", item_slot.emoji(), item_slot.name_zh());
+    let equip_label = if equipped {
+        if compact {
+            "卸下"
+        } else {
+            "卸下 · Unequip"
+        }
+    } else if compact {
+        "佩戴"
+    } else {
+        "佩戴 · Equip"
+    };
+    let remove_label = if compact {
+        "删除"
+    } else {
+        "删除 · Remove"
+    };
+
+    let next_id = if equipped {
+        None
+    } else {
+        Some(item.accessory_id.clone())
+    };
+
+    let equip_btn = button(text(equip_label).size(12))
+        .padding([4, 9])
+        .on_press(PanelMessage::EquipWardrobeAccessory {
+            slot: item_slot,
+            item_id: next_id,
+        })
+        .style(move |_theme, status| pill_button_style(pal, equipped, status));
+
+    let remove_btn = button(text(remove_label).size(12))
+        .padding([4, 9])
+        .on_press(PanelMessage::RemoveWardrobeImportedAccessory(
+            item.id.clone(),
+        ))
+        .style(move |_theme, status| danger_button_style(pal, status));
+
+    let info_col = column![
+        text(format!("📦 {}", item.name))
+            .size(13)
+            .color(pal.text_primary),
+        row![
+            badge_pill(slot_tag, pal),
+            badge_pill("GLB 3D".to_string(), pal),
+        ]
+        .spacing(5)
+        .wrap(),
+    ]
+    .spacing(4);
+
+    let bg = if equipped {
+        pal.accent_soft_bg
+    } else {
+        pal.bg_elevated
+    };
+    let border_col = if equipped {
+        pal.accent_border
+    } else {
+        pal.border_subtle
+    };
+
+    container(
+        row![info_col, space::horizontal(), equip_btn, remove_btn]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .wrap(),
+    )
+    .width(Length::Fill)
+    .padding([8, 10])
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_col,
+            width: if equipped { 1.4 } else { 1.0 },
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
 fn render_wardrobe_tab(
     model: &PanelModel,
     pal: UiPalette,
@@ -1124,10 +1217,12 @@ fn render_wardrobe_tab(
 
     let equipped_id = w.equipped_slot(active_slot);
     let equipped_meta = equipped_id.and_then(builtin_accessory_meta);
-    let equipped_summary = match (equipped_id, equipped_meta) {
-        (_, Some(meta)) => format!("当前: {} {}", meta.emoji, meta.name_zh),
-        (Some(custom_id), None) => format!("当前: {custom_id}"),
-        (None, None) => "当前: 未佩戴 · Empty".to_string(),
+    let equipped_imported = equipped_id.and_then(|id| w.imported_accessory_for_id(id));
+    let equipped_summary = match (equipped_id, equipped_meta, equipped_imported) {
+        (_, Some(meta), _) => format!("当前: {} {}", meta.emoji, meta.name_zh),
+        (_, None, Some(imp)) => format!("当前: 📦 {}", imp.name),
+        (Some(custom_id), None, None) => format!("当前: {custom_id}"),
+        (None, None, None) => "当前: 未佩戴 · Empty".to_string(),
     };
 
     let unequip_label = if compact {
@@ -1338,6 +1433,129 @@ fn render_wardrobe_tab(
         .width(Length::Fill)
         .into(),
     ));
+
+    // 5. Local `.glb` Import (Drag-and-Drop + Zero-GTK Path Entry) & Imported Accessories List
+    let import_slot_badge = format!(
+        "目标槽位: {} {}",
+        active_slot.emoji(),
+        active_slot.name_zh()
+    );
+    let dropzone_text = if model.wardrobe_file_hovered {
+        "📥 松开鼠标即可导入该 .glb 3D 模型至当前槽位 · Release to import .glb into active slot"
+    } else {
+        "📥 将本地 .glb 模型拖入面板窗口自动导入（≤ 12 MiB），或在下方输入文件路径 / file:// 地址"
+    };
+    let (dz_bg, dz_border, dz_fg) = if model.wardrobe_file_hovered {
+        (pal.accent_soft_bg, pal.accent_border, pal.text_primary)
+    } else {
+        (pal.bg_elevated, pal.border_strong, pal.text_secondary)
+    };
+    let dropzone_box = container(text(dropzone_text).size(11).color(dz_fg))
+        .width(Length::Fill)
+        .padding([9, 10])
+        .style(move |_theme| tinted_banner_style(dz_bg, dz_border));
+
+    let glb_path_input = text_input(
+        "输入本地 .glb 路径（如 ~/Models/crown.glb）…",
+        &model.wardrobe_glb_path_input,
+    )
+    .on_input(PanelMessage::WardrobeGlbPathInputChanged)
+    .on_submit(PanelMessage::SubmitWardrobeGlbImport)
+    .size(13)
+    .padding([6, 8])
+    .width(Length::Fill);
+
+    let import_btn_label = if compact {
+        "导入 .glb"
+    } else {
+        "导入 .glb · Import"
+    };
+    let import_glb_btn = button(text(import_btn_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::SubmitWardrobeGlbImport)
+        .style(move |_theme, status| primary_button_style(pal, status));
+
+    let mut glb_col = column![
+        row![
+            section_heading("本地 .glb 3D 饰品 · Custom .glb Import", pal),
+            space::horizontal(),
+            badge_pill(import_slot_badge, pal),
+        ]
+        .align_y(Alignment::Center)
+        .wrap(),
+        dropzone_box,
+        row![glb_path_input, import_glb_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if let Some(err_msg) = model
+        .wardrobe_glb_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        glb_col = glb_col.push(
+            container(text(err_msg).size(11).color(pal.danger_fg))
+                .width(Length::Fill)
+                .padding([7, 9])
+                .style(move |_theme| tinted_banner_style(pal.danger_bg, pal.danger_border)),
+        );
+    } else if let Some(notice_msg) = model
+        .snapshot
+        .wardrobe_notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        let lower = notice_msg.to_ascii_lowercase();
+        let is_err = notice_msg.contains("失败")
+            || lower.contains("fail")
+            || lower.contains("error")
+            || lower.contains("invalid");
+        let (nbg, nborder, nfg) = if is_err {
+            (pal.danger_bg, pal.danger_border, pal.danger_fg)
+        } else {
+            (pal.info_bg, pal.info_border, pal.info_fg)
+        };
+        glb_col = glb_col.push(
+            container(text(notice_msg).size(11).color(nfg))
+                .width(Length::Fill)
+                .padding([7, 9])
+                .style(move |_theme| tinted_banner_style(nbg, nborder)),
+        );
+    }
+
+    let imported_glbs = w.imported_glb_accessories(None);
+    glb_col = glb_col.push(rule::horizontal(1));
+    if imported_glbs.is_empty() {
+        glb_col = glb_col.push(
+            text("尚未导入自定义 .glb 饰品；导入后将自动归一化尺寸并刚性挂载至所选槽位。")
+                .size(11)
+                .color(pal.text_secondary),
+        );
+    } else {
+        let mut imported_list = column![].spacing(7).width(Length::Fill);
+        for item in imported_glbs {
+            if let Some(item_slot) = WardrobeSlot::from_wire_str(&item.slot) {
+                let is_equipped = w
+                    .equipped_slot(item_slot)
+                    .is_some_and(|eq| eq == item.accessory_id || eq == item.id);
+                imported_list = imported_list.push(render_imported_glb_accessory_card(
+                    item,
+                    item_slot,
+                    is_equipped,
+                    pal,
+                    compact,
+                ));
+            }
+        }
+        glb_col = glb_col.push(imported_list);
+    }
+
+    sections.push(card_box(pal, glb_col.into()));
 
     column(sections).spacing(10).width(Length::Fill).into()
 }

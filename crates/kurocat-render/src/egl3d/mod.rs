@@ -7,6 +7,8 @@
 
 pub mod cat_mesh;
 pub mod dlopen;
+pub mod glb_gpu;
+pub mod glb_loader;
 pub mod mesh;
 pub mod props_mesh;
 pub mod shaders;
@@ -20,6 +22,10 @@ use glow::HasContext;
 
 pub use cat_mesh::{cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d};
 pub use dlopen::{DynamicEglLibs, EglError, DEFAULT_EGL_SONAMES, DEFAULT_WAYLAND_EGL_SONAMES};
+pub use glb_loader::{
+    evaluate_glb_slot_model_matrix, load_rigid_glb_for_slot, slot_target_extent, DecodedGlbTexture,
+    GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
+};
 pub use props_mesh::{keycap_world_target_3d, pointer_world_target_3d};
 pub use wardrobe_mesh::{
     build_static_wardrobe_mesh_3d, evaluate_wardrobe_draws_3d, AccessoryMeshParts3d,
@@ -36,11 +42,13 @@ use dlopen::{
     EGL_NO_CONTEXT, EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_OPENGL_ES3_BIT, EGL_OPENGL_ES_API,
     EGL_RED_SIZE, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
 };
+use glb_gpu::GlbGpuCache;
 use mesh::{hex_rgb, mat4_identity, mat4_mul, msaa_sample_candidates, normal_mat3_from_mat4};
 use props_mesh::{build_scene_props_mesh_3d, PropsMeshBuffer3d, PROP_VERTEX_FLOATS};
 use shaders::{
-    EYE_FRAG_SRC, EYE_VERT_SRC, FUR_FRAG_SRC, FUR_VERT_SRC, OVERLAY_FRAG_SRC, OVERLAY_VERT_SRC,
-    PROP_FRAG_SRC, PROP_VERT_SRC, SOLID_FRAG_SRC, SOLID_VERT_SRC,
+    EYE_FRAG_SRC, EYE_VERT_SRC, FUR_FRAG_SRC, FUR_VERT_SRC, GLB_FRAG_SRC, GLB_VERT_SRC,
+    OVERLAY_FRAG_SRC, OVERLAY_VERT_SRC, PROP_FRAG_SRC, PROP_VERT_SRC, SOLID_FRAG_SRC,
+    SOLID_VERT_SRC,
 };
 
 use crate::renderer::{PresentGeometry, PresentSurfaceId, RenderScene, WaylandEglHandles};
@@ -135,6 +143,7 @@ struct GlPipelineState {
     wardrobe_ibo: glow::Buffer,
     wardrobe_mesh: StaticWardrobeMesh3d,
     wardrobe_draws_scratch: Vec<WardrobeDrawCall3d>,
+    glb_cache: GlbGpuCache,
 
     dynamic_vao: glow::VertexArray,
     dynamic_vbo: glow::Buffer,
@@ -865,6 +874,20 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 return Err(err);
             }
         };
+    let glb_program = match compile_program(&gl, GLB_VERT_SRC, GLB_FRAG_SRC, "wardrobe_glb_3d") {
+        Ok(p) => p,
+        Err(err) => {
+            // SAFETY: Previously compiled programs belong to `gl`.
+            unsafe {
+                gl.delete_program(overlay_program);
+                gl.delete_program(prop_prog);
+                gl.delete_program(solid_prog);
+                gl.delete_program(eye_prog);
+                gl.delete_program(fur_prog);
+            }
+            return Err(err);
+        }
+    };
 
     let static_mesh = build_static_cat_mesh_3d();
     let wardrobe_mesh = build_static_wardrobe_mesh_3d();
@@ -1030,6 +1053,7 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             };
 
             let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
+            let glb_cache = GlbGpuCache::new(&gl, glb_program);
 
             Ok(GlPipelineState {
                 gl,
@@ -1046,6 +1070,7 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 wardrobe_ibo,
                 wardrobe_mesh,
                 wardrobe_draws_scratch: Vec::with_capacity(16),
+                glb_cache,
                 dynamic_vao,
                 dynamic_vbo,
                 dynamic_ibo,
@@ -1281,9 +1306,16 @@ fn draw_3d_scene_into_fbo(
                 &frame.anchors,
                 &mut pipeline.wardrobe_draws_scratch,
             );
+            // SAFETY: Current GLES 3.0 context owning `pipeline.gl` is bound.
+            unsafe {
+                pipeline
+                    .glb_cache
+                    .sync_main_scene(&pipeline.gl, main, &pose, &frame.anchors);
+            }
         }
         RenderScene::Guest(_) => {
             pipeline.wardrobe_draws_scratch.clear();
+            pipeline.glb_cache.clear_active_draws();
         }
     }
     build_scene_props_mesh_3d(scene, &mut pipeline.props_scratch);
@@ -1630,7 +1662,7 @@ fn draw_3d_scene_into_fbo(
         }
         gl.disable(glow::POLYGON_OFFSET_FILL);
 
-        // Opaque 3D Wardrobe accessories (`headTop`, `face`, `neck`, `headset`)
+        // Opaque 3D Wardrobe accessories (`headTop`, `face`, `neck`, `headset`, and custom `.glb` sidecars)
         draw_wardrobe_accessories(
             gl,
             solid,
@@ -1639,6 +1671,10 @@ fn draw_3d_scene_into_fbo(
             &pipeline.wardrobe_draws_scratch,
             false,
         );
+        pipeline
+            .glb_cache
+            .draw_pass(gl, frame.view, frame.proj, frame.opacity, false);
+        gl.use_program(Some(solid.program));
         gl.bind_vertex_array(Some(pipeline.static_vao));
 
         // Semi-transparent contact shadows, trackpad touch glow, cafe steam wisps & dainty cheek whiskers
@@ -1719,7 +1755,7 @@ fn draw_3d_scene_into_fbo(
 
         gl.disable(glow::POLYGON_OFFSET_FILL);
 
-        // Translucent 3D Wardrobe parts (e.g. `round-glasses` tinted lenses composited over eyes)
+        // Translucent 3D Wardrobe parts (e.g. `round-glasses` tinted lenses & `BLEND` `.glb` accessories)
         if pipeline
             .wardrobe_draws_scratch
             .iter()
@@ -1737,6 +1773,12 @@ fn draw_3d_scene_into_fbo(
                 &pipeline.wardrobe_draws_scratch,
                 true,
             );
+        }
+        if pipeline.glb_cache.has_translucent_draws() {
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            pipeline
+                .glb_cache
+                .draw_pass(gl, frame.view, frame.proj, frame.opacity, true);
         }
 
         gl.bind_vertex_array(None);
@@ -1983,6 +2025,7 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
         gl.delete_buffer(pipeline.dynamic_ibo);
         gl.delete_buffer(pipeline.dynamic_vbo);
         gl.delete_vertex_array(pipeline.dynamic_vao);
+        pipeline.glb_cache.destroy(gl);
         gl.delete_buffer(pipeline.wardrobe_ibo);
         gl.delete_buffer(pipeline.wardrobe_vbo);
         gl.delete_vertex_array(pipeline.wardrobe_vao);
@@ -2033,6 +2076,8 @@ mod tests {
             ("PROP_FRAG", PROP_FRAG_SRC),
             ("OVERLAY_VERT", OVERLAY_VERT_SRC),
             ("OVERLAY_FRAG", OVERLAY_FRAG_SRC),
+            ("GLB_VERT", GLB_VERT_SRC),
+            ("GLB_FRAG", GLB_FRAG_SRC),
         ] {
             assert!(
                 src.starts_with("#version 300 es\n"),
@@ -2396,6 +2441,87 @@ mod tests {
             rest_px, hs_px,
             "3D neon gaming headset must visibly render onto the 3D cat"
         );
+
+        // 5. Verify custom `.glb` sidecar uploads lazily once, renders visibly on `headTop`,
+        //    and evicts GPU buffers cleanly when removed from `WardrobeState`!
+        let tmp_profile = tempfile::tempdir().expect("temp profile dir");
+        let tri_positions: [[f32; 3]; 3] = [[-0.5, 0.0, 0.1], [0.5, 0.0, 0.1], [0.0, 0.9, 0.1]];
+        let mut tri_bin = Vec::with_capacity(36);
+        for p in tri_positions {
+            for f in p {
+                tri_bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut tri_json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
+            "materials": [{
+                "pbrMetallicRoughness": { "baseColorFactor": [0.95, 0.25, 0.35, 1.0] }
+            }],
+            "buffers": [{ "byteLength": tri_bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": tri_bin.len() }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-0.5, 0.0, 0.1],
+                "max": [0.5, 0.9, 0.1]
+            }]
+        }))
+        .unwrap();
+        while !tri_json.len().is_multiple_of(4) {
+            tri_json.push(b' ');
+        }
+        let total_glb_len = (12 + 8 + tri_json.len() + 8 + tri_bin.len()) as u32;
+        let mut crown_glb = Vec::with_capacity(total_glb_len as usize);
+        crown_glb.extend_from_slice(b"glTF");
+        crown_glb.extend_from_slice(&2_u32.to_le_bytes());
+        crown_glb.extend_from_slice(&total_glb_len.to_le_bytes());
+        crown_glb.extend_from_slice(&(tri_json.len() as u32).to_le_bytes());
+        crown_glb.extend_from_slice(b"JSON");
+        crown_glb.extend_from_slice(&tri_json);
+        crown_glb.extend_from_slice(&(tri_bin.len() as u32).to_le_bytes());
+        crown_glb.extend_from_slice(b"BIN\0");
+        crown_glb.extend_from_slice(&tri_bin);
+
+        let mut glb_ws = kurocat_core::WardrobeState::default();
+        let imported_acc = kurocat_core::import_glb_bytes_accessory(
+            tmp_profile.path(),
+            &crown_glb,
+            "ruby_crown",
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("红宝皇冠"),
+            &mut glb_ws,
+        )
+        .expect("import test crown .glb");
+        assert_eq!(pipeline.glb_cache.ready_asset_count(), 0);
+
+        let glb_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_wardrobe(glb_ws.clone())
+                .with_profile_dir(tmp_profile.path()),
+        );
+        let (glb_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &glb_scene);
+        assert_eq!(pipeline.glb_cache.ready_asset_count(), 1);
+        assert_ne!(
+            rest_px, glb_px,
+            "custom .glb sidecar accessory must visibly render on 3D cat headTop"
+        );
+
+        kurocat_core::remove_imported_accessory(tmp_profile.path(), &imported_acc.id, &mut glb_ws)
+            .expect("remove test crown .glb");
+        let cleared_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_wardrobe(glb_ws)
+                .with_profile_dir(tmp_profile.path()),
+        );
+        let (cleared_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &cleared_scene);
+        assert_eq!(pipeline.glb_cache.ready_asset_count(), 0);
+        assert_eq!(cleared_px, rest_px);
 
         destroy_gl_pipeline(pipeline);
         unsafe {

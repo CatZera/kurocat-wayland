@@ -24,7 +24,10 @@ use kurocat_core::profile::{
     EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
-use kurocat_core::wardrobe::{load_wardrobe_state_or_default, save_wardrobe_state, WardrobeState};
+use kurocat_core::wardrobe::{
+    import_glb_bytes_accessory, load_wardrobe_state_or_default, normalize_local_glb_path,
+    read_validated_local_glb_bytes, remove_imported_accessory, save_wardrobe_state, WardrobeState,
+};
 use kurocat_core::{
     breed_palette, next_breed_id, CollarColor, FpsPacingTier, PawSide, PetExpression,
 };
@@ -289,6 +292,8 @@ fn resolve_initial_visit_nick(settings: &ProfileSettings, pet: &PetState) -> Str
 pub struct DaemonCore {
     pub settings: ProfileSettings,
     pub wardrobe: WardrobeState,
+    pub profile_dir: Option<PathBuf>,
+    pub wardrobe_notice: Option<String>,
     pub pet: PetState,
     pub guest: Option<GuestPetState>,
     pub pet_visible: bool,
@@ -365,6 +370,8 @@ impl DaemonCore {
         Self {
             settings,
             wardrobe: WardrobeState::default(),
+            profile_dir: None,
+            wardrobe_notice: None,
             pet,
             guest: None,
             pet_visible: true,
@@ -397,6 +404,12 @@ impl DaemonCore {
     pub fn with_wardrobe(mut self, mut wardrobe: WardrobeState) -> Self {
         wardrobe.normalize();
         self.wardrobe = wardrobe;
+        self
+    }
+
+    /// Attach the **Drop-In Profile** directory (`~/.config/kuro-cat-pet/`) for `.glb` sidecar import/remove.
+    pub fn with_profile_dir(mut self, profile_dir: impl Into<PathBuf>) -> Self {
+        self.profile_dir = Some(profile_dir.into());
         self
     }
 
@@ -484,6 +497,7 @@ impl DaemonCore {
             active_output: self.active_output.clone(),
             compositor_awareness_active: self.compositor_state.available,
             status_notice: status_notice_for_input(&self.input_status),
+            wardrobe_notice: self.wardrobe_notice.clone(),
             visit: self.visit.clone(),
         }
     }
@@ -493,7 +507,9 @@ impl DaemonCore {
         let mut pet = self.pet.clone();
         pet.opacity = self.effective_main_opacity();
         RenderScene::Main(
-            MainPetScene::from_profile(pet, &self.settings).with_wardrobe(self.wardrobe.clone()),
+            MainPetScene::from_profile(pet, &self.settings)
+                .with_wardrobe(self.wardrobe.clone())
+                .with_optional_profile_dir(self.profile_dir.clone()),
         )
     }
 
@@ -2056,6 +2072,86 @@ impl DaemonCore {
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
+            PanelCommand::ImportWardrobeGlb { path, slot, name } => {
+                let normalized_path = normalize_local_glb_path(&path);
+                if normalized_path.is_empty() {
+                    self.wardrobe_notice =
+                        Some("导入失败：文件路径为空 · Empty .glb file path".to_string());
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                    return effects;
+                }
+                let file_path = PathBuf::from(&normalized_path);
+                let glb_bytes = match read_validated_local_glb_bytes(&file_path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        self.wardrobe_notice = Some(err.user_notice());
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                        return effects;
+                    }
+                };
+
+                #[cfg(feature = "renderer-3d")]
+                if let Err(mesh_err) = kurocat_render::load_rigid_glb_for_slot(&glb_bytes, slot) {
+                    self.wardrobe_notice = Some(format!(
+                        "导入失败：.glb 3D 网格无法加载 ({mesh_err}) · Failed validating rigid .glb mesh"
+                    ));
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                    return effects;
+                }
+
+                let target_dir = self.profile_dir.clone().unwrap_or_else(default_profile_dir);
+                let stem_hint = file_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "model".to_string());
+
+                match import_glb_bytes_accessory(
+                    &target_dir,
+                    &glb_bytes,
+                    &stem_hint,
+                    slot,
+                    name.as_deref(),
+                    &mut self.wardrobe,
+                ) {
+                    Ok(imported) => {
+                        self.wardrobe_notice = Some(format!(
+                            "✓ 已导入并佩戴 3D 饰品「{}」({} · {})",
+                            imported.name,
+                            slot.name_zh(),
+                            slot.as_wire_str()
+                        ));
+                        if self.effective_visible() {
+                            effects.push(self.update_main_scene_effect());
+                        }
+                        effects.push(DaemonEffect::SaveWardrobe);
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                    Err(err) => {
+                        self.wardrobe_notice = Some(err.user_notice());
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                }
+            }
+            PanelCommand::RemoveWardrobeAccessory { item_id } => {
+                let target_dir = self.profile_dir.clone().unwrap_or_else(default_profile_dir);
+                match remove_imported_accessory(&target_dir, &item_id, &mut self.wardrobe) {
+                    Ok(true) => {
+                        self.wardrobe_notice = Some(
+                            "已移除自定义 .glb 饰品 · Removed imported .glb accessory".to_string(),
+                        );
+                        if self.effective_visible() {
+                            effects.push(self.update_main_scene_effect());
+                        }
+                        effects.push(DaemonEffect::SaveWardrobe);
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.wardrobe_notice = Some(err.user_notice());
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                }
+            }
             PanelCommand::VisitConnect => {
                 effects.push(DaemonEffect::visit(VisitCommand::Connect));
             }
@@ -3177,7 +3273,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     let mut renderer = HybridPetRenderer::new(settings.render_mode_enum());
     let boot_pet = PetState::from_profile(&settings);
     let initial_main_scene = RenderScene::Main(
-        MainPetScene::from_profile(boot_pet, &settings).with_wardrobe(wardrobe.clone()),
+        MainPetScene::from_profile(boot_pet, &settings)
+            .with_wardrobe(wardrobe.clone())
+            .with_profile_dir(profile_dir.clone()),
     );
     let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
     let mut shell = WaylandShell::connect(shell_cfg)?;
@@ -3199,8 +3297,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         });
 
     // 3. Initialize pure daemon state machine + Unix domain socket IPC server
-    let mut core =
-        DaemonCore::new(settings, client_uid, initial_input_status).with_wardrobe(wardrobe);
+    let mut core = DaemonCore::new(settings, client_uid, initial_input_status)
+        .with_profile_dir(profile_dir.clone())
+        .with_wardrobe(wardrobe);
     let _ = core.sync_renderer_state(
         renderer.active_mode(),
         renderer.fallback_notice().map(ToString::to_string),
@@ -5815,6 +5914,171 @@ mod tests {
             assert_eq!(
                 fs::read_to_string(profile_dir.join(fname)).expect("minigame intact"),
                 format!(r#"{{"game":"{fname}","coins":88}}"#)
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_core_imports_valid_local_glb_rejects_invalid_files_and_removes_sidecars_cleanly() {
+        use kurocat_core::wardrobe::{
+            accessory_sidecar_path_in, load_accessory_sidecar, load_wardrobe_state, WardrobeSlot,
+            UNTOUCHED_MINIGAME_FILES,
+        };
+        use std::fs;
+
+        let dir = tempfile::tempdir().expect("temp profile dir");
+        let profile_dir = dir.path();
+
+        for &fname in UNTOUCHED_MINIGAME_FILES {
+            fs::write(
+                profile_dir.join(fname),
+                format!(r#"{{"game":"{fname}","untouched":true}}"#),
+            )
+            .unwrap();
+        }
+
+        let mut core = sample_core_with_extra().with_profile_dir(profile_dir);
+        let _ = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::Face,
+            item_id: Some("pixel-shades".to_string()),
+        });
+
+        // 1. Missing file -> non-fatal wardrobe_notice + BroadcastSnapshot, existing loadout preserved
+        let missing_fx = core.on_panel_command(PanelCommand::ImportWardrobeGlb {
+            path: profile_dir
+                .join("does_not_exist.glb")
+                .to_string_lossy()
+                .into_owned(),
+            slot: WardrobeSlot::HeadTop,
+            name: None,
+        });
+        assert_eq!(missing_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert!(core
+            .snapshot()
+            .wardrobe_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("导入失败")));
+        assert_eq!(core.wardrobe.equipped_slot(WardrobeSlot::HeadTop), None);
+        assert_eq!(
+            core.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("pixel-shades")
+        );
+
+        // 2. Bad magic bytes -> non-fatal wardrobe_notice
+        let bad_magic_path = profile_dir.join("bad_magic.glb");
+        fs::write(&bad_magic_path, b"NOT_GLTF_1234567890123456").unwrap();
+        let bad_fx = core.on_panel_command(PanelCommand::ImportWardrobeGlb {
+            path: bad_magic_path.to_string_lossy().into_owned(),
+            slot: WardrobeSlot::HeadTop,
+            name: None,
+        });
+        assert_eq!(bad_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert!(core
+            .snapshot()
+            .wardrobe_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("glTF")));
+
+        // 3. Construct a valid rigid triangle `.glb` on disk and import via `file://` URI
+        let tri_positions: [[f32; 3]; 3] = [[-0.4, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.7, 0.1]];
+        let mut tri_bin = Vec::with_capacity(36);
+        for p in tri_positions {
+            for f in p {
+                tri_bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut tri_json = serde_json::to_vec(&json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "buffers": [{ "byteLength": tri_bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": tri_bin.len() }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-0.4, 0.0, 0.0],
+                "max": [0.4, 0.7, 0.1]
+            }]
+        }))
+        .unwrap();
+        while !tri_json.len().is_multiple_of(4) {
+            tri_json.push(b' ');
+        }
+        let total_len = (12 + 8 + tri_json.len() + 8 + tri_bin.len()) as u32;
+        let mut valid_glb = Vec::with_capacity(total_len as usize);
+        valid_glb.extend_from_slice(b"glTF");
+        valid_glb.extend_from_slice(&2_u32.to_le_bytes());
+        valid_glb.extend_from_slice(&total_len.to_le_bytes());
+        valid_glb.extend_from_slice(&(tri_json.len() as u32).to_le_bytes());
+        valid_glb.extend_from_slice(b"JSON");
+        valid_glb.extend_from_slice(&tri_json);
+        valid_glb.extend_from_slice(&(tri_bin.len() as u32).to_le_bytes());
+        valid_glb.extend_from_slice(b"BIN\0");
+        valid_glb.extend_from_slice(&tri_bin);
+
+        let glb_file = profile_dir.join("star_crown.glb");
+        fs::write(&glb_file, &valid_glb).unwrap();
+
+        let ok_fx = core.on_panel_command(PanelCommand::ImportWardrobeGlb {
+            path: format!("file://{}", glb_file.display()),
+            slot: WardrobeSlot::HeadTop,
+            name: Some("星光皇冠".to_string()),
+        });
+        assert!(ok_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert!(ok_fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert_eq!(core.wardrobe.imported_accessories.len(), 1);
+
+        let imported = core.wardrobe.imported_accessories[0].clone();
+        assert_eq!(imported.name, "星光皇冠");
+        assert_eq!(
+            core.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            Some(imported.accessory_id.as_str())
+        );
+        // Existing face slot untouched!
+        assert_eq!(
+            core.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("pixel-shades")
+        );
+
+        // Verify MainPetScene carries `profile_dir` + updated `wardrobe`
+        match core.build_main_scene() {
+            RenderScene::Main(main) => {
+                assert_eq!(main.profile_dir.as_deref(), Some(profile_dir));
+                assert_eq!(
+                    main.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+                    Some(imported.accessory_id.as_str())
+                );
+            }
+            other => panic!("expected RenderScene::Main, got {other:?}"),
+        }
+
+        // Verify sidecar and wardrobe.json on disk
+        let sidecar =
+            load_accessory_sidecar(profile_dir, &imported.accessory_id).expect("sidecar written");
+        assert_eq!(sidecar.glb_bytes, valid_glb);
+        let disk_ws = load_wardrobe_state(profile_dir).expect("wardrobe.json written");
+        assert_eq!(disk_ws, core.wardrobe);
+
+        // 4. RemoveWardrobeAccessory unequips slot, deletes sidecar file, and leaves mini-games untouched
+        let sidecar_path = accessory_sidecar_path_in(profile_dir, &imported.accessory_id).unwrap();
+        assert!(sidecar_path.exists());
+        let rm_fx = core.on_panel_command(PanelCommand::RemoveWardrobeAccessory {
+            item_id: imported.id,
+        });
+        assert!(rm_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert!(rm_fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert_eq!(core.wardrobe.equipped_slot(WardrobeSlot::HeadTop), None);
+        assert!(core.wardrobe.imported_accessories.is_empty());
+        assert!(!sidecar_path.exists());
+
+        for &fname in UNTOUCHED_MINIGAME_FILES {
+            assert_eq!(
+                fs::read_to_string(profile_dir.join(fname)).unwrap(),
+                format!(r#"{{"game":"{fname}","untouched":true}}"#)
             );
         }
     }

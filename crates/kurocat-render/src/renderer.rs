@@ -4,6 +4,8 @@
 //! Decouples CPU **Analytic Hit-Mask** click-through and Wayland shell lifecycle from backing
 //! surface presentation (`tiny-skia` `wl_shm` in 2D, `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 
+use std::path::PathBuf;
+
 use kurocat_core::{
     CollarColor, GuestPetState, KeyboardOrientation, NameTagMaterial, PetState, ProfileSettings,
     WardrobeState,
@@ -370,6 +372,8 @@ pub struct MainPetScene {
     pub inline_chat: Option<InlineChatCompose>,
     /// Equipped 3D **Wardrobe Loadout** (`wardrobe.json`), rendered in 3D mode.
     pub wardrobe: WardrobeState,
+    /// Optional `~/.config/kuro-cat-pet/` directory for lazy `.glb` sidecar resolution (`wardrobe-accessories/`).
+    pub profile_dir: Option<PathBuf>,
 }
 
 impl MainPetScene {
@@ -389,6 +393,7 @@ impl MainPetScene {
             name_tag_material: NameTagMaterial::Silver,
             inline_chat: None,
             wardrobe: WardrobeState::default(),
+            profile_dir: None,
         }
     }
 
@@ -413,6 +418,7 @@ impl MainPetScene {
             name_tag_material,
             inline_chat: None,
             wardrobe: WardrobeState::default(),
+            profile_dir: None,
         }
     }
 
@@ -479,6 +485,18 @@ impl MainPetScene {
     /// Attach an equipped 3D **Wardrobe Loadout** (`WardrobeState`) to this scene.
     pub fn with_wardrobe(mut self, wardrobe: WardrobeState) -> Self {
         self.wardrobe = wardrobe;
+        self
+    }
+
+    /// Attach the **Drop-In Profile** directory (`~/.config/kuro-cat-pet/`) for lazy `.glb` sidecar loading.
+    pub fn with_profile_dir(mut self, profile_dir: impl Into<PathBuf>) -> Self {
+        self.profile_dir = Some(profile_dir.into());
+        self
+    }
+
+    /// Attach an optional **Drop-In Profile** directory (`None` for pure in-memory scenes).
+    pub fn with_optional_profile_dir(mut self, profile_dir: Option<PathBuf>) -> Self {
+        self.profile_dir = profile_dir;
         self
     }
 

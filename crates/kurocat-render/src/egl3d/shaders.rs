@@ -973,3 +973,91 @@ void main() {
     frag_color = texture(u_overlay_tex, v_uv);
 }
 "#;
+
+/// Rigid `.glb` 3D accessory vertex shader (`#version 300 es`, ADR 0010).
+pub const GLB_VERT_SRC: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+
+uniform mat4 u_model_view;
+uniform mat4 u_proj;
+uniform mat3 u_normal_mat;
+
+out vec3 v_normal_view;
+out vec3 v_view_dir;
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    vec4 mv = u_model_view * vec4(a_pos, 1.0);
+    v_normal_view = normalize(u_normal_mat * a_normal);
+    v_view_dir = normalize(-mv.xyz);
+    v_uv = a_uv;
+    v_color = a_color;
+    gl_Position = u_proj * mv;
+}
+"#;
+
+/// Rigid `.glb` 3D accessory fragment shader (`#version 300 es`, ADR 0010) with optional
+/// `baseColorTexture` sampling, per-vertex `COLOR_0`, `MASK` alpha cutoff, double-sided normals,
+/// harmonious analytical half-Lambert studio lighting + soft Fresnel rim, and premultiplied alpha.
+pub const GLB_FRAG_SRC: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+
+in vec3 v_normal_view;
+in vec3 v_view_dir;
+in vec2 v_uv;
+in vec4 v_color;
+
+uniform vec4 u_base_color;
+uniform float u_has_tex;
+uniform sampler2D u_base_tex;
+uniform float u_alpha_cutoff;
+uniform float u_unlit;
+uniform float u_opacity;
+
+out vec4 frag_color;
+
+void main() {
+    vec4 tex_col = (u_has_tex > 0.5) ? texture(u_base_tex, v_uv) : vec4(1.0);
+    vec4 albedo = clamp(tex_col * v_color * u_base_color, 0.0, 1.0);
+
+    if (u_alpha_cutoff > 0.0 && albedo.a < u_alpha_cutoff) {
+        discard;
+    }
+    if (albedo.a < 0.004) {
+        discard;
+    }
+
+    vec3 col = albedo.rgb;
+    if (u_unlit < 0.5) {
+        vec3 n = normalize(v_normal_view);
+        if (!gl_FrontFacing) {
+            n = -n;
+        }
+        vec3 v = normalize(v_view_dir);
+        vec3 key_dir = normalize(vec3(-0.30, 0.74, 0.60));
+        vec3 fill_dir = normalize(vec3(0.75, 0.31, 0.58));
+
+        float ndl = dot(n, key_dir);
+        float wrap = clamp(ndl * 0.46 + 0.64, 0.34, 1.12);
+        float fill = max(dot(n, fill_dir), 0.0) * 0.12;
+        col = col * (mix(0.72, 1.10, wrap) + fill);
+
+        vec3 h = normalize(key_dir + v);
+        float spec = pow(max(dot(n, h), 0.0), 26.0) * 0.14;
+        float fres = pow(1.0 - max(dot(n, v), 0.0), 2.5) * 0.16;
+        vec3 rim_col = mix(col, vec3(1.0, 0.98, 0.96), 0.55);
+        col = clamp(col + vec3(spec) + rim_col * fres, 0.0, 1.0);
+    }
+
+    float eff_a = clamp(albedo.a * u_opacity, 0.0, 1.0);
+    frag_color = vec4(col * eff_a, eff_a);
+}
+"#;
