@@ -13,11 +13,24 @@ use crate::animation::{
     PAW_STRIKE_DURATION_SECS, PURE_PAW_TAP_DURATION_SECS, TAIL_SWAY_HZ,
 };
 use crate::breeds::{breed_palette, BreedPalette, CollarColor, DEFAULT_BREED_ID};
-use crate::profile::{normalize_opacity, normalize_scale, ProfileSettings};
+use crate::keyboard::{
+    is_right_edge_tail_key, resolve_65_key_spec, screen_oriented_key_uv, Key65Spec,
+};
+use crate::profile::{
+    canonical_tail_key_id, normalize_opacity, normalize_scale, KeyboardOrientation,
+    ProfileSettings, TailKeyMode, DEFAULT_TAIL_KEY_IDS,
+};
 use crate::rig::{CatPose, CatRig, FpsPacingTier};
 
 fn default_show_key_bubbles() -> bool {
     true
+}
+
+fn default_tail_key_ids() -> Vec<String> {
+    DEFAULT_TAIL_KEY_IDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 /// Domain state machine for the user's primary desktop pet `Overlay Surface`.
@@ -30,6 +43,15 @@ pub struct PetState {
     /// Emit rising/fading floating keycap pop-up bubbles on keystrokes (`ProfileSettings::show_key_bubbles`).
     #[serde(default = "default_show_key_bubbles")]
     pub show_key_bubbles: bool,
+    /// Active desk keyboard & peripheral orientation (`"cat"` facing the cat by default).
+    #[serde(default)]
+    pub keyboard_orientation: KeyboardOrientation,
+    /// Active 3rd-hand tail-key participation mode (`"smart"` by default).
+    #[serde(default)]
+    pub tail_key_mode: TailKeyMode,
+    /// Configured custom tail-key identifiers (`ProfileSettings.extra["tailKeyIds"]`).
+    #[serde(default = "default_tail_key_ids")]
+    pub tail_key_ids: Vec<String>,
     /// Target normalized mouse cursor position (`[0.0..=1.0, 0.0..=1.0]`).
     pub cursor_target: [f32; 2],
     /// Smoothed normalized mouse cursor position used for paw/eye tracking.
@@ -42,8 +64,13 @@ pub struct PetState {
     /// Most recent key identifier struck by the right paw (keeps reach target steady during linger/tuck).
     #[serde(default)]
     pub last_right_key_id: Option<String>,
+    /// Most recent key identifier struck by the 3rd-hand tail (keeps reach target steady during linger/retract).
+    #[serde(default)]
+    pub last_tail_key_id: Option<String>,
     #[serde(default)]
     held_key_paws: BTreeMap<String, PawSide>,
+    #[serde(default)]
+    held_tail_keys: BTreeSet<String>,
     /// Active rising/fading floating keycap pop-up bubbles (`showKeyBubbles`).
     #[serde(default)]
     pub key_bubbles: Vec<FloatingKeyBubble>,
@@ -95,12 +122,17 @@ impl PetState {
             scale: 1.0,
             opacity: 1.0,
             show_key_bubbles: true,
+            keyboard_orientation: KeyboardOrientation::Cat,
+            tail_key_mode: TailKeyMode::Smart,
+            tail_key_ids: default_tail_key_ids(),
             cursor_target: [0.5, 0.5],
             cursor_position: [0.5, 0.5],
             pressed_keys: BTreeSet::new(),
             last_left_key_id: None,
             last_right_key_id: None,
+            last_tail_key_id: None,
             held_key_paws: BTreeMap::new(),
+            held_tail_keys: BTreeSet::new(),
             key_bubbles: Vec::new(),
             left_paw_timer_secs: 0.0,
             right_paw_timer_secs: 0.0,
@@ -124,7 +156,8 @@ impl PetState {
         state
     }
 
-    /// Synchronize breed, clamped scale, clamped opacity, and `showKeyBubbles` from `ProfileSettings`.
+    /// Synchronize breed, clamped scale, clamped opacity, `showKeyBubbles`, `keyboardOrientation`,
+    /// `tailKeyMode`, and `tailKeyIds` from `ProfileSettings`.
     pub fn apply_profile(&mut self, settings: &ProfileSettings) {
         let trimmed = settings.cat_breed.trim();
         self.breed = if trimmed.is_empty() {
@@ -135,6 +168,13 @@ impl PetState {
         self.scale = normalize_scale(settings.scale) as f32;
         self.opacity = normalize_opacity(settings.opacity) as f32;
         self.set_show_key_bubbles(settings.show_key_bubbles);
+        self.keyboard_orientation = settings.keyboard_orientation_mode();
+        self.tail_key_mode = settings.tail_key_mode();
+        self.tail_key_ids = settings.tail_key_ids();
+        if self.tail_key_mode == TailKeyMode::Off {
+            self.held_tail_keys.clear();
+            self.rig.clear_tail_key();
+        }
     }
 
     /// Enable or disable floating keycap pop-up bubbles; disabling clears any active keycap bubbles.
@@ -157,12 +197,14 @@ impl PetState {
         if paused {
             self.pressed_keys.clear();
             self.held_key_paws.clear();
+            self.held_tail_keys.clear();
             self.key_bubbles.clear();
             self.left_paw_timer_secs = 0.0;
             self.right_paw_timer_secs = 0.0;
             self.rig.left_paw_timer_secs = 0.0;
             self.rig.right_paw_timer_secs = 0.0;
             self.rig.mouse_click_timer_secs = 0.0;
+            self.rig.clear_tail_key();
         }
     }
 
@@ -171,6 +213,62 @@ impl PetState {
         let has_right = self.held_key_paws.values().any(|&p| p == PawSide::Right);
         self.rig.set_key_held(PawSide::Left, has_left);
         self.rig.set_key_held(PawSide::Right, has_right);
+        self.rig.set_tail_key_held(!self.held_tail_keys.is_empty());
+    }
+
+    /// Return the currently held key assigned to `paw`, or the last key struck by `paw` during linger.
+    pub fn active_key_for_paw(&self, paw: PawSide) -> Option<&str> {
+        self.held_key_paws
+            .iter()
+            .rfind(|&(_, &p)| p == paw)
+            .map(|(k, _)| k.as_str())
+            .or(match paw {
+                PawSide::Left => self.last_left_key_id.as_deref(),
+                PawSide::Right => self.last_right_key_id.as_deref(),
+            })
+    }
+
+    /// Return the currently held key assigned to the 3rd-hand tail, or the last tail key during linger.
+    pub fn active_tail_key(&self) -> Option<&str> {
+        self.held_tail_keys
+            .iter()
+            .next_back()
+            .map(String::as_str)
+            .or(self.last_tail_key_id.as_deref())
+    }
+
+    fn should_use_tail_for_key(&self, raw_key: &str, spec: &Key65Spec) -> bool {
+        match self.tail_key_mode {
+            TailKeyMode::Off => false,
+            TailKeyMode::Custom => {
+                let cid = canonical_tail_key_id(raw_key);
+                self.tail_key_ids
+                    .iter()
+                    .any(|entry| canonical_tail_key_id(entry) == cid)
+            }
+            TailKeyMode::Edge => is_right_edge_tail_key(spec, self.keyboard_orientation),
+            TailKeyMode::Smart => {
+                let left_held = self
+                    .held_key_paws
+                    .values()
+                    .filter(|&&p| p == PawSide::Left)
+                    .count();
+                let right_held = self
+                    .held_key_paws
+                    .values()
+                    .filter(|&&p| p == PawSide::Right)
+                    .count();
+                let actively_mousing =
+                    self.rig.is_mouse_button_held() || self.rig.mouse_paw_hold_secs > 0.0;
+                let right_busy = right_held > 0 || self.right_paw_timer_secs > 0.0;
+                let third_hand_busy = (actively_mousing && right_busy)
+                    || (left_held > 0 && right_held > 0)
+                    || (left_held + right_held >= 2);
+                third_hand_busy
+                    || matches!(spec.id, "enter" | "space")
+                    || is_right_edge_tail_key(spec, self.keyboard_orientation)
+            }
+        }
     }
 
     /// Toggle `paused` state and return the new `paused` boolean.
@@ -178,6 +276,26 @@ impl PetState {
         let next = !self.paused;
         self.set_paused(next);
         next
+    }
+
+    /// Record a physical mouse/trackpad motion update (`0.0..=1.0` on each axis), waking from sleep
+    /// and refreshing mouse-follow body lean even when clamped at screen borders.
+    pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.paused {
+            return;
+        }
+        let cx = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let cy = if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.cursor_target = [cx, cy];
+        self.rig.on_mouse_move(cx, cy);
     }
 
     /// Update normalized mouse cursor tracking target (`0.0..=1.0` on each axis).
@@ -199,7 +317,8 @@ impl PetState {
         self.rig.set_cursor_target(cx, cy);
     }
 
-    /// Record a key-down event and trigger a left or right paw strike (ignored while `paused` or on repeat).
+    /// Record a key-down event and trigger either a 3rd-hand tail strike (`tailKeyMode`) or a
+    /// left/right forepaw strike (ignored while `paused` or on repeat).
     pub fn on_key_down(&mut self, key_id: impl Into<String>, preferred_paw: Option<PawSide>) {
         if self.paused {
             return;
@@ -209,20 +328,6 @@ impl PetState {
             return;
         }
 
-        let paw = preferred_paw.unwrap_or_else(|| self.last_strike_paw.opposite());
-        self.last_strike_paw = paw;
-        self.held_key_paws.insert(key.clone(), paw);
-        match paw {
-            PawSide::Left => {
-                self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
-                self.last_left_key_id = Some(key.clone());
-            }
-            PawSide::Right => {
-                self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
-                self.last_right_key_id = Some(key.clone());
-            }
-        }
-        self.sync_held_key_paws();
         if self.show_key_bubbles {
             if let Some(bubble) = FloatingKeyBubble::from_key_id(&key) {
                 if self.key_bubbles.len() >= MAX_ACTIVE_KEY_BUBBLES {
@@ -231,6 +336,31 @@ impl PetState {
                 self.key_bubbles.push(bubble);
             }
         }
+
+        let spec = resolve_65_key_spec(&key);
+        if self.should_use_tail_for_key(&key, spec) {
+            let (tu, tv) = screen_oriented_key_uv(spec, self.keyboard_orientation, true);
+            self.last_tail_key_id = Some(key.clone());
+            self.held_tail_keys.insert(key);
+            self.sync_held_key_paws();
+            self.rig.on_tail_key_down(tu, tv);
+            return;
+        }
+
+        let paw = preferred_paw.unwrap_or_else(|| self.last_strike_paw.opposite());
+        self.last_strike_paw = paw;
+        self.held_key_paws.insert(key.clone(), paw);
+        match paw {
+            PawSide::Left => {
+                self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                self.last_left_key_id = Some(key);
+            }
+            PawSide::Right => {
+                self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                self.last_right_key_id = Some(key);
+            }
+        }
+        self.sync_held_key_paws();
         self.rig.on_key_down(paw);
     }
 
@@ -252,6 +382,7 @@ impl PetState {
         let trimmed = key_id.trim();
         self.pressed_keys.remove(trimmed);
         self.held_key_paws.remove(trimmed);
+        self.held_tail_keys.remove(trimmed);
         self.sync_held_key_paws();
     }
 
@@ -1147,19 +1278,20 @@ mod tests {
         assert_eq!(held_pose.mouse_paw_reach, 0.0);
         assert_eq!(pet.last_left_key_id.as_deref(), Some("KeyF"));
 
-        // Release key -> smoothly tucks back to chest around ~0.55s..0.65s
+        // Release key -> lingers ~0.55s then smoothly tucks back around ~1.0s
         pet.on_key_up("KeyF");
-        pet.tick(0.20);
+        pet.tick(0.48);
         assert!(
             pet.pose().left_paw_reach > 0.85,
-            "paw should stay poised briefly for follow-up typing"
+            "paw should stay poised across ~0.55s post-key hover linger, got {}",
+            pet.pose().left_paw_reach
         );
-        for _ in 0..15 {
-            pet.tick(0.03); // +0.45s => 0.65s total after key release
+        for _ in 0..20 {
+            pet.tick(0.03); // +0.60s => 1.08s total after key release
         }
         assert!(
             pet.pose().left_paw_reach < 0.08,
-            "expected left paw to tuck back to chest ~0.55-0.65s after typing stops, got {}",
+            "expected left paw to tuck back smoothly after 0.55s linger, got {}",
             pet.pose().left_paw_reach
         );
 
@@ -1182,7 +1314,7 @@ mod tests {
             pet.pose().mouse_paw_reach
         );
 
-        // Holding mouse button keeps mouse paw extended; releasing tucks back after ~0.75-0.85s
+        // Holding mouse button keeps mouse paw extended; releasing lingers ~1.35s before tucking back
         pet.set_mouse_button_held(true);
         for _ in 0..30 {
             pet.tick(1.0 / 30.0); // 1.0s held
@@ -1190,28 +1322,125 @@ mod tests {
         assert!(pet.pose().mouse_paw_reach > 0.95);
 
         pet.set_mouse_button_held(false);
-        pet.tick(0.35);
-        assert!(pet.pose().mouse_paw_reach > 0.85);
-        for _ in 0..17 {
-            pet.tick(0.03); // +0.51s => 0.86s total after mouse release
+        pet.tick(1.20);
+        assert!(
+            pet.pose().mouse_paw_reach > 0.85,
+            "mouse paw should linger across ~1.35s post-mouse window, got {}",
+            pet.pose().mouse_paw_reach
+        );
+        for _ in 0..24 {
+            pet.tick(0.03); // +0.72s => 1.92s total after mouse release
         }
         assert!(
             pet.pose().mouse_paw_reach < 0.08,
-            "expected mouse paw to tuck back ~0.75-0.85s after mouse activity stops, got {}",
+            "expected mouse paw to tuck back smoothly after 1.35s mouse linger, got {}",
             pet.pose().mouse_paw_reach
         );
 
         // 3. Starting scruff drag while mouse paw is extended smoothly tucks mouse_paw_reach
         pet.on_mouse_click();
-        pet.tick(0.05);
-        assert!(pet.pose().mouse_paw_reach > 0.80);
+        pet.tick(0.08);
+        assert!(pet.pose().mouse_paw_reach > 0.70);
         pet.on_drag_start();
         for _ in 0..18 {
             pet.tick(1.0 / 30.0);
         }
         assert!(
             pet.pose().mouse_paw_reach < 0.05,
-            "scruff drag should smoothly clear mouse_paw_reach so release lands in chest tuck"
+            "scruff drag should smoothly clear mouse_paw_reach so release lands in rest tuck"
         );
+    }
+
+    #[test]
+    fn pet_state_tail_key_modes_smart_edge_custom_and_off_route_strikes_deterministically() {
+        use crate::profile::{KeyboardOrientation, TailKeyMode};
+
+        // 1. Default "smart" mode: Enter & Space & multi-key busy typing trigger tail-key reach,
+        // while ordinary single alpha keys ("KeyF", "KeyK") use forepaws!
+        let mut smart_pet = PetState::new("calico");
+        assert_eq!(smart_pet.tail_key_mode, TailKeyMode::Smart);
+        assert_eq!(smart_pet.keyboard_orientation, KeyboardOrientation::Cat);
+
+        smart_pet.on_key_down("KeyK", Some(PawSide::Right));
+        smart_pet.tick(0.08);
+        assert!(smart_pet.pose().right_paw_reach > 0.70);
+        assert_eq!(smart_pet.pose().tail_key_reach, 0.0);
+        smart_pet.on_key_up("KeyK");
+        for _ in 0..40 {
+            smart_pet.tick(1.0 / 30.0);
+        }
+
+        smart_pet.on_key_down("Enter", Some(PawSide::Right));
+        smart_pet.tick(0.10);
+        assert!(
+            smart_pet.pose().tail_key_reach > 0.70,
+            "smart mode should route Enter to tail-key strike, got {}",
+            smart_pet.pose().tail_key_reach
+        );
+        assert_eq!(smart_pet.pose().right_paw_reach, 0.0);
+        smart_pet.on_key_up("Enter");
+        for _ in 0..35 {
+            smart_pet.tick(1.0 / 30.0);
+        }
+        assert_eq!(smart_pet.pose().tail_key_reach, 0.0);
+
+        // Busy 3rd-hand: holding left + right forepaw keys simultaneously routes a 3rd alpha key to tail!
+        smart_pet.on_key_down("KeyF", Some(PawSide::Left));
+        smart_pet.on_key_down("KeyJ", Some(PawSide::Right));
+        smart_pet.on_key_down("KeyG", Some(PawSide::Left));
+        smart_pet.tick(0.10);
+        assert!(smart_pet.pose().left_paw_reach > 0.70);
+        assert!(smart_pet.pose().right_paw_reach > 0.70);
+        assert!(
+            smart_pet.pose().tail_key_reach > 0.70,
+            "3rd simultaneous key when both paws are held must trigger 3rd-hand tail"
+        );
+
+        // 2. "edge" mode: viewer-right edge keys trigger tail, center keys & WASD do NOT
+        let mut edge_settings = ProfileSettings::default();
+        edge_settings.set_tail_key_mode(TailKeyMode::Edge);
+        edge_settings.set_keyboard_orientation_mode(KeyboardOrientation::Cat);
+        let mut edge_pet = PetState::from_profile(&edge_settings);
+
+        edge_pet.on_key_down("KeyA", Some(PawSide::Right)); // protected WASD!
+        edge_pet.tick(0.08);
+        assert_eq!(
+            edge_pet.pose().tail_key_reach,
+            0.0,
+            "WASD must stay on forepaw even in edge mode"
+        );
+        edge_pet.on_key_up("KeyA");
+
+        edge_pet.on_key_down("Escape", Some(PawSide::Right)); // viewer-right edge in cat mode!
+        edge_pet.tick(0.10);
+        assert!(
+            edge_pet.pose().tail_key_reach > 0.70,
+            "viewer-right edge key Esc should trigger tail in cat-facing edge mode"
+        );
+
+        // 3. "custom" mode: honors tailKeyIds (including "bs" <-> "Backspace" alias!)
+        let mut custom_settings = ProfileSettings::default();
+        custom_settings.set_tail_key_mode(TailKeyMode::Custom);
+        custom_settings.set_tail_key_ids(vec!["bs".to_string(), "p".to_string()]);
+        let mut custom_pet = PetState::from_profile(&custom_settings);
+
+        custom_pet.on_key_down("Enter", Some(PawSide::Right)); // NOT in custom list
+        custom_pet.tick(0.08);
+        assert_eq!(custom_pet.pose().tail_key_reach, 0.0);
+        custom_pet.on_key_up("Enter");
+
+        custom_pet.on_key_down("Backspace", Some(PawSide::Right)); // matches "bs"!
+        custom_pet.tick(0.10);
+        assert!(custom_pet.pose().tail_key_reach > 0.70);
+
+        // 4. "off" mode: never triggers tail-key participation
+        let mut off_settings = ProfileSettings::default();
+        off_settings.set_tail_key_mode(TailKeyMode::Off);
+        let mut off_pet = PetState::from_profile(&off_settings);
+        off_pet.on_key_down("Enter", Some(PawSide::Right));
+        off_pet.on_key_down("Space", Some(PawSide::Left));
+        off_pet.on_key_down("Escape", Some(PawSide::Right));
+        off_pet.tick(0.10);
+        assert_eq!(off_pet.pose().tail_key_reach, 0.0);
     }
 }

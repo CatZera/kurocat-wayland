@@ -48,8 +48,7 @@ mod tests {
         }
 
         let mut opaque_count = 0_usize;
-        for px in surface.as_bytes().chunks_exact(4) {
-            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        for &[r, g, b, a] in surface.as_bytes().as_chunks::<4>().0 {
             assert!(
                 r <= a && g <= a && b <= a,
                 "premultiplied invariant violated: [{r}, {g}, {b}, {a}]"
@@ -278,37 +277,48 @@ mod tests {
             HitZone::Nose
         );
 
-        // 2. Chin below mouth (~164, 134) -> HitZone::Chin
+        // 2. Chin below mouth (~164, 132) -> HitZone::Chin
         assert_eq!(
-            renderer.hit_test(&scene, 164.0, 134.0, lw, lh),
+            renderer.hit_test(&scene, 164.0, 132.0, lw, lh),
             HitZone::Chin
         );
 
-        // 3. Forehead (~164, 92) and ear (~132, 68) -> HitZone::Head
+        // 3. Forehead (~164, 92) and cute rounded ear (~136, 74) -> HitZone::Head
         assert_eq!(
             renderer.hit_test(&scene, 164.0, 92.0, lw, lh),
             HitZone::Head
         );
         assert_eq!(
-            renderer.hit_test(&scene, 132.0, 68.0, lw, lh),
+            renderer.hit_test(&scene, 136.0, 74.0, lw, lh),
             HitZone::Head
         );
 
-        // 4. Plump chest/torso (~164, 180) -> HitZone::Body
+        // 4. Collar-hung fish name tag right below neck (~164, 152) -> HitZone::NameTag
+        //    (and old detached region below keyboard at 296 is HitZone::None!)
         assert_eq!(
-            renderer.hit_test(&scene, 164.0, 180.0, lw, lh),
+            renderer.hit_test(&scene, 164.0, 152.0, lw, lh),
+            HitZone::NameTag
+        );
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 296.0, lw, lh),
+            HitZone::None
+        );
+
+        // 5. Plump pear belly/torso (~164, 188) -> HitZone::Body
+        assert_eq!(
+            renderer.hit_test(&scene, 164.0, 188.0, lw, lh),
             HitZone::Body
         );
 
-        // 5. Swaying tail tip/shaft on screen-right (~255, 150) -> HitZone::Tail
+        // 6. Swaying tail tip/shaft on screen-right (~255, 150) -> HitZone::Tail
         assert_eq!(
             renderer.hit_test(&scene, 255.0, 150.0, lw, lh),
             HitZone::Tail
         );
 
-        // Desk keyboard (~164, 248) and mouse pad (~50, 250) -> HitZone::Keyboard
+        // Desk keyboard (~164, 252) and mouse pad (~50, 250) -> HitZone::Keyboard
         assert_eq!(
-            renderer.hit_test(&scene, 164.0, 248.0, lw, lh),
+            renderer.hit_test(&scene, 164.0, 252.0, lw, lh),
             HitZone::Keyboard
         );
         assert_eq!(
@@ -316,21 +326,15 @@ mod tests {
             HitZone::Keyboard
         );
 
-        // Name tag pill (~164, 293) -> HitZone::NameTag
-        assert_eq!(
-            renderer.hit_test(&scene, 164.0, 293.0, lw, lh),
-            HitZone::NameTag
-        );
-
-        // Live deformed CatPose: leaning head right moves Nose center rightward!
+        // Live deformed CatPose: moving mouse leans torso & head ~18-24px LEFT toward the mouse/trackpad!
         let mut leaning = PetState::new("black");
-        leaning.set_cursor_target(1.0, 0.5);
-        for _ in 0..18 {
+        leaning.on_mouse_move(0.25, 0.5);
+        for _ in 0..24 {
             leaning.tick(1.0 / 30.0);
         }
         let leaning_scene = RenderScene::main(leaning);
         assert_eq!(
-            renderer.hit_test(&leaning_scene, 177.0, 117.0, lw, lh),
+            renderer.hit_test(&leaning_scene, 141.0, 117.0, lw, lh),
             HitZone::Nose
         );
     }
@@ -718,11 +722,11 @@ mod tests {
             HitZone::Nose
         );
         assert_eq!(
-            renderer.hit_test(&pure_scene, 164.0, 180.0, 315.0, 330.0),
+            renderer.hit_test(&pure_scene, 164.0, 188.0, 315.0, 330.0),
             HitZone::Body
         );
         assert_eq!(
-            renderer.hit_test(&pure_scene, 164.0, 293.0, 315.0, 330.0),
+            renderer.hit_test(&pure_scene, 164.0, 152.0, 315.0, 330.0),
             HitZone::NameTag
         );
 
@@ -1094,14 +1098,18 @@ mod tests {
         let max_alpha_base = main_base
             .surface
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[3])
             .max()
             .unwrap_or(0);
         let max_alpha_faded = main_faded
             .surface
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[3])
             .max()
             .unwrap_or(0);
@@ -1120,7 +1128,9 @@ mod tests {
         let guest_max_alpha = guest_faded
             .surface
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[3])
             .max()
             .unwrap_or(0);
@@ -1131,44 +1141,45 @@ mod tests {
     }
 
     #[test]
-    fn idle_paws_stay_tucked_at_chest_reach_keyboard_or_mouse_on_input_and_tuck_back_cleanly() {
+    fn low_desk_edge_resting_paws_reach_keyboard_or_mouse_and_tuck_back_after_extended_linger() {
         let mut renderer = TinySkia2dRenderer::new();
 
         let base_pet = PetState::new("ragdoll");
         let rest_frame = renderer.render_frame(&RenderScene::main(base_pet.clone()), 315, 330, 1.0);
 
-        // 1. Right-hand keystroke reaches right paw down onto right keyboard, then tucks completely
-        // back off the keyboard ~0.55-0.70s after key release so keyboard pixels return to bare rest!
+        // 1. Keystroke ("KeyD" on viewer-right of cat-facing keyboard) reaches right paw onto keycaps,
+        // lingers ~0.55s after release, then tucks cleanly back to low desk-edge rest!
         let mut typing_pet = base_pet.clone();
         typing_pet.set_show_key_bubbles(false);
-        typing_pet.on_key_down("KeyK", Some(PawSide::Right));
-        typing_pet.tick(0.06);
+        typing_pet.on_key_down("KeyD", Some(PawSide::Right));
+        typing_pet.tick(0.08);
         let strike_frame =
             renderer.render_frame(&RenderScene::main(typing_pet.clone()), 315, 330, 1.0);
 
         let mut kb_reach_diffs = 0_usize;
-        for y in 222..264 {
-            for x in 168..244 {
+        for y in 230..274 {
+            for x in 168..248 {
                 if rest_frame.surface.pixel_at(x, y) != strike_frame.surface.pixel_at(x, y) {
                     kb_reach_diffs += 1;
                 }
             }
         }
         assert!(
-            kb_reach_diffs >= 250,
-            "expected right paw to visibly reach onto right keyboard keycaps, got {kb_reach_diffs} diff px"
+            kb_reach_diffs >= 180,
+            "expected right paw to visibly tap cat-facing keyboard keycap, got {kb_reach_diffs} diff px"
         );
 
-        // Release key and wait ~0.70s: paw must tuck all the way back off the keyboard!
-        typing_pet.on_key_up("KeyK");
-        for _ in 0..24 {
-            typing_pet.tick(1.0 / 30.0); // 0.80s
+        // Release key and wait ~1.25s (past 0.55s hover linger + smooth spring retract):
+        // keyboard pixels return 100% to bare rest!
+        typing_pet.on_key_up("KeyD");
+        for _ in 0..42 {
+            typing_pet.tick(1.0 / 30.0);
         }
         assert_eq!(typing_pet.pose().right_paw_reach, 0.0);
         let post_type_frame = renderer.render_frame(&RenderScene::main(typing_pet), 315, 330, 1.0);
         let mut kb_lingering_diffs = 0_usize;
-        for y in 222..264 {
-            for x in 168..244 {
+        for y in 230..274 {
+            for x in 168..248 {
                 if rest_frame.surface.pixel_at(x, y) != post_type_frame.surface.pixel_at(x, y) {
                     kb_lingering_diffs += 1;
                 }
@@ -1179,35 +1190,32 @@ mod tests {
             "expected keyboard region to be 100% clear of right paw after tucking back, got {kb_lingering_diffs} diff px"
         );
 
-        // 2. At rest, left paw must NOT sit on the mouse pad (x: 24..76, y: 228..274):
-        // clicking mouse at default centered cursor reaches paw onto the mouse pad, and waiting ~0.90s
-        // tucks the paw back off the mouse pad so mouse pad pixels match bare rest!
+        // 2. At rest, left paw rests low behind keyboard top bezel (NOT on mouse pad x: 22..76, y: 228..274);
+        // clicking mouse reaches paw onto mouse pad + leans torso toward mouse, lingers ~1.35s, then tucks back!
         let mut mouse_pet = base_pet;
         mouse_pet.on_mouse_click();
-        mouse_pet.tick(0.08);
+        mouse_pet.tick(0.10);
         let mouse_reach_frame =
             renderer.render_frame(&RenderScene::main(mouse_pet.clone()), 315, 330, 1.0);
 
-        // Even past the 0.14s click highlight (at t = 0.22s while paw is still holding on mouse),
-        // the mouse pad has the cat's paw visibly resting on it compared to tucked idle!
-        mouse_pet.tick(0.14);
+        mouse_pet.tick(0.40);
         let mouse_hold_frame =
             renderer.render_frame(&RenderScene::main(mouse_pet.clone()), 315, 330, 1.0);
         let mut pad_paw_diffs = 0_usize;
         for y in 228..272 {
-            for x in 24..76 {
+            for x in 22..76 {
                 if rest_frame.surface.pixel_at(x, y) != mouse_hold_frame.surface.pixel_at(x, y) {
                     pad_paw_diffs += 1;
                 }
             }
         }
         assert!(
-            pad_paw_diffs >= 220,
-            "expected mouse paw on mouse pad during active hold vs bare mouse pad at rest, got {pad_paw_diffs}"
+            pad_paw_diffs >= 180,
+            "expected mouse paw on mouse pad during active 1.35s linger vs bare mouse pad at rest, got {pad_paw_diffs}"
         );
 
-        // Wait until mouse inactivity tuck completes (~0.90s total): mouse pad returns to bare rest!
-        for _ in 0..24 {
+        // Wait past 1.35s mouse linger + smooth spring settle (~2.2s total): mouse pad returns to bare rest!
+        for _ in 0..64 {
             mouse_pet.tick(1.0 / 30.0);
         }
         assert_eq!(mouse_pet.pose().mouse_paw_reach, 0.0);
@@ -1215,7 +1223,7 @@ mod tests {
             renderer.render_frame(&RenderScene::main(mouse_pet), 315, 330, 1.0);
         let mut pad_lingering_diffs = 0_usize;
         for y in 228..272 {
-            for x in 24..76 {
+            for x in 22..76 {
                 if rest_frame.surface.pixel_at(x, y) != mouse_tucked_frame.surface.pixel_at(x, y) {
                     pad_lingering_diffs += 1;
                 }
@@ -1261,133 +1269,258 @@ mod tests {
     }
 
     #[test]
-    fn chibi_head_ears_and_seamless_faded_shoulder_arms_render_without_seams_or_clipping() {
+    fn pear_mochi_calico_blocking_collar_fish_tag_tail_key_and_cat_facing_desk_render_cleanly() {
+        use kurocat_core::{KeyboardOrientation, NameTagMaterial, TailKeyMode};
+
         let mut renderer = TinySkia2dRenderer::new();
 
-        // 1. Snow-white solid coat exposes any harsh dark outline seam at the shoulder root!
-        let idle_white = PetState::new("white");
-        let idle_frame =
-            renderer.render_frame(&RenderScene::main(idle_white.clone()), 315, 330, 1.0);
-
-        // Upper left & right shoulder roots (inside chest fur, t = 0..0.30 of arm) must melt
-        // seamlessly into the coat with ZERO dark outline pixels (r < 195).
-        let mut idle_shoulder_seam_px = 0_usize;
-        for y in 147..160 {
-            for x in (123..146).chain(182..205) {
-                if let Some([r, _g, _b, a]) = idle_frame.surface.pixel_at(x, y) {
-                    assert_eq!(a, 255, "expected solid coat pixel at ({x}, {y})");
-                    if r < 195 {
-                        idle_shoulder_seam_px += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            idle_shoulder_seam_px, 0,
-            "expected zero harsh dark outline seam pixels at tucked shoulder root, got {idle_shoulder_seam_px}"
+        // 1. Rendered pear-shaped silhouette on pure desk mode: thigh half-width (y=192) > cheek half-width (y=112) by ~1.2x
+        let mut pure_white_settings = ProfileSettings {
+            cat_breed: "white".to_string(),
+            ..Default::default()
+        };
+        pure_white_settings.set_desk_peripherals_hidden(true);
+        let white_pet = PetState::from_profile(&pure_white_settings);
+        let white_frame = renderer.render_frame(
+            &RenderScene::main_with_profile(white_pet, &pure_white_settings),
+            315,
+            330,
+            1.0,
         );
 
-        // Lower tucked mitten paws (y: 182..195, x: 136..192) still have crisp outline/toe-bean ink!
-        let mut lower_paw_ink_px = 0_usize;
-        for y in 182..195 {
-            for x in 136..192 {
-                if let Some([r, _g, _b, a]) = idle_frame.surface.pixel_at(x, y) {
-                    if a == 255 && r < 185 {
-                        lower_paw_ink_px += 1;
-                    }
-                }
-            }
-        }
-        assert!(
-            lower_paw_ink_px >= 24,
-            "expected defined lower mitten contour & toe-beans, got only {lower_paw_ink_px} ink px"
-        );
-
-        // Even when left arm reaches outward to the mouse, the shoulder merge cap erases the body
-        // contour seam across the shoulder root interior!
-        let mut reaching_white = idle_white;
-        reaching_white.on_mouse_click();
-        reaching_white.tick(0.08);
-        let reach_frame = renderer.render_frame(&RenderScene::main(reaching_white), 315, 330, 1.0);
-        let mut reach_shoulder_seam_px = 0_usize;
-        for y in 149..159 {
-            for x in 124..140 {
-                if let Some([r, _g, _b, a]) = reach_frame.surface.pixel_at(x, y) {
-                    if a == 255 && r < 195 {
-                        reach_shoulder_seam_px += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            reach_shoulder_seam_px, 0,
-            "expected shoulder merge cap to eliminate dark body-outline seam when arm reaches out, got {reach_shoulder_seam_px}"
-        );
-
-        // 2. Proportional chibi ears & fuller cheeks on larger head without canvas clipping
-        let mut min_ear_x = 315_u32;
-        let mut max_ear_x = 0_u32;
-        for x in 0..315 {
-            if idle_frame.surface.alpha_at(x, 66) >= 200 {
-                min_ear_x = min_ear_x.min(x);
-                max_ear_x = max_ear_x.max(x);
-            }
-        }
-        let ear_span = max_ear_x.saturating_sub(min_ear_x);
-        assert!(
-            ear_span >= 86,
-            "expected wider chibi ear span (>= 86px at y=66) matching larger head, got {ear_span}"
-        );
-
-        // Rendered opaque chibi cheek half-width (y=113) exceeds trimmed lower-body thigh half-width (y=192)
         let left_opaque_extent = |y: u32| -> u32 {
             (0..164)
-                .find(|&x| idle_frame.surface.alpha_at(x, y) == 255)
+                .find(|&x| white_frame.surface.alpha_at(x, y) >= 240)
                 .map(|min_x| 164 - min_x)
                 .unwrap_or(0)
         };
-        let cheek_hw = left_opaque_extent(113);
+        let cheek_hw = left_opaque_extent(112);
         let thigh_hw = left_opaque_extent(192);
         assert!(
-            cheek_hw > thigh_hw,
-            "expected rendered chibi cheek half-width ({cheek_hw}) > thigh half-width ({thigh_hw})"
+            thigh_hw >= cheek_hw + 7,
+            "expected pear-shaped chubby thigh half-width ({thigh_hw}) > cheek half-width ({cheek_hw}) by >= 7px"
         );
 
-        // Widest plush British Shorthair ("gray", width_scale=1.04) leaned/tilted with chin-scratch
-        // hearts stays strictly inside 315x330 with >= 8px transparent outer margin across 1.0x/2.0x/2.6667x
-        let mut widest_pet = PetState::new("gray");
-        widest_pet.set_cursor_target(0.0, 0.2);
-        widest_pet.trigger_click_reaction(kurocat_core::ClickTarget::Chin);
-        for _ in 0..20 {
-            widest_pet.tick(1.0 / 30.0);
-        }
-        let widest_scene = RenderScene::main(widest_pet);
-        for (pw, ph, scale) in [
-            (315_u32, 330_u32, 1.0_f32),
-            (630, 660, 2.0),
-            (840, 880, 2.6667),
-        ] {
-            let f = renderer.render_frame(&widest_scene, pw, ph, scale);
-            assert_transparent_corners_and_premultiplied(&f.surface);
-            assert_compact_valid_hit_mask(&f);
-            let margin = (8.0 * scale).floor() as u32;
-            for x in 0..pw {
-                for y in (0..margin).chain((ph - margin)..ph) {
-                    assert_eq!(
-                        f.surface.alpha_at(x, y),
-                        0,
-                        "clipping near top/bottom border ({x}, {y}) at scale {scale}"
-                    );
+        // Upper shoulder roots on snow-white coat melt seamlessly with zero dark seam pixels
+        let mut shoulder_seam_px = 0_usize;
+        for y in 148..159 {
+            for x in (132..146).chain(182..196) {
+                if let Some([r, _g, _b, a]) = white_frame.surface.pixel_at(x, y) {
+                    if a == 255 && r < 195 {
+                        shoulder_seam_px += 1;
+                    }
                 }
             }
-            for y in 0..ph {
-                for x in (0..margin).chain((pw - margin)..pw) {
-                    assert_eq!(
-                        f.surface.alpha_at(x, y),
-                        0,
-                        "clipping near left/right border ({x}, {y}) at scale {scale}"
-                    );
+        }
+        assert_eq!(
+            shoulder_seam_px, 0,
+            "expected zero harsh dark outline seam pixels at shoulder root, got {shoulder_seam_px}"
+        );
+
+        // Soft ear-base merge on snow-white coat has zero harsh closed bottom-seam pixels
+        let mut ear_base_seam_px = 0_usize;
+        for y in 84..89 {
+            for x in (133..145).chain(183..195) {
+                if let Some([r, _g, _b, a]) = white_frame.surface.pixel_at(x, y) {
+                    if a == 255 && r < 185 {
+                        ear_base_seam_px += 1;
+                    }
                 }
+            }
+        }
+        assert_eq!(
+            ear_base_seam_px, 0,
+            "expected zero harsh closed bottom-seam pixels across ear-to-head base, got {ear_base_seam_px}"
+        );
+
+        // 2. Authentic Calico color blocking: viewer-left warm orange ear/flank/sleeve + white paw,
+        // viewer-right dark charcoal ear/flank/compact upper arm patch + white paw, crisp white chest!
+        let mut calico_settings = ProfileSettings {
+            cat_breed: "calico".to_string(),
+            ..Default::default()
+        };
+        calico_settings.set_desk_peripherals_hidden(true);
+        let calico_pet = PetState::from_profile(&calico_settings);
+        let calico_frame = renderer.render_frame(
+            &RenderScene::main_with_profile(calico_pet, &calico_settings),
+            315,
+            330,
+            1.0,
+        );
+        let left_ear_px = calico_frame.surface.pixel_at(134, 78).unwrap();
+        let right_ear_px = calico_frame.surface.pixel_at(194, 78).unwrap();
+        let center_chest_px = calico_frame.surface.pixel_at(164, 168).unwrap();
+        let left_sleeve_px = calico_frame.surface.pixel_at(138, 183).unwrap();
+        let left_paw_px = calico_frame.surface.pixel_at(144, 215).unwrap();
+        let right_upper_arm_px = calico_frame.surface.pixel_at(195, 168).unwrap();
+        let right_paw_px = calico_frame.surface.pixel_at(184, 215).unwrap();
+        assert!(
+            left_ear_px[0] > 200 && left_ear_px[0] > left_ear_px[2] + 90,
+            "expected viewer-left Calico ear to be warm ginger orange, got {left_ear_px:?}"
+        );
+        assert!(
+            right_ear_px[0] < 95 && right_ear_px[1] < 95 && right_ear_px[2] < 95,
+            "expected viewer-right Calico ear to be dark charcoal, got {right_ear_px:?}"
+        );
+        assert!(
+            center_chest_px[0] > 230 && center_chest_px[1] > 225 && center_chest_px[2] > 215,
+            "expected Calico central chest to stay crisp snow white, got {center_chest_px:?}"
+        );
+        assert!(
+            left_sleeve_px[0] > 200 && left_sleeve_px[0] > left_sleeve_px[2] + 90,
+            "expected viewer-left Calico arm to wear long warm-orange sleeve, got {left_sleeve_px:?}"
+        );
+        assert!(
+            left_paw_px[0] > 220 && left_paw_px[1] > 215 && left_paw_px[2] > 205,
+            "expected viewer-left Calico mitten paw to stay crisp white, got {left_paw_px:?}"
+        );
+        assert!(
+            right_upper_arm_px[0] < 95 && right_upper_arm_px[1] < 95 && right_upper_arm_px[2] < 95,
+            "expected viewer-right Calico upper arm to have compact dark charcoal patch, got {right_upper_arm_px:?}"
+        );
+        assert!(
+            right_paw_px[0] > 220 && right_paw_px[1] > 215 && right_paw_px[2] > 205,
+            "expected viewer-right Calico mitten paw to stay crisp white, got {right_paw_px:?}"
+        );
+
+        // 3. Collar-hung fish name tag renders at the neck/upper chest (y: 132..166), NOT below keyboard (y: 286..310)
+        let mut untagged_settings = ProfileSettings {
+            cat_breed: "black".to_string(),
+            ..Default::default()
+        };
+        let mut tagged_settings = untagged_settings.clone();
+        tagged_settings.set_cat_name_tag_name("black", "Kuro");
+        let untagged_frame = renderer.render_frame(
+            &RenderScene::main_with_profile(
+                PetState::from_profile(&untagged_settings),
+                &untagged_settings,
+            ),
+            315,
+            330,
+            1.0,
+        );
+        let tagged_scene = RenderScene::Main(
+            MainPetScene::from_profile(PetState::from_profile(&tagged_settings), &tagged_settings)
+                .with_name_tag_material(NameTagMaterial::Gold),
+        );
+        let tagged_frame = renderer.render_frame(&tagged_scene, 315, 330, 1.0);
+
+        let mut collar_fish_diffs = 0_usize;
+        for y in 128..168 {
+            for x in 134..194 {
+                if untagged_frame.surface.pixel_at(x, y) != tagged_frame.surface.pixel_at(x, y) {
+                    collar_fish_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            collar_fish_diffs >= 250,
+            "expected collar-hung fish name tag to render visibly at neck/chest, got {collar_fish_diffs} px"
+        );
+        for y in 292..320 {
+            for x in 120..210 {
+                assert_eq!(
+                    tagged_frame.surface.alpha_at(x, y),
+                    0,
+                    "expected zero detached dark pill pixels below keyboard at ({x}, {y})"
+                );
+            }
+        }
+        let _ = untagged_settings.set_cat_name_tag_name("black", "");
+
+        // 4. Cat-facing ("cat") vs viewer-facing ("viewer") perspective keyboard & Magic Trackpad + tailKeyMode
+        let mut cat_kb_settings = ProfileSettings {
+            cat_breed: "ragdoll".to_string(),
+            trackpad_enabled: true,
+            show_key_bubbles: false,
+            ..Default::default()
+        };
+        cat_kb_settings.set_keyboard_orientation_mode(KeyboardOrientation::Cat);
+        cat_kb_settings.set_tail_key_mode(TailKeyMode::Smart);
+
+        let mut viewer_kb_settings = cat_kb_settings.clone();
+        viewer_kb_settings.set_keyboard_orientation_mode(KeyboardOrientation::Viewer);
+
+        let mut cat_pet = PetState::from_profile(&cat_kb_settings);
+        cat_pet.set_cursor_target(0.15, 0.20);
+        cat_pet.on_key_down("Enter", None); // triggers swan-neck / hip-wrap tail-key strike!
+        for _ in 0..8 {
+            cat_pet.tick(1.0 / 30.0);
+        }
+        assert!(cat_pet.pose().tail_key_reach > 0.70);
+
+        let mut viewer_pet = PetState::from_profile(&viewer_kb_settings);
+        viewer_pet.set_cursor_target(0.15, 0.20);
+        viewer_pet.on_key_down("Enter", None);
+        for _ in 0..8 {
+            viewer_pet.tick(1.0 / 30.0);
+        }
+
+        let cat_kb_scene = RenderScene::main_with_profile(cat_pet, &cat_kb_settings);
+        let viewer_kb_scene = RenderScene::main_with_profile(viewer_pet, &viewer_kb_settings);
+        let cat_kb_frame = renderer.render_frame(&cat_kb_scene, 315, 330, 1.0);
+        let viewer_kb_frame = renderer.render_frame(&viewer_kb_scene, 315, 330, 1.0);
+        assert_ne!(
+            cat_kb_frame.surface.pixels, viewer_kb_frame.surface.pixels,
+            "cat-facing vs viewer-facing keyboard & trackpad must render distinct oriented layouts"
+        );
+
+        // Wireless mouse mode also renders distinct cat-facing vs viewer-facing button/wheel orientation
+        let cat_mouse_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_keyboard_orientation(KeyboardOrientation::Cat),
+        );
+        let viewer_mouse_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_keyboard_orientation(KeyboardOrientation::Viewer),
+        );
+        let cat_mouse_frame = renderer.render_frame(&cat_mouse_scene, 315, 330, 1.0);
+        let viewer_mouse_frame = renderer.render_frame(&viewer_mouse_scene, 315, 330, 1.0);
+        let mut mouse_pad_diffs = 0_usize;
+        for y in 230..274 {
+            for x in 22..76 {
+                if cat_mouse_frame.surface.pixel_at(x, y)
+                    != viewer_mouse_frame.surface.pixel_at(x, y)
+                {
+                    mouse_pad_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            mouse_pad_diffs >= 25,
+            "expected cat-facing vs viewer-facing wireless mouse orientation to differ on mouse pad, got {mouse_pad_diffs}"
+        );
+
+        // Verify >= 98.5% Analytic Hit-Mask recall and transparent corners across scales
+        for scene in [&tagged_scene, &cat_kb_scene, &viewer_kb_scene] {
+            for (pw, ph, scale) in [
+                (315_u32, 330_u32, 1.0_f32),
+                (630, 660, 2.0),
+                (840, 880, 2.6667),
+            ] {
+                let f = renderer.render_frame(scene, pw, ph, scale);
+                assert_transparent_corners_and_premultiplied(&f.surface);
+                assert_compact_valid_hit_mask(&f);
+                let (lw, lh) = (f.logical_width, f.logical_height);
+                let mut vis = 0_usize;
+                let mut cov = 0_usize;
+                for py in 0..ph {
+                    let ly = (((py as f32 + 0.5) / scale).floor() as i32).clamp(0, lh - 1);
+                    for px in 0..pw {
+                        if f.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                            vis += 1;
+                            let lx = (((px as f32 + 0.5) / scale).floor() as i32).clamp(0, lw - 1);
+                            if f.hit_mask.iter().any(|r| r.contains(lx, ly)) {
+                                cov += 1;
+                            }
+                        }
+                    }
+                }
+                let recall = (cov as f64) / (vis.max(1) as f64);
+                assert!(
+                    recall >= 0.985,
+                    "expected Analytic Hit-Mask recall >= 98.5% at scale {scale}, got {recall:.4}"
+                );
             }
         }
     }

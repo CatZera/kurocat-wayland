@@ -12,7 +12,8 @@ use kurocat_core::ipc::{
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
     normalize_scale, normalize_sound_volume, normalize_visit_uid, parse_niri_hide_app_ids,
-    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN,
+    KeyboardOrientation, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
+    MENU_WIDTH_MIN,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 
@@ -48,6 +49,12 @@ pub const PANEL_COMPANION_PROPS: [CompanionProp; 6] = CompanionProp::ALL;
 
 /// Selectable quick facial expressions shown in the Settings tab.
 pub const PANEL_EXPRESSIONS: [PetExpression; 8] = PetExpression::ALL;
+
+/// Selectable desk keyboard orientations shown in the Settings tab (`cat`, `viewer`).
+pub const PANEL_KEYBOARD_ORIENTATIONS: [KeyboardOrientation; 2] = KeyboardOrientation::ALL;
+
+/// Selectable 3rd-hand tail-key participation modes shown in the Settings tab (`smart`, `edge`, `off`).
+pub const PANEL_TAIL_KEY_MODES: [TailKeyMode; 3] = TailKeyMode::PANEL_MODES;
 
 /// Clamp raw logical `(width, height)` into `260..=720` x `360..=1100`.
 pub fn clamp_panel_size(width: f64, height: f64) -> (f64, f64) {
@@ -229,6 +236,8 @@ pub enum PanelMessage {
     ToggleTrackpadEnabled(bool),
     TogglePureDeskMode(bool),
     ToggleShowKeyBubbles(bool),
+    SelectKeyboardOrientation(KeyboardOrientation),
+    SelectTailKeyMode(TailKeyMode),
     SelectCollarColor(CollarColor),
     CatNameTagInputChanged(String),
     SubmitCatNameTag,
@@ -716,6 +725,30 @@ impl PanelModel {
                 if self.snapshot.settings.show_key_bubbles != enabled {
                     self.snapshot.settings.show_key_bubbles = enabled;
                     self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::SelectKeyboardOrientation(orientation) => {
+                if self.snapshot.settings.keyboard_orientation_mode() != orientation {
+                    self.snapshot
+                        .settings
+                        .set_keyboard_orientation_mode(orientation);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetKeyboardOrientation {
+                            orientation,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::SelectTailKeyMode(mode) => {
+                if self.snapshot.settings.tail_key_mode() != mode {
+                    self.snapshot.settings.set_tail_key_mode(mode);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetTailKeyMode { mode }),
+                    );
                 }
             }
 
@@ -2002,6 +2035,47 @@ mod tests {
             vec![PanelEffect::SendIpc(PanelToDaemon::Command(
                 PanelCommand::OpenInlineChat { guest: true }
             ))]
+        );
+
+        // 9. Keyboard orientation ("cat" / "viewer") and tail-key mode ("smart" / "edge" / "off")
+        assert_eq!(
+            model.snapshot.settings.keyboard_orientation_mode(),
+            KeyboardOrientation::Cat
+        );
+        assert!(model
+            .update(PanelMessage::SelectKeyboardOrientation(
+                KeyboardOrientation::Cat
+            ))
+            .is_empty());
+        assert_eq!(
+            model.update(PanelMessage::SelectKeyboardOrientation(
+                KeyboardOrientation::Viewer
+            )),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetKeyboardOrientation {
+                    orientation: KeyboardOrientation::Viewer
+                }
+            ))]
+        );
+        assert_eq!(model.snapshot.settings.keyboard_orientation, "viewer");
+
+        model
+            .snapshot
+            .settings
+            .set_tail_key_ids(vec!["tab".to_string(), "caps".to_string()]);
+        for mode in [TailKeyMode::Edge, TailKeyMode::Off, TailKeyMode::Smart] {
+            assert_eq!(
+                model.update(PanelMessage::SelectTailKeyMode(mode)),
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::SetTailKeyMode { mode }
+                ))]
+            );
+            assert_eq!(model.snapshot.settings.tail_key_mode(), mode);
+        }
+        assert_eq!(
+            model.snapshot.settings.tail_key_ids(),
+            vec!["tab", "caps"],
+            "switching tailKeyMode must preserve custom tailKeyIds in ProfileSettings.extra"
         );
     }
 }

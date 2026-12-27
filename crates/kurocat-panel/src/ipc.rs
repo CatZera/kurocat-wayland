@@ -277,6 +277,14 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         PanelToDaemon::Command(PanelCommand::SetAutostart { enabled }) => {
             snapshot.settings.set_autostart_enabled(*enabled);
         }
+        PanelToDaemon::Command(PanelCommand::SetKeyboardOrientation { orientation }) => {
+            snapshot
+                .settings
+                .set_keyboard_orientation_mode(*orientation);
+        }
+        PanelToDaemon::Command(PanelCommand::SetTailKeyMode { mode }) => {
+            snapshot.settings.set_tail_key_mode(*mode);
+        }
         PanelToDaemon::Command(PanelCommand::SetPetVisible { visible }) => {
             snapshot.pet_visible = *visible;
         }

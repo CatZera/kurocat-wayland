@@ -21,7 +21,7 @@ use kurocat_core::profile::{
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
     normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path, save_settings_in,
     sync_xdg_autostart_at, ProfileSettings, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
-    EXTRA_KEY_NIRI_HIDE_APP_IDS,
+    EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::{
@@ -1349,14 +1349,21 @@ impl DaemonCore {
                 }
             }
             GlobalInputEvent::MouseMove { dx, dy } => {
-                if !self.pet.paused && dx.is_finite() && dy.is_finite() {
+                if !self.pet.paused
+                    && dx.is_finite()
+                    && dy.is_finite()
+                    && (dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON)
+                {
                     let (mon_w, mon_h) = self.output_logical_size.unwrap_or((1920, 1080));
                     let nx =
                         (self.virtual_cursor[0] + dx / (mon_w.max(320) as f32)).clamp(0.0, 1.0);
                     let ny =
                         (self.virtual_cursor[1] + dy / (mon_h.max(240) as f32)).clamp(0.0, 1.0);
                     self.virtual_cursor = [nx, ny];
-                    self.pet.set_cursor_target(nx, ny);
+                    self.pet.on_mouse_move(nx, ny);
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
                 }
             }
             GlobalInputEvent::MouseButton {
@@ -1482,6 +1489,8 @@ impl DaemonCore {
                     EXTRA_KEY_VISIT_TOKEN,
                     EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
                     EXTRA_KEY_NIRI_HIDE_APP_IDS,
+                    EXTRA_KEY_TAIL_KEY_MODE,
+                    EXTRA_KEY_TAIL_KEY_IDS,
                 ] {
                     if !next.extra.contains_key(key) {
                         if let Some(existing) = self.settings.extra.get(key) {
@@ -1846,6 +1855,36 @@ impl DaemonCore {
                 if self.settings.autostart_enabled() != enabled {
                     self.settings.set_autostart_enabled(enabled);
                     effects.push(DaemonEffect::SyncAutostart(enabled));
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetKeyboardOrientation { orientation } => {
+                if self.settings.keyboard_orientation_mode() != orientation
+                    || self.settings.keyboard_orientation != orientation.as_wire_str()
+                {
+                    self.settings.set_keyboard_orientation_mode(orientation);
+                    self.pet.apply_profile(&self.settings);
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetTailKeyMode { mode } => {
+                let explicit_matches = self
+                    .settings
+                    .extra
+                    .get(EXTRA_KEY_TAIL_KEY_MODE)
+                    .and_then(Value::as_str)
+                    == Some(mode.as_wire_str());
+                if self.settings.tail_key_mode() != mode || !explicit_matches {
+                    self.settings.set_tail_key_mode(mode);
+                    self.pet.apply_profile(&self.settings);
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
@@ -5147,6 +5186,118 @@ mod tests {
                 "release_surface:22".to_string(),
                 "drop_wl_surface:22".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn daemon_syncs_keyboard_orientation_tail_key_mode_and_ids_and_refreshes_on_mouse_move() {
+        use kurocat_core::{KeyboardOrientation, TailKeyMode};
+
+        let mut boot_settings = ProfileSettings {
+            cat_breed: "calico".to_string(),
+            keyboard_orientation: "viewer".to_string(),
+            ..Default::default()
+        };
+        boot_settings.set_tail_key_mode(TailKeyMode::Custom);
+        boot_settings.set_tail_key_ids(vec!["tab".to_string(), "caps".to_string()]);
+
+        let mut core = DaemonCore::new(
+            boot_settings,
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::Active {
+                keyboards: 1,
+                pointers: 1,
+            },
+        );
+        assert_eq!(core.pet.keyboard_orientation, KeyboardOrientation::Viewer);
+        assert_eq!(core.pet.tail_key_mode, TailKeyMode::Custom);
+        assert_eq!(core.pet.tail_key_ids, vec!["tab", "caps"]);
+        match core.build_main_scene() {
+            RenderScene::Main(scene) => {
+                assert_eq!(scene.keyboard_orientation, KeyboardOrientation::Viewer);
+                assert_eq!(scene.pet.keyboard_orientation, KeyboardOrientation::Viewer);
+            }
+            other => panic!("expected Main scene, got {other:?}"),
+        }
+
+        // Dedicated SetKeyboardOrientation & SetTailKeyMode commands update settings, PetState, and MainPetScene
+        let orient_fx = core.on_panel_command(PanelCommand::SetKeyboardOrientation {
+            orientation: KeyboardOrientation::Cat,
+        });
+        assert_eq!(core.settings.keyboard_orientation, "cat");
+        assert_eq!(core.pet.keyboard_orientation, KeyboardOrientation::Cat);
+        assert!(orient_fx.contains(&DaemonEffect::SaveSettings));
+        assert!(orient_fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert!(orient_fx.iter().any(|fx| matches!(
+            fx,
+            DaemonEffect::Shell(cmd) if matches!(
+                cmd.as_ref(),
+                ShellCommand::UpdateScene {
+                    surface: SurfaceId::Main,
+                    scene,
+                } if matches!(
+                    scene.as_ref(),
+                    RenderScene::Main(ms) if ms.keyboard_orientation == KeyboardOrientation::Cat
+                )
+            )
+        )));
+
+        let tail_fx = core.on_panel_command(PanelCommand::SetTailKeyMode {
+            mode: TailKeyMode::Edge,
+        });
+        assert_eq!(core.settings.tail_key_mode(), TailKeyMode::Edge);
+        assert_eq!(core.pet.tail_key_mode, TailKeyMode::Edge);
+        assert_eq!(
+            core.settings.tail_key_ids(),
+            vec!["tab", "caps"],
+            "changing tailKeyMode must preserve custom tailKeyIds losslessly"
+        );
+        assert!(tail_fx.contains(&DaemonEffect::SaveSettings));
+        assert!(tail_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // UpdateSettings also syncs keyboardOrientation, tailKeyMode, and tailKeyIds live
+        let mut updated = core.settings.clone();
+        updated.set_keyboard_orientation_mode(KeyboardOrientation::Viewer);
+        updated.set_tail_key_mode(TailKeyMode::Off);
+        updated.set_tail_key_ids(vec!["enter".to_string(), "space".to_string()]);
+        let _ = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(updated),
+        });
+        assert_eq!(core.pet.keyboard_orientation, KeyboardOrientation::Viewer);
+        assert_eq!(core.pet.tail_key_mode, TailKeyMode::Off);
+        assert_eq!(core.pet.tail_key_ids, vec!["enter", "space"]);
+
+        // Settle into DeepSleepStatic, then verify even a 1px MouseMove wakes pacing to Active,
+        // updates cursor_target, and emits UpdateScene when effective_visible() is true!
+        for _ in 0..950 {
+            let _ = core.on_tick(0.1);
+        }
+        assert_eq!(core.pacing_tier(), FpsPacingTier::DeepSleepStatic);
+
+        let move_fx = core.on_input_event(GlobalInputEvent::MouseMove { dx: -2.0, dy: 1.0 });
+        assert_eq!(core.pacing_tier(), FpsPacingTier::Active);
+        assert!(core.pet.cursor_target[0] < 0.5);
+        assert!(move_fx.iter().any(|fx| matches!(
+            fx,
+            DaemonEffect::Shell(cmd) if matches!(
+                cmd.as_ref(),
+                ShellCommand::UpdateScene { surface: SurfaceId::Main, .. }
+            )
+        )));
+
+        // Subsequent tick drives responsive mouse paw reach and mouse-follow body lean
+        for _ in 0..8 {
+            let _ = core.on_tick(1.0 / 30.0);
+        }
+        assert!(core.pet.pose().mouse_paw_reach > 0.80);
+
+        // While hidden (0 FPS), MouseMove emits zero UpdateScene effects
+        let _ = core.on_panel_command(PanelCommand::SetPetVisible { visible: false });
+        let hidden_move_fx =
+            core.on_input_event(GlobalInputEvent::MouseMove { dx: -30.0, dy: 0.0 });
+        assert!(
+            hidden_move_fx.is_empty(),
+            "hidden pet must emit zero UpdateScene effects on MouseMove"
         );
     }
 }

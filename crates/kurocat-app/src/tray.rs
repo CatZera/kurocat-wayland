@@ -92,13 +92,10 @@ impl TrayState {
 /// Convert straight RGBA8 (`[R, G, B, A]`) pixel bytes into StatusNotifierItem `icon_pixmap`
 /// ARGB32 network byte order (`[A, R, G, B]`, big-endian `0xAARRGGBB`).
 pub fn rgba_to_sni_argb32_be(rgba: &[u8]) -> Vec<u8> {
-    let clean_len = rgba.len() & !3;
-    let mut argb = Vec::with_capacity(clean_len);
-    for px in rgba[..clean_len].chunks_exact(4) {
-        argb.push(px[3]); // A
-        argb.push(px[0]); // R
-        argb.push(px[1]); // G
-        argb.push(px[2]); // B
+    let (chunks, _) = rgba.as_chunks::<4>();
+    let mut argb = Vec::with_capacity(chunks.len() * 4);
+    for &[r, g, b, a] in chunks {
+        argb.extend_from_slice(&[a, r, g, b]);
     }
     argb
 }

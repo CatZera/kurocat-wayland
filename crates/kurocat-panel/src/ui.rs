@@ -19,8 +19,9 @@ use kurocat_core::ipc::{
     OverlayMode, PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
 };
 use kurocat_core::profile::{
-    MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX, MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN,
-    SCALE_MAX, SCALE_MIN, SOUND_VOLUME_MAX, SOUND_VOLUME_MIN,
+    KeyboardOrientation, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
+    MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN, SCALE_MAX, SCALE_MIN, SOUND_VOLUME_MAX,
+    SOUND_VOLUME_MIN,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 use thiserror::Error;
@@ -33,7 +34,7 @@ use crate::ipc::{
 use crate::state::{
     format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
     PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
-    PANEL_EXPRESSIONS,
+    PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_TAIL_KEY_MODES,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -1510,6 +1511,65 @@ fn render_desk_appearance_card(
         .on_press(PanelMessage::SubmitCatNameTag)
         .style(move |_theme, status| secondary_button_style(pal, status));
 
+    let active_orientation = s.keyboard_orientation_mode();
+    let orientation_chips: Vec<Element<'_, PanelMessage>> = PANEL_KEYBOARD_ORIENTATIONS
+        .into_iter()
+        .map(|orientation| {
+            let selected = active_orientation == orientation;
+            let label = match (orientation, compact) {
+                (KeyboardOrientation::Cat, true) => "面向小猫",
+                (KeyboardOrientation::Cat, false) => "面向小猫 · cat",
+                (KeyboardOrientation::Viewer, true) => "面向屏幕",
+                (KeyboardOrientation::Viewer, false) => "面向屏幕 · viewer",
+            };
+            button(text(label).size(12))
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectKeyboardOrientation(orientation))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let active_tail_mode = s.tail_key_mode();
+    let tail_mode_chips: Vec<Element<'_, PanelMessage>> = PANEL_TAIL_KEY_MODES
+        .into_iter()
+        .map(|mode| {
+            let selected = active_tail_mode == mode;
+            let label = match (mode, compact) {
+                (TailKeyMode::Smart, true) => "智能",
+                (TailKeyMode::Smart, false) => "智能 · smart",
+                (TailKeyMode::Edge, true) => "边缘",
+                (TailKeyMode::Edge, false) => "边缘 · edge",
+                (TailKeyMode::Off, true) => "关闭",
+                (TailKeyMode::Off, false) => "关闭 · off",
+                (TailKeyMode::Custom, true) => "自定义",
+                (TailKeyMode::Custom, false) => "自定义 · custom",
+            };
+            button(text(label).size(12))
+                .padding([5, 9])
+                .on_press(PanelMessage::SelectTailKeyMode(mode))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let tail_heading: Element<'_, PanelMessage> = if active_tail_mode == TailKeyMode::Custom {
+        row![
+            text("尾巴敲键 · Tail Key Mode")
+                .size(12)
+                .color(pal.text_secondary),
+            space::horizontal(),
+            badge_pill("自定义 · custom".to_string(), pal),
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text("尾巴敲键 · Tail Key Mode")
+            .size(12)
+            .color(pal.text_secondary)
+            .into()
+    };
+
     card_box(
         pal,
         column![
@@ -1538,6 +1598,13 @@ fn render_desk_appearance_card(
                 PanelMessage::ToggleShowKeyBubbles,
                 pal,
             ),
+            rule::horizontal(1),
+            text("键盘朝向 · Keyboard Orientation")
+                .size(12)
+                .color(pal.text_secondary),
+            row(orientation_chips).spacing(6).wrap(),
+            tail_heading,
+            row(tail_mode_chips).spacing(6).wrap(),
             rule::horizontal(1),
             text("项圈颜色 · Collar Color")
                 .size(12)

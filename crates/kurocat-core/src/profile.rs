@@ -26,6 +26,172 @@ pub const EXTRA_KEY_COLLAR_COLOR: &str = "collarColor";
 pub const EXTRA_KEY_CAT_NAME_TAGS: &str = "catNameTags";
 pub const MAX_CAT_NAME_TAG_CHARS: usize = 16;
 
+/// Official `settings.json` extra key controlling tail-key typing participation (`"smart" | "edge" | "custom" | "off"`).
+pub const EXTRA_KEY_TAIL_KEY_MODE: &str = "tailKeyMode";
+
+/// Official `settings.json` extra key listing custom tail-key identifiers (`Vec<String>`).
+pub const EXTRA_KEY_TAIL_KEY_IDS: &str = "tailKeyIds";
+
+/// Default official `tailKeyIds` list when `tailKeyMode == "custom"` and `tailKeyIds` is unset.
+pub const DEFAULT_TAIL_KEY_IDS: &[&str] = &["enter", "space", "backspace", "esc"];
+
+/// Desk keyboard & peripheral orientation (`"cat"` facing the cat by default, `"viewer"` facing the screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyboardOrientation {
+    #[default]
+    Cat,
+    Viewer,
+}
+
+impl KeyboardOrientation {
+    pub const ALL: [Self; 2] = [Self::Cat, Self::Viewer];
+
+    /// Parse an official `keyboardOrientation` wire/config string (defaulting to [`Self::Cat`]).
+    pub fn from_wire_str(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("viewer") {
+            Self::Viewer
+        } else {
+            Self::Cat
+        }
+    }
+
+    /// Official wire / `settings.json` string identifier (`"cat" | "viewer"`).
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Cat => "cat",
+            Self::Viewer => "viewer",
+        }
+    }
+}
+
+/// Official `tailKeyMode` controlling 3rd-hand tail keyboard participation (`"smart" | "edge" | "custom" | "off"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TailKeyMode {
+    #[default]
+    Smart,
+    Edge,
+    Custom,
+    Off,
+}
+
+impl TailKeyMode {
+    pub const ALL: [Self; 4] = [Self::Smart, Self::Edge, Self::Custom, Self::Off];
+    pub const PANEL_MODES: [Self; 3] = [Self::Smart, Self::Edge, Self::Off];
+
+    /// Parse an official `tailKeyMode` wire/config string (defaulting to [`Self::Smart`]).
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "edge" => Self::Edge,
+            "custom" => Self::Custom,
+            "off" => Self::Off,
+            _ => Self::Smart,
+        }
+    }
+
+    /// Official wire / `settings.json` string identifier (`"smart" | "edge" | "custom" | "off"`).
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Edge => "edge",
+            Self::Custom => "custom",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Official metallic / enamel material for the collar-hung fish name tag (`catNameTags.<breed>.material`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NameTagMaterial {
+    #[default]
+    Silver,
+    Gold,
+    Rose,
+    Cobalt,
+    Obsidian,
+    Cream,
+    Crimson,
+}
+
+impl NameTagMaterial {
+    /// Parse an official `catNameTags.<breed>.material` string (defaulting to [`Self::Silver`]).
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gold" => Self::Gold,
+            "rose" => Self::Rose,
+            "cobalt" => Self::Cobalt,
+            "obsidian" => Self::Obsidian,
+            "cream" => Self::Cream,
+            "crimson" => Self::Crimson,
+            _ => Self::Silver,
+        }
+    }
+
+    /// Official wire / `settings.json` string identifier.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Silver => "silver",
+            Self::Gold => "gold",
+            Self::Rose => "rose",
+            Self::Cobalt => "cobalt",
+            Self::Obsidian => "obsidian",
+            Self::Cream => "cream",
+            Self::Crimson => "crimson",
+        }
+    }
+}
+
+/// Canonicalize an XKB / DOM / `tailKeyIds` key identifier so aliases such as `"bs"` / `"Backspace"`,
+/// `"Return"` / `"enter"`, `"Escape"` / `"esc"`, and `"KeyW"` / `"w"` match uniformly.
+pub fn canonical_tail_key_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == " " {
+        return "space".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("key")
+        .filter(|rest| !rest.is_empty())
+        .or_else(|| lower.strip_prefix("digit").filter(|rest| !rest.is_empty()))
+        .unwrap_or(lower.as_str());
+
+    match stripped {
+        "bs" | "backspace" => "backspace".to_string(),
+        "return" | "enter" | "np_ent" | "kp_enter" => "enter".to_string(),
+        "escape" | "esc" => "esc".to_string(),
+        "space" | "spacebar" => "space".to_string(),
+        "capslock" | "caps_lock" | "caps" => "caps".to_string(),
+        "shiftleft" | "shift_l" | "lshift" => "lshift".to_string(),
+        "shiftright" | "shift_r" | "rshift" => "rshift".to_string(),
+        "controlleft" | "control_l" | "lctrl" => "lctrl".to_string(),
+        "controlright" | "control_r" | "rctrl" => "rctrl".to_string(),
+        "altleft" | "alt_l" | "lalt" => "lalt".to_string(),
+        "altright" | "alt_r" | "ralt" => "ralt".to_string(),
+        "superleft" | "super_l" | "lwin" | "meta_l" => "lwin".to_string(),
+        "superright" | "super_r" | "rwin" | "meta_r" => "rwin".to_string(),
+        "del" | "delete" => "delete".to_string(),
+        "ins" | "insert" => "ins".to_string(),
+        "pgup" | "pageup" | "page_up" | "prior" => "pageup".to_string(),
+        "pgdn" | "pagedown" | "page_down" | "next" => "pagedown".to_string(),
+        "arrowup" | "up" => "up".to_string(),
+        "arrowdown" | "down" => "down".to_string(),
+        "arrowleft" | "left" => "left".to_string(),
+        "arrowright" | "right" => "right".to_string(),
+        "bracketleft" | "[" => "lb".to_string(),
+        "bracketright" | "]" => "rb".to_string(),
+        "backslash" | "\\" => "bslash".to_string(),
+        "semicolon" | ";" => "semi".to_string(),
+        "apostrophe" | "quote" | "'" => "quote".to_string(),
+        "period" | "." => "dot".to_string(),
+        "comma" | "," => "comma".to_string(),
+        "minus" | "-" => "minus".to_string(),
+        "equal" | "=" => "equal".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Local-only `ProfileSettings.extra` key toggling 0-FPS hide when Niri Overview opens (default `true`).
 pub const EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW: &str = "hideOnNiriOverview";
 
@@ -589,6 +755,96 @@ impl ProfileSettings {
             tags_map.insert(target_key, serde_json::Value::Object(entry_obj));
             true
         }
+    }
+
+    /// Read configured `catNameTags.<breed>.material` from `self.extra` (defaulting to [`NameTagMaterial::Silver`]).
+    pub fn cat_name_tag_material(&self, breed_id: &str) -> NameTagMaterial {
+        let Some(tags) = self
+            .extra
+            .get(EXTRA_KEY_CAT_NAME_TAGS)
+            .and_then(serde_json::Value::as_object)
+        else {
+            return NameTagMaterial::Silver;
+        };
+        let raw_breed = breed_id.trim();
+        let canonical = canonical_breed_id(raw_breed);
+        tags.get(raw_breed)
+            .or_else(|| tags.get(canonical))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|entry| entry.get("material"))
+            .and_then(serde_json::Value::as_str)
+            .map(NameTagMaterial::from_wire_str)
+            .unwrap_or(NameTagMaterial::Silver)
+    }
+
+    /// Resolve `self.keyboard_orientation` into [`KeyboardOrientation`] (defaulting to [`KeyboardOrientation::Cat`]).
+    pub fn keyboard_orientation_mode(&self) -> KeyboardOrientation {
+        KeyboardOrientation::from_wire_str(&self.keyboard_orientation)
+    }
+
+    /// Update `self.keyboard_orientation` (`"cat" | "viewer"`).
+    pub fn set_keyboard_orientation_mode(&mut self, orientation: KeyboardOrientation) {
+        self.keyboard_orientation = orientation.as_wire_str().to_string();
+    }
+
+    /// Read configured `tailKeyMode` from `self.extra` (defaulting to [`TailKeyMode::Smart`]).
+    pub fn tail_key_mode(&self) -> TailKeyMode {
+        self.extra
+            .get(EXTRA_KEY_TAIL_KEY_MODE)
+            .and_then(serde_json::Value::as_str)
+            .map(TailKeyMode::from_wire_str)
+            .unwrap_or(TailKeyMode::Smart)
+    }
+
+    /// Persist `tailKeyMode` (`"smart" | "edge" | "custom" | "off"`) into `self.extra` without
+    /// altering `tailKeyIds` or any other `extra` fields.
+    pub fn set_tail_key_mode(&mut self, mode: TailKeyMode) {
+        self.extra.insert(
+            EXTRA_KEY_TAIL_KEY_MODE.to_string(),
+            serde_json::Value::String(mode.as_wire_str().to_string()),
+        );
+    }
+
+    /// Read configured `tailKeyIds` from `self.extra` (falling back to [`DEFAULT_TAIL_KEY_IDS`] when unset).
+    pub fn tail_key_ids(&self) -> Vec<String> {
+        let Some(arr) = self
+            .extra
+            .get(EXTRA_KEY_TAIL_KEY_IDS)
+            .and_then(serde_json::Value::as_array)
+        else {
+            return DEFAULT_TAIL_KEY_IDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr.iter().filter_map(serde_json::Value::as_str) {
+            let clean = item.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    /// Persist `tailKeyIds` (`Vec<String>`) into `self.extra` losslessly.
+    pub fn set_tail_key_ids(&mut self, ids: Vec<String>) {
+        let mut clean_ids = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let clean = raw.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !clean_ids.contains(&clean) {
+                clean_ids.push(clean);
+            }
+        }
+        self.extra.insert(
+            EXTRA_KEY_TAIL_KEY_IDS.to_string(),
+            serde_json::Value::Array(
+                clean_ids
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
     }
 
     /// Returns `true` when `hoverFadeMode` in `self.extra` enables hover dimming (`"off"` by default).
@@ -1777,5 +2033,75 @@ mod tests {
             sibling_entry.exists(),
             "unrelated user autostart entry must never be touched"
         );
+    }
+
+    #[test]
+    fn keyboard_orientation_tail_key_mode_ids_and_name_tag_material_roundtrip_losslessly() {
+        let dir = tempdir().expect("temp profile dir");
+        let settings_path = settings_path_in(dir.path());
+
+        // 1. Defaults: keyboardOrientation = "cat", tailKeyMode = "smart",
+        // tailKeyIds = ["enter", "space", "backspace", "esc"], material = Silver
+        let defaults = ProfileSettings::default();
+        assert_eq!(
+            defaults.keyboard_orientation_mode(),
+            KeyboardOrientation::Cat
+        );
+        assert_eq!(defaults.tail_key_mode(), TailKeyMode::Smart);
+        assert_eq!(
+            defaults.tail_key_ids(),
+            vec!["enter", "space", "backspace", "esc"]
+        );
+        assert_eq!(
+            defaults.cat_name_tag_material("black"),
+            NameTagMaterial::Silver
+        );
+
+        // 2. Load official profile with custom tailKeyMode/tailKeyIds, rose material, and unknown extra fields
+        let raw = json!({
+            "catBreed": "calico",
+            "keyboardOrientation": "cat",
+            "tailKeyMode": "custom",
+            "tailKeyIds": ["enter", "space", "bs", "esc"],
+            "catNameTags": {
+                "calico": {
+                    "hidden": false,
+                    "name": "花卷",
+                    "material": "rose"
+                }
+            },
+            "wardrobePreview": { "slot": "headTop" }
+        });
+        fs::write(&settings_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let mut loaded = load_settings_from_path(&settings_path).expect("load settings");
+        assert_eq!(loaded.keyboard_orientation_mode(), KeyboardOrientation::Cat);
+        assert_eq!(loaded.tail_key_mode(), TailKeyMode::Custom);
+        assert_eq!(loaded.tail_key_ids(), vec!["enter", "space", "bs", "esc"]);
+        assert_eq!(
+            loaded.cat_name_tag_material("calico"),
+            NameTagMaterial::Rose
+        );
+
+        // Canonical alias matching treats "bs" / "Backspace" and "Return" / "enter" equivalently
+        assert_eq!(canonical_tail_key_id("bs"), "backspace");
+        assert_eq!(canonical_tail_key_id("Backspace"), "backspace");
+        assert_eq!(canonical_tail_key_id("Return"), "enter");
+        assert_eq!(canonical_tail_key_id("Escape"), "esc");
+
+        // Switch orientation to Viewer and tailKeyMode to Edge without clobbering tailKeyIds or unknown extra
+        loaded.set_keyboard_orientation_mode(KeyboardOrientation::Viewer);
+        loaded.set_tail_key_mode(TailKeyMode::Edge);
+        save_settings_to_path(&settings_path, &loaded).expect("save settings");
+
+        let reloaded = load_settings_from_path(&settings_path).expect("reload settings");
+        assert_eq!(
+            reloaded.keyboard_orientation_mode(),
+            KeyboardOrientation::Viewer
+        );
+        assert_eq!(reloaded.keyboard_orientation, "viewer");
+        assert_eq!(reloaded.tail_key_mode(), TailKeyMode::Edge);
+        assert_eq!(reloaded.tail_key_ids(), vec!["enter", "space", "bs", "esc"]);
+        assert_eq!(reloaded.extra["wardrobePreview"]["slot"], json!("headTop"));
     }
 }

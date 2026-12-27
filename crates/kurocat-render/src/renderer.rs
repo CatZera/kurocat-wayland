@@ -4,7 +4,9 @@
 //! Decouples CPU **Analytic Hit-Mask** click-through and Wayland shell lifecycle from backing
 //! surface presentation (`tiny-skia` `wl_shm` in 2D, `glow` + `wayland-egl` OpenGL ES 3.0 in `v0.2.0` 3D).
 
-use kurocat_core::{CollarColor, GuestPetState, PetState, ProfileSettings};
+use kurocat_core::{
+    CollarColor, GuestPetState, KeyboardOrientation, NameTagMaterial, PetState, ProfileSettings,
+};
 use thiserror::Error;
 
 use crate::cat_draw::{
@@ -112,7 +114,8 @@ impl LogicalRect {
 /// Running this twice restores the original RGBA8 bytes (involution).
 #[inline]
 pub fn rgba_to_argb8888_le_in_place(pixels: &mut [u8]) {
-    for px in pixels.chunks_exact_mut(4) {
+    let (chunks, _) = pixels.as_chunks_mut::<4>();
+    for px in chunks {
         px.swap(0, 2);
     }
 }
@@ -130,15 +133,10 @@ pub fn rgba_to_argb8888_le(rgba_pixels: &[u8]) -> Vec<u8> {
 ///
 /// Copies up to `min(rgba_src.len(), argb_le_dst.len()) & !3` bytes.
 pub fn copy_rgba_to_argb8888_le(rgba_src: &[u8], argb_le_dst: &mut [u8]) {
-    let pair_len = (rgba_src.len().min(argb_le_dst.len())) & !3;
-    for (src, dst) in rgba_src[..pair_len]
-        .chunks_exact(4)
-        .zip(argb_le_dst[..pair_len].chunks_exact_mut(4))
-    {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = src[3];
+    let (src_chunks, _) = rgba_src.as_chunks::<4>();
+    let (dst_chunks, _) = argb_le_dst.as_chunks_mut::<4>();
+    for (&[r, g, b, a], dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *dst = [b, g, r, a];
     }
 }
 
@@ -355,14 +353,18 @@ pub struct MainPetScene {
     pub white_keyboard: bool,
     /// Render Magic Trackpad instead of mini wireless mouse (`ProfileSettings::trackpad_enabled`).
     pub trackpad_enabled: bool,
+    /// Desk keyboard & peripheral orientation (`"cat"` facing the cat by default).
+    pub keyboard_orientation: KeyboardOrientation,
     /// Hide the 65% keyboard and mouse/trackpad in peripheral-free `pure` desk mode (`deskPeripheralsHidden`).
     pub desk_peripherals_hidden: bool,
     /// Render rising/fading floating keycap pop-up bubbles on keystrokes (`ProfileSettings::show_key_bubbles`).
     pub show_key_bubbles: bool,
     /// Optional collar strap color (`ProfileSettings::extra["collarColor"]`).
     pub collar_color: CollarColor,
-    /// Optional visible pet name tag pill below the desk.
+    /// Optional visible collar-hung fish name tag (`ProfileSettings::extra["catNameTags"]`).
     pub name_tag: Option<String>,
+    /// Metallic / enamel material for the collar-hung fish name tag (`catNameTags.<breed>.material`).
+    pub name_tag_material: NameTagMaterial,
     /// Optional active inline-chat composer bar (`zwp_text_input_v3`).
     pub inline_chat: Option<InlineChatCompose>,
 }
@@ -371,32 +373,40 @@ impl MainPetScene {
     /// Construct a default `MainPetScene` around `pet`.
     pub fn new(pet: PetState) -> Self {
         let show_key_bubbles = pet.show_key_bubbles;
+        let keyboard_orientation = pet.keyboard_orientation;
         Self {
             pet,
             white_keyboard: false,
             trackpad_enabled: false,
+            keyboard_orientation,
             desk_peripherals_hidden: false,
             show_key_bubbles,
             collar_color: CollarColor::None,
             name_tag: None,
+            name_tag_material: NameTagMaterial::Silver,
             inline_chat: None,
         }
     }
 
     /// Construct a `MainPetScene` populated from `ProfileSettings` (`whiteKeyboard`, `trackpadEnabled`,
-    /// `deskPeripheralsHidden`, `showKeyBubbles`, `collarColor`, and optional `catNameTags.<breed>`
-    /// preserved in `ProfileSettings::extra`).
-    pub fn from_profile(pet: PetState, settings: &ProfileSettings) -> Self {
+    /// `keyboardOrientation`, `deskPeripheralsHidden`, `showKeyBubbles`, `collarColor`, and optional
+    /// `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
+    pub fn from_profile(mut pet: PetState, settings: &ProfileSettings) -> Self {
+        let keyboard_orientation = settings.keyboard_orientation_mode();
+        pet.keyboard_orientation = keyboard_orientation;
         let name_tag = settings.visible_cat_name_tag(&pet.breed);
+        let name_tag_material = settings.cat_name_tag_material(&pet.breed);
         let collar_color = settings.collar_color();
         Self {
             pet,
             white_keyboard: settings.white_keyboard,
             trackpad_enabled: settings.trackpad_enabled,
+            keyboard_orientation,
             desk_peripherals_hidden: settings.desk_peripherals_hidden(),
             show_key_bubbles: settings.show_key_bubbles,
             collar_color,
             name_tag,
+            name_tag_material,
             inline_chat: None,
         }
     }
@@ -410,6 +420,13 @@ impl MainPetScene {
     /// Set trackpad vs mini wireless mouse desk peripheral mode.
     pub fn with_trackpad_enabled(mut self, trackpad_enabled: bool) -> Self {
         self.trackpad_enabled = trackpad_enabled;
+        self
+    }
+
+    /// Set desk keyboard & peripheral orientation (`"cat" | "viewer"`).
+    pub fn with_keyboard_orientation(mut self, orientation: KeyboardOrientation) -> Self {
+        self.keyboard_orientation = orientation;
+        self.pet.keyboard_orientation = orientation;
         self
     }
 
@@ -431,7 +448,7 @@ impl MainPetScene {
         self
     }
 
-    /// Display a visible name tag pill beneath the desk.
+    /// Display a visible collar-hung fish name tag.
     pub fn with_name_tag(mut self, name_tag: impl Into<String>) -> Self {
         let trimmed = name_tag.into().trim().to_string();
         self.name_tag = if trimmed.is_empty() {
@@ -439,6 +456,12 @@ impl MainPetScene {
         } else {
             Some(trimmed)
         };
+        self
+    }
+
+    /// Set the metallic / enamel material of the collar-hung fish name tag.
+    pub fn with_name_tag_material(mut self, material: NameTagMaterial) -> Self {
+        self.name_tag_material = material;
         self
     }
 
@@ -470,6 +493,8 @@ pub struct GuestPetScene {
     pub show_name_tag: bool,
     /// Light/silver keyboard theme when `guest.prop == CompanionProp::Keyboard`.
     pub white_keyboard: bool,
+    /// Desk keyboard orientation when `guest.prop == CompanionProp::Keyboard` (`"cat"` by default).
+    pub keyboard_orientation: KeyboardOrientation,
     /// Optional inline-chat compose overlay directly on the guest surface.
     pub inline_chat: Option<InlineChatCompose>,
 }
@@ -482,6 +507,7 @@ impl GuestPetScene {
             opacity: 1.0,
             show_name_tag: true,
             white_keyboard: false,
+            keyboard_orientation: KeyboardOrientation::Cat,
             inline_chat: None,
         }
     }
@@ -505,6 +531,12 @@ impl GuestPetScene {
     /// Set light/dark keyboard theme when `guest.prop == CompanionProp::Keyboard`.
     pub fn with_white_keyboard(mut self, white_keyboard: bool) -> Self {
         self.white_keyboard = white_keyboard;
+        self
+    }
+
+    /// Set desk keyboard orientation when `guest.prop == CompanionProp::Keyboard`.
+    pub fn with_keyboard_orientation(mut self, orientation: KeyboardOrientation) -> Self {
+        self.keyboard_orientation = orientation;
         self
     }
 
@@ -532,6 +564,7 @@ impl GuestPetScene {
 }
 
 /// Unified render scene covering both the host **Main Pet** and visiting **Guest Pet**.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderScene {
     Main(MainPetScene),
@@ -802,5 +835,17 @@ mod tests {
             }
         }
         assert!(saw_nose && saw_tail && saw_kb && saw_tag);
+    }
+
+    #[test]
+    fn rgba_to_argb8888_le_swizzles_four_byte_chunks_and_ignores_trailing_bytes() {
+        let mut in_place = vec![10, 20, 30, 40, 50, 60, 70, 80, 99, 100];
+        rgba_to_argb8888_le_in_place(&mut in_place);
+        assert_eq!(in_place, vec![30, 20, 10, 40, 70, 60, 50, 80, 99, 100]);
+
+        let src = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut dst = [0xEE_u8; 7];
+        copy_rgba_to_argb8888_le(&src, &mut dst);
+        assert_eq!(dst, [3, 2, 1, 4, 0xEE, 0xEE, 0xEE]);
     }
 }

@@ -377,6 +377,14 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
                 .settings
                 .set_niri_hide_app_ids(vec!["mpv".to_string(), "steam_app_730".to_string()]);
             model.niri_hide_app_ids_input = "mpv, steam_app_730".to_string();
+            model
+                .snapshot
+                .settings
+                .set_keyboard_orientation_mode(kurocat_core::KeyboardOrientation::Viewer);
+            model
+                .snapshot
+                .settings
+                .set_tail_key_mode(kurocat_core::TailKeyMode::Custom);
         }
         for width in [260.0_f32, 360.0, 480.0, 720.0] {
             let _ = model.update(PanelMessage::WindowResized {
@@ -396,7 +404,10 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
 
 #[tokio::test]
 async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_losslessly() {
-    use kurocat_core::profile::{load_settings_from_path, save_settings_in, settings_path_in};
+    use kurocat_core::profile::{
+        load_settings_from_path, save_settings_in, settings_path_in, KeyboardOrientation,
+        TailKeyMode,
+    };
     use kurocat_core::CollarColor;
     use kurocat_panel::PanelEffect;
     use serde_json::json;
@@ -407,6 +418,9 @@ async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_lossle
 
     let mut initial = DaemonSnapshot::default();
     initial.settings.cat_breed = "ragdoll".to_string();
+    initial
+        .settings
+        .set_tail_key_ids(vec!["enter".to_string(), "tab".to_string()]);
     initial.settings.extra.insert(
         "catNameTags".to_string(),
         json!({
@@ -439,6 +453,10 @@ async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_lossle
     outbound.extend(model.update(PanelMessage::ToggleTrackpadEnabled(true)));
     outbound.extend(model.update(PanelMessage::TogglePureDeskMode(true)));
     outbound.extend(model.update(PanelMessage::ToggleShowKeyBubbles(false)));
+    outbound.extend(model.update(PanelMessage::SelectKeyboardOrientation(
+        KeyboardOrientation::Viewer,
+    )));
+    outbound.extend(model.update(PanelMessage::SelectTailKeyMode(TailKeyMode::Edge)));
     outbound.extend(model.update(PanelMessage::SelectCollarColor(CollarColor::Pink)));
     let _ = model.update(PanelMessage::CatNameTagInputChanged("糯米团".to_string()));
     outbound.extend(model.update(PanelMessage::SubmitCatNameTag));
@@ -450,15 +468,32 @@ async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_lossle
     }
 
     let mut latest_settings = None;
-    for _ in 0..5 {
+    let mut saw_set_orientation = false;
+    let mut saw_set_tail_mode = false;
+    for _ in 0..7 {
         let cmd = tokio::time::timeout(Duration::from_secs(2), server.recv())
             .await
             .unwrap()
             .unwrap();
-        if let PanelCommand::UpdateSettings { settings } = cmd {
-            latest_settings = Some(*settings);
+        match cmd {
+            PanelCommand::UpdateSettings { settings } => {
+                latest_settings = Some(*settings);
+            }
+            PanelCommand::SetKeyboardOrientation {
+                orientation: KeyboardOrientation::Viewer,
+            } => {
+                saw_set_orientation = true;
+            }
+            PanelCommand::SetTailKeyMode {
+                mode: TailKeyMode::Edge,
+            } => {
+                saw_set_tail_mode = true;
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
+    assert!(saw_set_orientation, "expected SetKeyboardOrientation");
+    assert!(saw_set_tail_mode, "expected SetTailKeyMode");
 
     let final_settings = latest_settings.expect("received UpdateSettings");
     save_settings_in(&profile_dir, &final_settings).expect("save to Drop-In Profile");
@@ -467,6 +502,14 @@ async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_lossle
     assert!(disk.trackpad_enabled);
     assert!(disk.desk_peripherals_hidden());
     assert!(!disk.show_key_bubbles);
+    assert_eq!(disk.keyboard_orientation, "viewer");
+    assert_eq!(
+        disk.keyboard_orientation_mode(),
+        KeyboardOrientation::Viewer
+    );
+    assert_eq!(disk.tail_key_mode(), TailKeyMode::Edge);
+    assert_eq!(disk.extra.get("tailKeyMode"), Some(&json!("edge")));
+    assert_eq!(disk.tail_key_ids(), vec!["enter", "tab"]);
     assert_eq!(disk.collar_color(), CollarColor::Pink);
     assert_eq!(disk.cat_name_tag_name("ragdoll"), "糯米团");
     assert_eq!(disk.extra["catNameTags"]["ragdoll"]["hidden"], json!(false));
@@ -486,6 +529,8 @@ async fn panel_desk_controls_round_trip_over_unix_ipc_and_drop_in_profile_lossle
 #[tokio::test]
 async fn unix_socket_ipc_round_trips_hover_fade_purr_autostart_expressions_nick_prop_dock_and_inline_chat(
 ) {
+    use kurocat_core::profile::{KeyboardOrientation, TailKeyMode};
+
     let dir = tempdir().expect("create temp runtime dir");
     let sock_path = dir.path().join("kurocat-wayland.sock");
     let mut server =
@@ -508,6 +553,12 @@ async fn unix_socket_ipc_round_trips_hover_fade_purr_autostart_expressions_nick_
             sound_volume: 0.9,
         },
         PanelCommand::SetAutostart { enabled: true },
+        PanelCommand::SetKeyboardOrientation {
+            orientation: KeyboardOrientation::Viewer,
+        },
+        PanelCommand::SetTailKeyMode {
+            mode: TailKeyMode::Off,
+        },
         PanelCommand::SetExpression {
             expression: PetExpression::Wink,
         },
@@ -546,6 +597,11 @@ async fn unix_socket_ipc_round_trips_hover_fade_purr_autostart_expressions_nick_
     assert!(cached.settings.hover_fade_enabled());
     assert!(cached.settings.idle_purr_enabled);
     assert!(cached.settings.autostart_enabled());
+    assert_eq!(
+        cached.settings.keyboard_orientation_mode(),
+        KeyboardOrientation::Viewer
+    );
+    assert_eq!(cached.settings.tail_key_mode(), TailKeyMode::Off);
     assert_eq!(cached.active_expression, PetExpression::Wink);
     assert_eq!(cached.visit.my_nick, "糯米团子");
     assert_eq!(cached.visit.my_prop, CompanionProp::Cafe);

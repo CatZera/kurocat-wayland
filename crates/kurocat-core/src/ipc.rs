@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::animation::PetExpression;
-use crate::profile::ProfileSettings;
+use crate::profile::{KeyboardOrientation, ProfileSettings, TailKeyMode};
 use crate::state::{CompanionProp, GuestDockMode};
 
 /// Default Unix domain socket filename inside `$XDG_RUNTIME_DIR`.
@@ -283,6 +283,12 @@ pub enum PanelCommand {
     SetAutostart {
         enabled: bool,
     },
+    SetKeyboardOrientation {
+        orientation: KeyboardOrientation,
+    },
+    SetTailKeyMode {
+        mode: TailKeyMode,
+    },
     SetPetVisible {
         visible: bool,
     },
@@ -362,6 +368,12 @@ mod tests {
             PanelCommand::SetVisitGuestShowTyping { enabled: false },
             PanelCommand::SetHoverFadeMode { enabled: true },
             PanelCommand::SetAutostart { enabled: true },
+            PanelCommand::SetKeyboardOrientation {
+                orientation: KeyboardOrientation::Viewer,
+            },
+            PanelCommand::SetTailKeyMode {
+                mode: TailKeyMode::Edge,
+            },
             PanelCommand::SetPetVisible { visible: false },
             PanelCommand::OpenInlineChat { guest: true },
             PanelCommand::SetMenuGeometry {

@@ -493,26 +493,34 @@ mod tests {
             );
         }
 
-        // All interactive HitZones (nose, chin, forehead head, chest body, tail, keyboard, mouse pad, name tag) must be covered
+        // All interactive HitZones (nose, chin, forehead head, collar fish name tag, lower belly body, tail, keyboard, mouse pad) must be covered
         for (hx, hy, expected_zone) in [
             (164, 116, HitZone::Nose),
-            (164, 134, HitZone::Chin),
+            (164, 132, HitZone::Chin),
             (164, 92, HitZone::Head),
-            (164, 180, HitZone::Body),
+            (164, 152, HitZone::NameTag),
+            (164, 188, HitZone::Body),
             (255, 150, HitZone::Tail),
-            (164, 248, HitZone::Keyboard),
+            (164, 252, HitZone::Keyboard),
             (50, 250, HitZone::Keyboard),
-            (164, 293, HitZone::NameTag),
         ] {
             assert_eq!(
                 scene.hit_test(hx as f32, hy as f32, 315.0, 330.0),
-                expected_zone
+                expected_zone,
+                "unexpected zone at ({hx}, {hy})"
             );
             assert!(
                 mask_contains(hx, hy),
                 "expected interactive point ({hx}, {hy}) ({expected_zone:?}) to be inside analytic hit-mask"
             );
         }
+
+        // Detached bottom pill area below keyboard (164, 296) must now be empty click-through!
+        assert_eq!(scene.hit_test(164.0, 296.0, 315.0, 330.0), HitZone::None);
+        assert!(
+            !mask_contains(164, 296),
+            "expected area below keyboard (164, 296) to be click-through when inline chat is closed"
+        );
     }
 
     #[test]
