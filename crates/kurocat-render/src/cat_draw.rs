@@ -2016,7 +2016,7 @@ fn draw_main_scene_overlays(
     main: &MainPetScene,
     layout: &SceneLayout,
     vp: &ViewportTransform,
-    include_main_name_pill: bool,
+    include_main_fish_tag_label: bool,
 ) -> bool {
     let palette = &layout.palette;
     let pet = &main.pet;
@@ -2041,14 +2041,23 @@ fn draw_main_scene_overlays(
     if let Some(compose) = &main.inline_chat {
         draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
         drew_any = true;
-    } else if include_main_name_pill {
-        if let Some(tag) = main
-            .name_tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            draw_name_tag_pill(pixmap, text_engine, tag, layout.cat_cx, palette, vp);
+    }
+    if include_main_fish_tag_label {
+        if let (Some(tag), Some(fish)) = (
+            main.name_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            layout.collar_fish_tag,
+        ) {
+            draw_fish_tag_engraved_label(
+                pixmap,
+                text_engine,
+                fish,
+                tag,
+                main.name_tag_material,
+                vp,
+            );
             drew_any = true;
         }
     }
@@ -3595,38 +3604,7 @@ fn draw_collar_and_fish_tag(
         );
 
         // Engraved pet name inside the plump fish body
-        let font_size = 8.8_f32;
-        let line_height = 11.4_f32;
-        let body_text_cx = fish.center.0 - hw * 0.10;
-        let body_text_w = (hw * 1.28).max(18.0);
-        if text_engine.has_fonts() {
-            let measured_w = text_engine.measure_single_line_width(label, font_size);
-            let tx = body_text_cx - measured_w.min(body_text_w) * 0.5;
-            let ty = fish.center.1 - line_height * 0.5 - 0.3;
-            let clip = vp.design_rect_to_physical_clip(DesignRect::new(
-                body_text_cx - body_text_w * 0.5,
-                fish.center.1 - hh + 1.2,
-                body_text_w,
-                hh * 2.0 - 2.4,
-            ));
-            let origin_px = vp.design_to_physical(tx, ty);
-            let mut pixmap_mut = pixmap.as_mut();
-            text_engine.draw_single_line(
-                &mut pixmap_mut,
-                label,
-                (font_size, line_height),
-                TextDrawParams {
-                    origin_px,
-                    px_scale: vp.design_to_px_scale(),
-                    rgba: text_col,
-                    clip,
-                },
-            );
-        } else {
-            let a = map_fish(-hw * 0.45, 0.4);
-            let b = map_fish(hw * 0.28, 0.4);
-            draw_line(pixmap, a, b, text_col, 1.4, xf);
-        }
+        draw_fish_tag_engraved_label(pixmap, text_engine, fish, label, material, vp);
     }
 
     // 3. Tiny golden bell resting right over the collar clasp
@@ -3649,6 +3627,63 @@ fn draw_collar_and_fish_tag(
         xf,
     );
     fill_circle(pixmap, pivot.0, pivot.1 + 1.0, 0.85, strap_edge, xf);
+}
+
+fn draw_fish_tag_engraved_label(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    fish: CollarFishTagGeom,
+    label: &str,
+    material: NameTagMaterial,
+    vp: &ViewportTransform,
+) {
+    let (_, _, _, text_col) = fish_tag_material_palette(material);
+    let hw = fish.half_w;
+    let hh = fish.half_h;
+    let font_size = 8.8_f32;
+    let line_height = 11.4_f32;
+    let body_text_cx = fish.center.0 - hw * 0.10;
+    let body_text_w = (hw * 1.28).max(18.0);
+    if text_engine.has_fonts() {
+        let measured_w = text_engine.measure_single_line_width(label, font_size);
+        let tx = body_text_cx - measured_w.min(body_text_w) * 0.5;
+        let ty = fish.center.1 - line_height * 0.5 - 0.3;
+        let clip = vp.design_rect_to_physical_clip(DesignRect::new(
+            body_text_cx - body_text_w * 0.5,
+            fish.center.1 - hh + 1.2,
+            body_text_w,
+            hh * 2.0 - 2.4,
+        ));
+        let origin_px = vp.design_to_physical(tx, ty);
+        let mut pixmap_mut = pixmap.as_mut();
+        text_engine.draw_single_line(
+            &mut pixmap_mut,
+            label,
+            (font_size, line_height),
+            TextDrawParams {
+                origin_px,
+                px_scale: vp.design_to_px_scale(),
+                rgba: text_col,
+                clip,
+            },
+        );
+    } else {
+        let xf = vp.skia_transform();
+        let tilt = -fish.swing_angle * 0.65;
+        let (sin_t, cos_t) = tilt.sin_cos();
+        let map_fish = |lx: f32, ly: f32| -> (f32, f32) {
+            (
+                fish.center.0 + lx * cos_t - ly * sin_t,
+                fish.center.1 + lx * sin_t + ly * cos_t,
+            )
+        };
+        let a1 = map_fish(-hw * 0.45, -0.7);
+        let b1 = map_fish(hw * 0.28, -0.7);
+        draw_line(pixmap, a1, b1, text_col, 1.5, xf);
+        let a2 = map_fish(-hw * 0.34, 1.5);
+        let b2 = map_fish(hw * 0.16, 1.5);
+        draw_line(pixmap, a2, b2, text_col, 1.3, xf);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -91,6 +91,24 @@ impl HybridPetRenderer {
         }
     }
 
+    /// Create a `HybridPetRenderer` wrapping an injected `Egl3dRenderer` (unit-test seam).
+    #[cfg(all(test, feature = "renderer-3d"))]
+    pub(crate) fn with_test_egl_3d(initial_mode: RenderMode, egl_3d: Egl3dRenderer) -> Self {
+        Self {
+            skia_2d: TinySkia2dRenderer::new(),
+            egl_3d,
+            desired_mode: initial_mode,
+            active_mode: initial_mode,
+            three_d_failed: false,
+            fallback_notice: None,
+        }
+    }
+
+    #[cfg(all(test, feature = "renderer-3d"))]
+    pub(crate) fn has_3d_surface(&self, surface_id: PresentSurfaceId) -> bool {
+        self.egl_3d.has_surface(surface_id)
+    }
+
     /// User-configured target [`RenderMode`] (`"2d" | "3d"`).
     #[inline]
     pub fn desired_mode(&self) -> RenderMode {
@@ -226,7 +244,7 @@ impl PetRenderer for HybridPetRenderer {
                     tracing::warn!(
                         "3D EGL/GLES 3.0 presentation failed ({err}); falling back silently to tiny-skia 2D"
                     );
-                    self.egl_3d.release_surface(geometry.surface_id);
+                    self.egl_3d.release_all_surfaces();
                     self.three_d_failed = true;
                     self.active_mode = RenderMode::TwoD;
                     self.fallback_notice = Some(format!(

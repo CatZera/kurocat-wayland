@@ -1695,13 +1695,53 @@ mod tests {
             .expect("floating key bubble overlay must render");
         assert_valid_overlay_surface("key_bubbles", &key_overlay);
 
-        // 3d. Name tag pill active (Main & Guest)
+        // 3d. Name tag active:
+        //     - MainPetScene renders the cat's engraved name directly onto `collar_fish_tag`
+        //       (inside `HitZone::NameTag` and `Analytic Hit-Mask`, NEVER a detached click-through
+        //       bottom pill at `y = 283..303` / `py = 566..606`)!
+        //     - GuestPetScene renders the friend nickname pill at the bottom (`guest_name_tag_rect`).
         let tag_scene =
             RenderScene::Main(MainPetScene::new(PetState::new("tuxedo")).with_name_tag("奶牛喵"));
         let tag_overlay = renderer
             .render_scene_overlays(&tag_scene, 630, 660, 2.0)
-            .expect("name tag pill overlay must render");
-        assert_valid_overlay_surface("name_tag", &tag_overlay);
+            .expect("main fish name tag overlay must render");
+        assert_valid_overlay_surface("main_fish_name_tag", &tag_overlay);
+        let tag_hit_mask = renderer.hit_mask(&tag_scene, 315, 330);
+        for py in 0..660_u32 {
+            for px in 0..630_u32 {
+                let Some([_, _, _, a]) = tag_overlay.pixel_at(px, py) else {
+                    continue;
+                };
+                if (566..=606).contains(&py) {
+                    assert_eq!(
+                        a, 0,
+                        "MainPetScene.name_tag must not draw a detached click-through bottom pill at ({px}, {py})"
+                    );
+                }
+                if a > 0 {
+                    let lx = (px as f32 + 0.5) / 2.0;
+                    let ly = (py as f32 + 0.5) / 2.0;
+                    assert_eq!(
+                        renderer.hit_test(&tag_scene, lx, ly, 315.0, 330.0),
+                        HitZone::NameTag,
+                        "main name tag overlay pixel ({px}, {py}) -> ({lx}, {ly}) must lie inside HitZone::NameTag"
+                    );
+                    assert!(
+                        tag_hit_mask
+                            .iter()
+                            .any(|r| r.contains(lx.floor() as i32, ly.floor() as i32)),
+                        "main name tag overlay pixel ({px}, {py}) must lie inside Analytic Hit-Mask"
+                    );
+                }
+            }
+        }
+
+        let guest_tag_scene =
+            RenderScene::guest(GuestPetState::new("KC-7K9M3P2", "糯米团", "calico", true));
+        let guest_tag_overlay = renderer
+            .render_scene_overlays(&guest_tag_scene, 630, 660, 2.0)
+            .expect("guest name tag pill overlay must render");
+        assert_valid_overlay_surface("guest_name_tag_pill", &guest_tag_overlay);
 
         // 3e. Guest Typing Feedback badge active
         let mut typing_guest = GuestPetState::new("KC-7K9M3P2", "", "calico", true);

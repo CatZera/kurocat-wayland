@@ -3269,8 +3269,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     let _rt_enter = rt.enter();
 
     // 1. Connect Wayland shell (`Overlay Surface` or automatic `xdg_toplevel` `Graceful Fallback`)
-    //    `renderer` is declared BEFORE `shell` so even stack-drop ordering outlives `WlSurface`.
-    let mut renderer = HybridPetRenderer::new(settings.render_mode_enum());
+    //    `shell` MUST be declared BEFORE `renderer`: Rust drops locals in reverse declaration
+    //    order, so `renderer` drops strictly before `shell` while `wl_display` is still alive
+    //    (even on early `?` return or panic unwind).
     let boot_pet = PetState::from_profile(&settings);
     let initial_main_scene = RenderScene::Main(
         MainPetScene::from_profile(boot_pet, &settings)
@@ -3279,6 +3280,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     );
     let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
     let mut shell = WaylandShell::connect(shell_cfg)?;
+    let mut renderer = HybridPetRenderer::new(settings.render_mode_enum());
     let shell_waker = shell.waker();
 
     // 2. Start read-only `evdev` + `xkbcommon` global input listener (non-fatal on PermissionDenied)
@@ -3565,6 +3567,8 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     );
 
     // Deterministic clean teardown:
+    // 0. Drop `renderer` (`eglTerminate`) strictly while `shell`'s `wl_display` is still alive
+    drop(renderer);
     // 1. Close & reap `--panel` child process (zero zombies)
     panel_mgr.shutdown(&ipc_server);
     // 2. Close & unlink Unix domain socket IPC server
@@ -5366,6 +5370,14 @@ mod tests {
             }
         }
 
+        impl Drop for RecordingRenderer {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push("drop_renderer_egl_terminate".to_string());
+            }
+        }
+
         struct FakeMappedWlSurface {
             id: PresentSurfaceId,
             log: Rc<RefCell<Vec<String>>>,
@@ -5381,8 +5393,17 @@ mod tests {
 
         struct FakeShell {
             mapped: Option<FakeMappedWlSurface>,
+            log: Rc<RefCell<Vec<String>>>,
             exit_flag: bool,
             fail_on_iter: bool,
+        }
+
+        impl Drop for FakeShell {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push("drop_shell_wl_display".to_string());
+            }
         }
 
         impl DaemonShellDriver<RecordingRenderer> for FakeShell {
@@ -5418,67 +5439,106 @@ mod tests {
         }
 
         // 1. SIGINT / SIGTERM / TrayAction::Quit / PanelCommand::QuitDaemon (`shutdown_requested = true`)
+        //    `shell` is declared BEFORE `renderer` and `drop(renderer)` runs before `shell` drops.
         let log1 = Rc::new(RefCell::new(Vec::new()));
-        let mut renderer1 = RecordingRenderer {
-            log: Rc::clone(&log1),
-        };
-        let mut shell1 = FakeShell {
-            mapped: Some(FakeMappedWlSurface {
-                id: PresentSurfaceId(11),
+        {
+            let mut shell1 = FakeShell {
+                mapped: Some(FakeMappedWlSurface {
+                    id: PresentSurfaceId(11),
+                    log: Rc::clone(&log1),
+                }),
                 log: Rc::clone(&log1),
-            }),
-            exit_flag: false,
-            fail_on_iter: false,
-        };
-        let shutdown_flag1 = AtomicBool::new(false);
-        run_shell_loop_with_teardown(
-            &mut shell1,
-            &mut renderer1,
-            &shutdown_flag1,
-            |_s, _r, _events, is_initial| {
-                if !is_initial {
-                    shutdown_flag1.store(true, Ordering::SeqCst);
-                }
-                Some(Duration::from_millis(33))
-            },
-        )
-        .expect("clean quit exit");
-        drop(shell1);
+                exit_flag: false,
+                fail_on_iter: false,
+            };
+            let mut renderer1 = RecordingRenderer {
+                log: Rc::clone(&log1),
+            };
+            let shutdown_flag1 = AtomicBool::new(false);
+            run_shell_loop_with_teardown(
+                &mut shell1,
+                &mut renderer1,
+                &shutdown_flag1,
+                |_s, _r, _events, is_initial| {
+                    if !is_initial {
+                        shutdown_flag1.store(true, Ordering::SeqCst);
+                    }
+                    Some(Duration::from_millis(33))
+                },
+            )
+            .expect("clean quit exit");
+            drop(renderer1);
+        }
         assert_eq!(
             *log1.borrow(),
             vec![
                 "release_surface:11".to_string(),
                 "drop_wl_surface:11".to_string(),
+                "drop_renderer_egl_terminate".to_string(),
+                "drop_shell_wl_display".to_string(),
             ]
         );
 
-        // 2. Compositor disconnect error during step -> STILL runs shutdown before returning Err!
+        // 2. Compositor disconnect error during step -> STILL runs shutdown and drops renderer before wl_display!
         let log2 = Rc::new(RefCell::new(Vec::new()));
-        let mut renderer2 = RecordingRenderer {
-            log: Rc::clone(&log2),
-        };
-        let mut shell2 = FakeShell {
-            mapped: Some(FakeMappedWlSurface {
-                id: PresentSurfaceId(22),
+        {
+            let mut shell2 = FakeShell {
+                mapped: Some(FakeMappedWlSurface {
+                    id: PresentSurfaceId(22),
+                    log: Rc::clone(&log2),
+                }),
                 log: Rc::clone(&log2),
-            }),
-            exit_flag: false,
-            fail_on_iter: true,
-        };
-        let shutdown_flag2 = AtomicBool::new(false);
-        let res2 = run_shell_loop_with_teardown(
-            &mut shell2,
-            &mut renderer2,
-            &shutdown_flag2,
-            |_s, _r, _events, _is_initial| Some(Duration::from_millis(33)),
-        );
-        assert!(res2.is_err());
-        drop(shell2);
+                exit_flag: false,
+                fail_on_iter: true,
+            };
+            let mut renderer2 = RecordingRenderer {
+                log: Rc::clone(&log2),
+            };
+            let shutdown_flag2 = AtomicBool::new(false);
+            let res2 = run_shell_loop_with_teardown(
+                &mut shell2,
+                &mut renderer2,
+                &shutdown_flag2,
+                |_s, _r, _events, _is_initial| Some(Duration::from_millis(33)),
+            );
+            assert!(res2.is_err());
+            drop(renderer2);
+        }
         assert_eq!(
             *log2.borrow(),
             vec![
                 "release_surface:22".to_string(),
                 "drop_wl_surface:22".to_string(),
+                "drop_renderer_egl_terminate".to_string(),
+                "drop_shell_wl_display".to_string(),
+            ]
+        );
+
+        // 3. Early return (`?`) or panic unwind after `shell` + `renderer` initialization:
+        //    reverse declaration order (`shell` declared before `renderer`) guarantees `renderer`
+        //    (`eglTerminate`) drops strictly BEFORE `shell` (`wl_display`)!
+        let log3 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct UnwindGuard(&'static str, std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl Drop for UnwindGuard {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0.to_string());
+            }
+        }
+        let log3_clone = std::sync::Arc::clone(&log3);
+        let unwind_res = std::panic::catch_unwind(move || {
+            let _shell = UnwindGuard("drop_shell_wl_display", std::sync::Arc::clone(&log3_clone));
+            let _renderer = UnwindGuard(
+                "drop_renderer_egl_terminate",
+                std::sync::Arc::clone(&log3_clone),
+            );
+            panic!("simulated post-init unwind");
+        });
+        assert!(unwind_res.is_err());
+        assert_eq!(
+            *log3.lock().unwrap(),
+            vec![
+                "drop_renderer_egl_terminate".to_string(),
+                "drop_shell_wl_display".to_string(),
             ]
         );
     }

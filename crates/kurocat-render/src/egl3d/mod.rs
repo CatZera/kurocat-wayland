@@ -417,6 +417,16 @@ impl Egl3dRenderer {
         }
     }
 
+    /// Deterministically destroy all GL/EGL/`wl_egl_window` resources for EVERY tracked Wayland
+    /// surface (`Main`, `VisitGuest`, etc.), leaving no `EGLSurface` or `wl_egl_window` attached
+    /// when 2D `wl_shm` fallback takes over across all surfaces (ADR 0007).
+    pub fn release_all_surfaces(&mut self) {
+        let ids: Vec<PresentSurfaceId> = self.surfaces.keys().copied().collect();
+        for id in ids {
+            self.release_surface(id);
+        }
+    }
+
     fn ensure_libs_and_context(&mut self, wl_display: *mut c_void) -> Result<(), EglError> {
         if self.libs.is_none() {
             let egl_refs: Vec<&str> = self.egl_candidates.iter().map(String::as_str).collect();
@@ -747,10 +757,7 @@ impl Egl3dRenderer {
     }
 
     fn teardown_all_egl(&mut self) {
-        let ids: Vec<PresentSurfaceId> = self.surfaces.keys().copied().collect();
-        for id in ids {
-            self.release_surface(id);
-        }
+        self.release_all_surfaces();
 
         if let (Some(libs), Some(shared)) = (self.libs.as_ref(), self.shared.take()) {
             if let Some(pipeline) = self.pipeline.take() {
@@ -795,6 +802,23 @@ impl Drop for Egl3dRenderer {
     }
 }
 
+unsafe fn cleanup_partial_gl_pipeline(
+    gl: &glow::Context,
+    vaos: &[glow::VertexArray],
+    buffers: &[glow::Buffer],
+    programs: &[glow::Program],
+) {
+    for &vao in vaos.iter().rev() {
+        gl.delete_vertex_array(vao);
+    }
+    for &buf in buffers.iter().rev() {
+        gl.delete_buffer(buf);
+    }
+    for &prog in programs.iter().rev() {
+        gl.delete_program(prog);
+    }
+}
+
 fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, EglError> {
     let raw_get_string = libs.get_gl_proc_address(c"glGetString");
     if raw_get_string.is_null() {
@@ -826,68 +850,69 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         )));
     }
 
-    let fur_prog = compile_program(&gl, FUR_VERT_SRC, FUR_FRAG_SRC, "cat_fur_3d")?;
-    let eye_prog = match compile_program(&gl, EYE_VERT_SRC, EYE_FRAG_SRC, "cat_eye_3d") {
-        Ok(p) => p,
-        Err(err) => {
-            // SAFETY: `fur_prog` was created on `gl`.
-            unsafe {
-                gl.delete_program(fur_prog);
-            }
-            return Err(err);
-        }
+    let mut compiled_programs: Vec<glow::Program> = Vec::with_capacity(6);
+    let mut created_vaos: Vec<glow::VertexArray> = Vec::with_capacity(5);
+    let mut created_buffers: Vec<glow::Buffer> = Vec::with_capacity(8);
+
+    let compile_tracked = |vert: &str,
+                           frag: &str,
+                           label: &str,
+                           tracked: &mut Vec<glow::Program>|
+     -> Result<glow::Program, EglError> {
+        let prog = compile_program(&gl, vert, frag, label)?;
+        tracked.push(prog);
+        Ok(prog)
     };
-    let solid_prog = match compile_program(&gl, SOLID_VERT_SRC, SOLID_FRAG_SRC, "cat_solid_3d") {
-        Ok(p) => p,
-        Err(err) => {
-            // SAFETY: Previously compiled programs belong to `gl`.
-            unsafe {
-                gl.delete_program(eye_prog);
-                gl.delete_program(fur_prog);
-            }
-            return Err(err);
-        }
-    };
-    let prop_prog = match compile_program(&gl, PROP_VERT_SRC, PROP_FRAG_SRC, "cat_props_3d") {
-        Ok(p) => p,
-        Err(err) => {
-            // SAFETY: Previously compiled programs belong to `gl`.
-            unsafe {
-                gl.delete_program(solid_prog);
-                gl.delete_program(eye_prog);
-                gl.delete_program(fur_prog);
-            }
-            return Err(err);
-        }
-    };
-    let overlay_program =
-        match compile_program(&gl, OVERLAY_VERT_SRC, OVERLAY_FRAG_SRC, "overlay_quad") {
-            Ok(p) => p,
+
+    let programs_res = (|| -> Result<
+        (
+            glow::Program,
+            glow::Program,
+            glow::Program,
+            glow::Program,
+            glow::Program,
+            glow::Program,
+        ),
+        EglError,
+    > {
+        let fur_prog = compile_tracked(FUR_VERT_SRC, FUR_FRAG_SRC, "cat_fur_3d", &mut compiled_programs)?;
+        let eye_prog = compile_tracked(EYE_VERT_SRC, EYE_FRAG_SRC, "cat_eye_3d", &mut compiled_programs)?;
+        let solid_prog =
+            compile_tracked(SOLID_VERT_SRC, SOLID_FRAG_SRC, "cat_solid_3d", &mut compiled_programs)?;
+        let prop_prog = compile_tracked(PROP_VERT_SRC, PROP_FRAG_SRC, "cat_props_3d", &mut compiled_programs)?;
+        let overlay_program = compile_tracked(
+            OVERLAY_VERT_SRC,
+            OVERLAY_FRAG_SRC,
+            "overlay_quad",
+            &mut compiled_programs,
+        )?;
+        let glb_program = compile_tracked(
+            GLB_VERT_SRC,
+            GLB_FRAG_SRC,
+            "wardrobe_glb_3d",
+            &mut compiled_programs,
+        )?;
+        Ok((
+            fur_prog,
+            eye_prog,
+            solid_prog,
+            prop_prog,
+            overlay_program,
+            glb_program,
+        ))
+    })();
+
+    let (fur_prog, eye_prog, solid_prog, prop_prog, overlay_program, glb_program) =
+        match programs_res {
+            Ok(progs) => progs,
             Err(err) => {
-                // SAFETY: Previously compiled programs belong to `gl`.
+                // SAFETY: Previously compiled shader programs belong to `gl`.
                 unsafe {
-                    gl.delete_program(prop_prog);
-                    gl.delete_program(solid_prog);
-                    gl.delete_program(eye_prog);
-                    gl.delete_program(fur_prog);
+                    cleanup_partial_gl_pipeline(&gl, &[], &[], &compiled_programs);
                 }
                 return Err(err);
             }
         };
-    let glb_program = match compile_program(&gl, GLB_VERT_SRC, GLB_FRAG_SRC, "wardrobe_glb_3d") {
-        Ok(p) => p,
-        Err(err) => {
-            // SAFETY: Previously compiled programs belong to `gl`.
-            unsafe {
-                gl.delete_program(overlay_program);
-                gl.delete_program(prop_prog);
-                gl.delete_program(solid_prog);
-                gl.delete_program(eye_prog);
-                gl.delete_program(fur_prog);
-            }
-            return Err(err);
-        }
-    };
 
     let static_mesh = build_static_cat_mesh_3d();
     let wardrobe_mesh = build_static_wardrobe_mesh_3d();
@@ -898,26 +923,53 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
     let init_props_vbo_bytes = 4_200 * PROP_VERTEX_FLOATS * core::mem::size_of::<f32>();
     let init_props_ibo_bytes = 14_000 * core::mem::size_of::<u16>();
 
+    struct AllocatedPipelineBuffers {
+        static_vao: glow::VertexArray,
+        static_vbo: glow::Buffer,
+        static_ibo: glow::Buffer,
+        wardrobe_vao: glow::VertexArray,
+        wardrobe_vbo: glow::Buffer,
+        wardrobe_ibo: glow::Buffer,
+        dynamic_vao: glow::VertexArray,
+        dynamic_vbo: glow::Buffer,
+        dynamic_ibo: glow::Buffer,
+        props_vao: glow::VertexArray,
+        props_vbo: glow::Buffer,
+        props_ibo: glow::Buffer,
+        overlay_vao: glow::VertexArray,
+    }
+
     // SAFETY: All buffer, VAO, uniform, and texture calls execute on the newly verified GLES 3.0 context.
-    let res = unsafe {
-        (|| -> Result<GlPipelineState, String> {
-            let static_vao = gl.create_vertex_array()?;
-            let static_vbo = gl.create_buffer()?;
-            let static_ibo = gl.create_buffer()?;
+    let alloc_res = unsafe {
+        let mut alloc_vao = || -> Result<glow::VertexArray, String> {
+            let vao = gl.create_vertex_array()?;
+            created_vaos.push(vao);
+            Ok(vao)
+        };
+        let mut alloc_buf = || -> Result<glow::Buffer, String> {
+            let buf = gl.create_buffer()?;
+            created_buffers.push(buf);
+            Ok(buf)
+        };
 
-            let wardrobe_vao = gl.create_vertex_array()?;
-            let wardrobe_vbo = gl.create_buffer()?;
-            let wardrobe_ibo = gl.create_buffer()?;
+        (|| -> Result<AllocatedPipelineBuffers, String> {
+            let static_vao = alloc_vao()?;
+            let static_vbo = alloc_buf()?;
+            let static_ibo = alloc_buf()?;
 
-            let dynamic_vao = gl.create_vertex_array()?;
-            let dynamic_vbo = gl.create_buffer()?;
-            let dynamic_ibo = gl.create_buffer()?;
+            let wardrobe_vao = alloc_vao()?;
+            let wardrobe_vbo = alloc_buf()?;
+            let wardrobe_ibo = alloc_buf()?;
 
-            let props_vao = gl.create_vertex_array()?;
-            let props_vbo = gl.create_buffer()?;
-            let props_ibo = gl.create_buffer()?;
+            let dynamic_vao = alloc_vao()?;
+            let dynamic_vbo = alloc_buf()?;
+            let dynamic_ibo = alloc_buf()?;
 
-            let overlay_vao = gl.create_vertex_array()?;
+            let props_vao = alloc_vao()?;
+            let props_vbo = alloc_buf()?;
+            let props_ibo = alloc_buf()?;
+
+            let overlay_vao = alloc_vao()?;
 
             // Static VAO upload & vertex attribute layout
             gl.bind_vertex_array(Some(static_vao));
@@ -989,108 +1041,156 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             configure_prop_vertex_attribs(&gl);
             gl.bind_vertex_array(None);
 
-            let fur = FurProgramLocations {
-                program: fur_prog,
-                u_model_view: gl.get_uniform_location(fur_prog, "u_model_view"),
-                u_proj: gl.get_uniform_location(fur_prog, "u_proj"),
-                u_normal_mat: gl.get_uniform_location(fur_prog, "u_normal_mat"),
-                u_bend: gl.get_uniform_location(fur_prog, "u_bend"),
-                u_head_rot: gl.get_uniform_location(fur_prog, "u_head_rot"),
-                u_torso_extra: gl.get_uniform_location(fur_prog, "u_torso_extra"),
-                u_fur: gl.get_uniform_location(fur_prog, "u_fur"),
-                u_light: gl.get_uniform_location(fur_prog, "u_light"),
-                u_dark: gl.get_uniform_location(fur_prog, "u_dark"),
-                u_patch_a: gl.get_uniform_location(fur_prog, "u_patch_a"),
-                u_patch_b: gl.get_uniform_location(fur_prog, "u_patch_b"),
-                u_point: gl.get_uniform_location(fur_prog, "u_point"),
-                u_inner: gl.get_uniform_location(fur_prog, "u_inner"),
-                u_paw_color: gl.get_uniform_location(fur_prog, "u_paw_color"),
-                u_ear_outer: gl.get_uniform_location(fur_prog, "u_ear_outer"),
-                u_tail_tip: gl.get_uniform_location(fur_prog, "u_tail_tip"),
-                u_flags_a: gl.get_uniform_location(fur_prog, "u_flags_a"),
-                u_flags_b: gl.get_uniform_location(fur_prog, "u_flags_b"),
-                u_flags_c: gl.get_uniform_location(fur_prog, "u_flags_c"),
-                u_plush: gl.get_uniform_location(fur_prog, "u_plush"),
-                u_opacity: gl.get_uniform_location(fur_prog, "u_opacity"),
-            };
-
-            let eye = EyeProgramLocations {
-                program: eye_prog,
-                u_mvp: gl.get_uniform_location(eye_prog, "u_mvp"),
-                u_mode: gl.get_uniform_location(eye_prog, "u_mode"),
-                u_side: gl.get_uniform_location(eye_prog, "u_side"),
-                u_eye_top: gl.get_uniform_location(eye_prog, "u_eye_top"),
-                u_eye_bottom: gl.get_uniform_location(eye_prog, "u_eye_bottom"),
-                u_pupil_col: gl.get_uniform_location(eye_prog, "u_pupil_col"),
-                u_lid_col: gl.get_uniform_location(eye_prog, "u_lid_col"),
-                u_pupil_center: gl.get_uniform_location(eye_prog, "u_pupil_center"),
-                u_pupil_rad: gl.get_uniform_location(eye_prog, "u_pupil_rad"),
-                u_style: gl.get_uniform_location(eye_prog, "u_style"),
-                u_expr_a: gl.get_uniform_location(eye_prog, "u_expr_a"),
-                u_expr_b: gl.get_uniform_location(eye_prog, "u_expr_b"),
-                u_blush_alpha: gl.get_uniform_location(eye_prog, "u_blush_alpha"),
-                u_opacity: gl.get_uniform_location(eye_prog, "u_opacity"),
-            };
-
-            let solid = SolidProgramLocations {
-                program: solid_prog,
-                u_model_view: gl.get_uniform_location(solid_prog, "u_model_view"),
-                u_proj: gl.get_uniform_location(solid_prog, "u_proj"),
-                u_normal_mat: gl.get_uniform_location(solid_prog, "u_normal_mat"),
-                u_base_rgb: gl.get_uniform_location(solid_prog, "u_base_rgb"),
-                u_rim_rgb: gl.get_uniform_location(solid_prog, "u_rim_rgb"),
-                u_mat_params: gl.get_uniform_location(solid_prog, "u_mat_params"),
-                u_opacity: gl.get_uniform_location(solid_prog, "u_opacity"),
-                u_alpha: gl.get_uniform_location(solid_prog, "u_alpha"),
-            };
-
-            let prop = PropProgramLocations {
-                program: prop_prog,
-                u_view: gl.get_uniform_location(prop_prog, "u_view"),
-                u_proj: gl.get_uniform_location(prop_prog, "u_proj"),
-                u_normal_mat: gl.get_uniform_location(prop_prog, "u_normal_mat"),
-                u_opacity: gl.get_uniform_location(prop_prog, "u_opacity"),
-            };
-
-            let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
-            let glb_cache = GlbGpuCache::new(&gl, glb_program);
-
-            Ok(GlPipelineState {
-                gl,
-                fur,
-                eye,
-                solid,
-                prop,
+            Ok(AllocatedPipelineBuffers {
                 static_vao,
                 static_vbo,
                 static_ibo,
-                static_mesh,
                 wardrobe_vao,
                 wardrobe_vbo,
                 wardrobe_ibo,
-                wardrobe_mesh,
-                wardrobe_draws_scratch: Vec::with_capacity(16),
-                glb_cache,
                 dynamic_vao,
                 dynamic_vbo,
                 dynamic_ibo,
-                dynamic_vbo_cap_bytes: init_dyn_vbo_bytes,
-                dynamic_ibo_cap_bytes: init_dyn_ibo_bytes,
-                dynamic_scratch,
                 props_vao,
                 props_vbo,
                 props_ibo,
-                props_vbo_cap_bytes: init_props_vbo_bytes,
-                props_ibo_cap_bytes: init_props_ibo_bytes,
-                props_scratch,
-                overlay_program,
-                u_overlay_tex,
                 overlay_vao,
             })
         })()
     };
 
-    res.map_err(EglError::GlesInit)
+    let AllocatedPipelineBuffers {
+        static_vao,
+        static_vbo,
+        static_ibo,
+        wardrobe_vao,
+        wardrobe_vbo,
+        wardrobe_ibo,
+        dynamic_vao,
+        dynamic_vbo,
+        dynamic_ibo,
+        props_vao,
+        props_vbo,
+        props_ibo,
+        overlay_vao,
+    } = match alloc_res {
+        Ok(handles) => handles,
+        Err(err) => {
+            // SAFETY: Clean up all partially created VAOs, VBOs/IBOs, and all 6 compiled shader programs.
+            unsafe {
+                cleanup_partial_gl_pipeline(
+                    &gl,
+                    &created_vaos,
+                    &created_buffers,
+                    &compiled_programs,
+                );
+            }
+            return Err(EglError::GlesInit(err));
+        }
+    };
+
+    // SAFETY: Valid linked shader programs on current GLES 3.0 context.
+    let (fur, eye, solid, prop, u_overlay_tex, glb_cache) = unsafe {
+        let fur = FurProgramLocations {
+            program: fur_prog,
+            u_model_view: gl.get_uniform_location(fur_prog, "u_model_view"),
+            u_proj: gl.get_uniform_location(fur_prog, "u_proj"),
+            u_normal_mat: gl.get_uniform_location(fur_prog, "u_normal_mat"),
+            u_bend: gl.get_uniform_location(fur_prog, "u_bend"),
+            u_head_rot: gl.get_uniform_location(fur_prog, "u_head_rot"),
+            u_torso_extra: gl.get_uniform_location(fur_prog, "u_torso_extra"),
+            u_fur: gl.get_uniform_location(fur_prog, "u_fur"),
+            u_light: gl.get_uniform_location(fur_prog, "u_light"),
+            u_dark: gl.get_uniform_location(fur_prog, "u_dark"),
+            u_patch_a: gl.get_uniform_location(fur_prog, "u_patch_a"),
+            u_patch_b: gl.get_uniform_location(fur_prog, "u_patch_b"),
+            u_point: gl.get_uniform_location(fur_prog, "u_point"),
+            u_inner: gl.get_uniform_location(fur_prog, "u_inner"),
+            u_paw_color: gl.get_uniform_location(fur_prog, "u_paw_color"),
+            u_ear_outer: gl.get_uniform_location(fur_prog, "u_ear_outer"),
+            u_tail_tip: gl.get_uniform_location(fur_prog, "u_tail_tip"),
+            u_flags_a: gl.get_uniform_location(fur_prog, "u_flags_a"),
+            u_flags_b: gl.get_uniform_location(fur_prog, "u_flags_b"),
+            u_flags_c: gl.get_uniform_location(fur_prog, "u_flags_c"),
+            u_plush: gl.get_uniform_location(fur_prog, "u_plush"),
+            u_opacity: gl.get_uniform_location(fur_prog, "u_opacity"),
+        };
+
+        let eye = EyeProgramLocations {
+            program: eye_prog,
+            u_mvp: gl.get_uniform_location(eye_prog, "u_mvp"),
+            u_mode: gl.get_uniform_location(eye_prog, "u_mode"),
+            u_side: gl.get_uniform_location(eye_prog, "u_side"),
+            u_eye_top: gl.get_uniform_location(eye_prog, "u_eye_top"),
+            u_eye_bottom: gl.get_uniform_location(eye_prog, "u_eye_bottom"),
+            u_pupil_col: gl.get_uniform_location(eye_prog, "u_pupil_col"),
+            u_lid_col: gl.get_uniform_location(eye_prog, "u_lid_col"),
+            u_pupil_center: gl.get_uniform_location(eye_prog, "u_pupil_center"),
+            u_pupil_rad: gl.get_uniform_location(eye_prog, "u_pupil_rad"),
+            u_style: gl.get_uniform_location(eye_prog, "u_style"),
+            u_expr_a: gl.get_uniform_location(eye_prog, "u_expr_a"),
+            u_expr_b: gl.get_uniform_location(eye_prog, "u_expr_b"),
+            u_blush_alpha: gl.get_uniform_location(eye_prog, "u_blush_alpha"),
+            u_opacity: gl.get_uniform_location(eye_prog, "u_opacity"),
+        };
+
+        let solid = SolidProgramLocations {
+            program: solid_prog,
+            u_model_view: gl.get_uniform_location(solid_prog, "u_model_view"),
+            u_proj: gl.get_uniform_location(solid_prog, "u_proj"),
+            u_normal_mat: gl.get_uniform_location(solid_prog, "u_normal_mat"),
+            u_base_rgb: gl.get_uniform_location(solid_prog, "u_base_rgb"),
+            u_rim_rgb: gl.get_uniform_location(solid_prog, "u_rim_rgb"),
+            u_mat_params: gl.get_uniform_location(solid_prog, "u_mat_params"),
+            u_opacity: gl.get_uniform_location(solid_prog, "u_opacity"),
+            u_alpha: gl.get_uniform_location(solid_prog, "u_alpha"),
+        };
+
+        let prop = PropProgramLocations {
+            program: prop_prog,
+            u_view: gl.get_uniform_location(prop_prog, "u_view"),
+            u_proj: gl.get_uniform_location(prop_prog, "u_proj"),
+            u_normal_mat: gl.get_uniform_location(prop_prog, "u_normal_mat"),
+            u_opacity: gl.get_uniform_location(prop_prog, "u_opacity"),
+        };
+
+        let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
+        let glb_cache = GlbGpuCache::new(&gl, glb_program);
+        (fur, eye, solid, prop, u_overlay_tex, glb_cache)
+    };
+
+    Ok(GlPipelineState {
+        gl,
+        fur,
+        eye,
+        solid,
+        prop,
+        static_vao,
+        static_vbo,
+        static_ibo,
+        static_mesh,
+        wardrobe_vao,
+        wardrobe_vbo,
+        wardrobe_ibo,
+        wardrobe_mesh,
+        wardrobe_draws_scratch: Vec::with_capacity(16),
+        glb_cache,
+        dynamic_vao,
+        dynamic_vbo,
+        dynamic_ibo,
+        dynamic_vbo_cap_bytes: init_dyn_vbo_bytes,
+        dynamic_ibo_cap_bytes: init_dyn_ibo_bytes,
+        dynamic_scratch,
+        props_vao,
+        props_vbo,
+        props_ibo,
+        props_vbo_cap_bytes: init_props_vbo_bytes,
+        props_ibo_cap_bytes: init_props_ibo_bytes,
+        props_scratch,
+        overlay_program,
+        u_overlay_tex,
+        overlay_vao,
+    })
 }
 
 unsafe fn configure_cat_vertex_attribs(gl: &glow::Context) {
@@ -3287,5 +3387,491 @@ mod tests {
             assert_eq!(h.live_surfaces, 0);
             assert_eq!(h.swap_count, 5);
         });
+    }
+
+    #[test]
+    fn hybrid_renderer_3d_to_2d_fallback_releases_all_sibling_surfaces() {
+        use crate::renderer::{PetRenderer, PresentError, SurfacePresenter};
+        use crate::runtime::HybridPetRenderer;
+        use kurocat_core::RenderMode;
+
+        let _guard = MESA_EGL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(real_libs) = DynamicEglLibs::open_system() else {
+            return;
+        };
+        if real_libs.egl_create_pbuffer_surface.is_none() {
+            return;
+        }
+        unsafe {
+            let mut probe_dpy = EGL_NO_DISPLAY;
+            if let Some(get_plat) = real_libs.egl_get_platform_display {
+                probe_dpy = get_plat(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+            }
+            if probe_dpy == EGL_NO_DISPLAY {
+                return;
+            }
+            let mut maj = 0;
+            let mut min = 0;
+            if (real_libs.egl_initialize)(probe_dpy, &mut maj, &mut min) == EGL_FALSE {
+                return;
+            }
+            let _ = (real_libs.egl_bind_api)(EGL_OPENGL_ES_API);
+            let pbuf_ok = choose_rgba8_es3_config(&real_libs, probe_dpy, EGL_PBUFFER_BIT).is_ok();
+            let _ = (real_libs.egl_terminate)(probe_dpy);
+            if !pbuf_ok {
+                return;
+            }
+        }
+
+        PBUFFER_HARNESS.with(|cell| {
+            *cell.borrow_mut() = Some(PbufferMultiSurfaceHarness {
+                real: real_libs,
+                context_creates: 0,
+                live_contexts: 0,
+                window_creates: 0,
+                live_windows: 0,
+                window_resizes: Vec::new(),
+                surface_creates: 0,
+                live_surfaces: 0,
+                swap_count: 0,
+            });
+        });
+
+        let shim_libs = DynamicEglLibs {
+            egl_get_error: shim_egl_get_error,
+            egl_get_platform_display: Some(shim_egl_get_platform_display),
+            egl_get_platform_display_ext: None,
+            egl_get_display: shim_egl_get_display,
+            egl_initialize: shim_egl_initialize,
+            egl_terminate: shim_egl_terminate,
+            egl_bind_api: shim_egl_bind_api,
+            egl_choose_config: shim_egl_choose_config,
+            egl_create_context: shim_egl_create_context,
+            egl_destroy_context: shim_egl_destroy_context,
+            egl_create_window_surface: shim_egl_create_window_surface,
+            egl_destroy_surface: shim_egl_destroy_surface,
+            egl_make_current: shim_egl_make_current,
+            egl_swap_buffers: shim_egl_swap_buffers,
+            egl_swap_interval: shim_egl_swap_interval,
+            egl_get_proc_address: shim_egl_get_proc_address,
+            wl_egl_window_create: shim_wl_egl_window_create,
+            wl_egl_window_destroy: shim_wl_egl_window_destroy,
+            wl_egl_window_resize: shim_wl_egl_window_resize,
+            egl_create_pbuffer_surface: None,
+            _wl_egl_lib: None,
+            _egl_lib: None,
+        };
+
+        struct MultiSurfaceFallbackPresenter {
+            current_id: PresentSurfaceId,
+            fail_surface: Option<PresentSurfaceId>,
+            shm_frames: usize,
+        }
+
+        impl SurfacePresenter for MultiSurfaceFallbackPresenter {
+            fn present_shm_argb8888(
+                &mut self,
+                physical_w: u32,
+                physical_h: u32,
+                fill_argb_le: &mut dyn FnMut(&mut [u8]),
+            ) -> Result<(), PresentError> {
+                let mut buf = vec![0_u8; (physical_w * physical_h * 4) as usize];
+                fill_argb_le(&mut buf);
+                self.shm_frames += 1;
+                Ok(())
+            }
+
+            fn present_wayland_egl(
+                &mut self,
+                _physical_w: u32,
+                _physical_h: u32,
+                present_egl: &mut dyn FnMut(WaylandEglHandles) -> Result<(), PresentError>,
+            ) -> Result<(), PresentError> {
+                let wl_surface = if self.fail_surface == Some(self.current_id) {
+                    core::ptr::null_mut()
+                } else {
+                    (0x3000_usize + self.current_id.0 as usize) as *mut c_void
+                };
+                present_egl(WaylandEglHandles {
+                    surface_id: self.current_id,
+                    wl_display: 0x1000_usize as *mut c_void,
+                    wl_surface,
+                })
+            }
+        }
+
+        let mut hybrid = HybridPetRenderer::with_test_egl_3d(
+            RenderMode::ThreeD,
+            Egl3dRenderer::with_injected_libs(shim_libs),
+        );
+        let main_id = PresentSurfaceId(1);
+        let guest_id = PresentSurfaceId(2);
+        let main_scene = RenderScene::main(PetState::new("ragdoll"));
+        let guest_scene =
+            RenderScene::guest(GuestPetState::new("KC-9M4P2Q1", "访客", "calico", true));
+
+        let mut presenter = MultiSurfaceFallbackPresenter {
+            current_id: main_id,
+            fail_surface: Some(guest_id),
+            shm_frames: 0,
+        };
+
+        // 1. Main surface presents cleanly in 3D
+        hybrid
+            .present_frame(
+                &main_scene,
+                PresentGeometry::from_physical(main_id, 315, 330, 1.0),
+                &mut presenter,
+            )
+            .expect("Main 3D present");
+        assert_eq!(hybrid.active_mode(), RenderMode::ThreeD);
+        assert!(hybrid.has_3d_surface(main_id));
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().unwrap();
+            assert_eq!(h.live_surfaces, 1);
+            assert_eq!(h.live_windows, 1);
+        });
+
+        // 2. VisitGuest surface fails 3D presentation -> HybridPetRenderer falls back to 2D AND
+        //    MUST release Main's sibling EGLSurface & wl_egl_window via `release_all_surfaces()`!
+        presenter.current_id = guest_id;
+        hybrid
+            .present_frame(
+                &guest_scene,
+                PresentGeometry::from_physical(guest_id, 315, 330, 1.0),
+                &mut presenter,
+            )
+            .expect("VisitGuest fallback to 2D SHM");
+
+        assert_eq!(hybrid.active_mode(), RenderMode::TwoD);
+        assert_eq!(presenter.shm_frames, 1);
+        assert!(
+            !hybrid.has_3d_surface(main_id) && !hybrid.has_3d_surface(guest_id),
+            "3D->2D fallback must release ALL tracked surfaces, including sibling Main surface"
+        );
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().unwrap();
+            assert_eq!(
+                h.live_surfaces, 0,
+                "no sibling EGLSurface may remain attached after 2D fallback"
+            );
+            assert_eq!(
+                h.live_windows, 0,
+                "no sibling wl_egl_window may remain attached after 2D fallback"
+            );
+        });
+
+        drop(hybrid);
+        PBUFFER_HARNESS.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+
+    struct FaultGlTracker {
+        real_create_program: unsafe extern "C" fn() -> u32,
+        real_delete_program: unsafe extern "C" fn(u32),
+        real_gen_vaos: unsafe extern "C" fn(i32, *mut u32),
+        real_delete_vaos: unsafe extern "C" fn(i32, *const u32),
+        real_gen_buffers: unsafe extern "C" fn(i32, *mut u32),
+        real_delete_buffers: unsafe extern "C" fn(i32, *const u32),
+        programs_created: usize,
+        programs_deleted: usize,
+        vaos_created: usize,
+        vaos_deleted: usize,
+        buffers_created: usize,
+        buffers_deleted: usize,
+        fail_buffer_at_call: usize,
+        buffer_gen_calls: usize,
+    }
+
+    thread_local! {
+        static FAULT_GL_TRACKER: RefCell<Option<FaultGlTracker>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "C" fn fault_gl_create_program() -> u32 {
+        FAULT_GL_TRACKER.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let t = borrow.as_mut().expect("fault tracker active");
+            let id = (t.real_create_program)();
+            if id != 0 {
+                t.programs_created += 1;
+            }
+            id
+        })
+    }
+
+    unsafe extern "C" fn fault_gl_delete_program(prog: u32) {
+        FAULT_GL_TRACKER.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let t = borrow.as_mut().expect("fault tracker active");
+            if prog != 0 {
+                t.programs_deleted += 1;
+            }
+            (t.real_delete_program)(prog);
+        });
+    }
+
+    unsafe extern "C" fn fault_gl_gen_vaos(n: i32, out: *mut u32) {
+        FAULT_GL_TRACKER.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let t = borrow.as_mut().expect("fault tracker active");
+            (t.real_gen_vaos)(n, out);
+            for i in 0..(n.max(0) as usize) {
+                if *out.add(i) != 0 {
+                    t.vaos_created += 1;
+                }
+            }
+        });
+    }
+
+    unsafe extern "C" fn fault_gl_delete_vaos(n: i32, ids: *const u32) {
+        FAULT_GL_TRACKER.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let t = borrow.as_mut().expect("fault tracker active");
+            for i in 0..(n.max(0) as usize) {
+                if *ids.add(i) != 0 {
+                    t.vaos_deleted += 1;
+                }
+            }
+            (t.real_delete_vaos)(n, ids);
+        });
+    }
+
+    unsafe extern "C" fn fault_gl_gen_buffers(n: i32, out: *mut u32) {
+        FAULT_GL_TRACKER.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let t = borrow.as_mut().expect("fault tracker active");
+            t.buffer_gen_calls += 1;
+            if t.buffer_gen_calls >= t.fail_buffer_at_call {
+                for i in 0..(n.max(0) as usize) {
+                    *out.add(i) = 0;
+                }
+                return;
+            }
+            (t.real_gen_buffers)(n, out);
+            for i in 0..(n.max(0) as usize) {
+                if *out.add(i) != 0 {
+                    t.buffers_created += 1;
+                }
+            }
+        });
+    }
+
+    unsafe extern "C" fn fault_gl_delete_buffers(n: i32, ids: *const u32) {
+        FAULT_GL_TRACKER.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let t = borrow.as_mut().expect("fault tracker active");
+            for i in 0..(n.max(0) as usize) {
+                if *ids.add(i) != 0 {
+                    t.buffers_deleted += 1;
+                }
+            }
+            (t.real_delete_buffers)(n, ids);
+        });
+    }
+
+    unsafe extern "C" fn fault_egl_get_proc_address(procname: *const i8) -> *const c_void {
+        if procname.is_null() {
+            return core::ptr::null();
+        }
+        let c_name = CStr::from_ptr(procname);
+        match c_name.to_bytes() {
+            b"glCreateProgram" => fault_gl_create_program as *const c_void,
+            b"glDeleteProgram" => fault_gl_delete_program as *const c_void,
+            b"glGenVertexArrays" => fault_gl_gen_vaos as *const c_void,
+            b"glDeleteVertexArrays" => fault_gl_delete_vaos as *const c_void,
+            b"glGenBuffers" => fault_gl_gen_buffers as *const c_void,
+            b"glDeleteBuffers" => fault_gl_delete_buffers as *const c_void,
+            _ => shim_egl_get_proc_address(procname),
+        }
+    }
+
+    #[test]
+    fn partial_gl_pipeline_init_failure_deletes_all_six_programs_and_allocated_vaos_and_vbos() {
+        let _guard = MESA_EGL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(real_libs) = DynamicEglLibs::open_system() else {
+            return;
+        };
+        if real_libs.egl_create_pbuffer_surface.is_none() {
+            return;
+        }
+        unsafe {
+            let mut dpy = EGL_NO_DISPLAY;
+            if let Some(get_plat) = real_libs.egl_get_platform_display {
+                dpy = get_plat(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+            }
+            if dpy == EGL_NO_DISPLAY {
+                return;
+            }
+            let mut maj = 0;
+            let mut min = 0;
+            if (real_libs.egl_initialize)(dpy, &mut maj, &mut min) == EGL_FALSE {
+                return;
+            }
+            let _ = (real_libs.egl_bind_api)(EGL_OPENGL_ES_API);
+            let Ok(cfg) = choose_rgba8_es3_config(&real_libs, dpy, EGL_PBUFFER_BIT) else {
+                let _ = (real_libs.egl_terminate)(dpy);
+                return;
+            };
+            let ctx_attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let ctx =
+                (real_libs.egl_create_context)(dpy, cfg, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
+            if ctx == EGL_NO_CONTEXT {
+                let _ = (real_libs.egl_terminate)(dpy);
+                return;
+            }
+            let pbuf_attribs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
+            let pbuf =
+                (real_libs.egl_create_pbuffer_surface.unwrap())(dpy, cfg, pbuf_attribs.as_ptr());
+            if pbuf == EGL_NO_SURFACE
+                || (real_libs.egl_make_current)(dpy, pbuf, pbuf, ctx) == EGL_FALSE
+            {
+                if pbuf != EGL_NO_SURFACE {
+                    let _ = (real_libs.egl_destroy_surface)(dpy, pbuf);
+                }
+                let _ = (real_libs.egl_destroy_context)(dpy, ctx);
+                let _ = (real_libs.egl_terminate)(dpy);
+                return;
+            }
+
+            let p_create_prog = real_libs.get_gl_proc_address(c"glCreateProgram");
+            let p_delete_prog = real_libs.get_gl_proc_address(c"glDeleteProgram");
+            let p_gen_vaos = real_libs.get_gl_proc_address(c"glGenVertexArrays");
+            let p_del_vaos = real_libs.get_gl_proc_address(c"glDeleteVertexArrays");
+            let p_gen_bufs = real_libs.get_gl_proc_address(c"glGenBuffers");
+            let p_del_bufs = real_libs.get_gl_proc_address(c"glDeleteBuffers");
+
+            if p_create_prog.is_null()
+                || p_delete_prog.is_null()
+                || p_gen_vaos.is_null()
+                || p_del_vaos.is_null()
+                || p_gen_bufs.is_null()
+                || p_del_bufs.is_null()
+            {
+                let _ = (real_libs.egl_make_current)(
+                    dpy,
+                    EGL_NO_SURFACE,
+                    EGL_NO_SURFACE,
+                    EGL_NO_CONTEXT,
+                );
+                let _ = (real_libs.egl_destroy_surface)(dpy, pbuf);
+                let _ = (real_libs.egl_destroy_context)(dpy, ctx);
+                let _ = (real_libs.egl_terminate)(dpy);
+                return;
+            }
+
+            let real_create_program: unsafe extern "C" fn() -> u32 =
+                core::mem::transmute(p_create_prog);
+            let real_delete_program: unsafe extern "C" fn(u32) =
+                core::mem::transmute(p_delete_prog);
+            let real_gen_vaos: unsafe extern "C" fn(i32, *mut u32) =
+                core::mem::transmute(p_gen_vaos);
+            let real_delete_vaos: unsafe extern "C" fn(i32, *const u32) =
+                core::mem::transmute(p_del_vaos);
+            let real_gen_buffers: unsafe extern "C" fn(i32, *mut u32) =
+                core::mem::transmute(p_gen_bufs);
+            let real_delete_buffers: unsafe extern "C" fn(i32, *const u32) =
+                core::mem::transmute(p_del_bufs);
+
+            FAULT_GL_TRACKER.with(|cell| {
+                *cell.borrow_mut() = Some(FaultGlTracker {
+                    real_create_program,
+                    real_delete_program,
+                    real_gen_vaos,
+                    real_delete_vaos,
+                    real_gen_buffers,
+                    real_delete_buffers,
+                    programs_created: 0,
+                    programs_deleted: 0,
+                    vaos_created: 0,
+                    vaos_deleted: 0,
+                    buffers_created: 0,
+                    buffers_deleted: 0,
+                    fail_buffer_at_call: 5, // fail after 3 VAOs and 4 buffers + 6 shader programs exist!
+                    buffer_gen_calls: 0,
+                });
+            });
+
+            PBUFFER_HARNESS.with(|cell| {
+                *cell.borrow_mut() = Some(PbufferMultiSurfaceHarness {
+                    real: real_libs,
+                    context_creates: 0,
+                    live_contexts: 0,
+                    window_creates: 0,
+                    live_windows: 0,
+                    window_resizes: Vec::new(),
+                    surface_creates: 0,
+                    live_surfaces: 0,
+                    swap_count: 0,
+                });
+            });
+
+            let fault_libs = DynamicEglLibs {
+                egl_get_error: shim_egl_get_error,
+                egl_get_platform_display: Some(shim_egl_get_platform_display),
+                egl_get_platform_display_ext: None,
+                egl_get_display: shim_egl_get_display,
+                egl_initialize: shim_egl_initialize,
+                egl_terminate: shim_egl_terminate,
+                egl_bind_api: shim_egl_bind_api,
+                egl_choose_config: shim_egl_choose_config,
+                egl_create_context: shim_egl_create_context,
+                egl_destroy_context: shim_egl_destroy_context,
+                egl_create_window_surface: shim_egl_create_window_surface,
+                egl_destroy_surface: shim_egl_destroy_surface,
+                egl_make_current: shim_egl_make_current,
+                egl_swap_buffers: shim_egl_swap_buffers,
+                egl_swap_interval: shim_egl_swap_interval,
+                egl_get_proc_address: fault_egl_get_proc_address,
+                wl_egl_window_create: shim_wl_egl_window_create,
+                wl_egl_window_destroy: shim_wl_egl_window_destroy,
+                wl_egl_window_resize: shim_wl_egl_window_resize,
+                egl_create_pbuffer_surface: None,
+                _wl_egl_lib: None,
+                _egl_lib: None,
+            };
+
+            let init_res = init_gl_pipeline_from_libs(&fault_libs);
+            assert!(
+                matches!(init_res, Err(EglError::GlesInit(_))),
+                "expected partial buffer allocation failure to return Err(GlesInit)"
+            );
+
+            let real_back = PBUFFER_HARNESS.with(|cell| cell.borrow_mut().take().unwrap().real);
+            let _ =
+                (real_back.egl_make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            let _ = (real_back.egl_destroy_surface)(dpy, pbuf);
+            let _ = (real_back.egl_destroy_context)(dpy, ctx);
+            let _ = (real_back.egl_terminate)(dpy);
+
+            FAULT_GL_TRACKER.with(|cell| {
+                let tracker = cell.borrow_mut().take().unwrap();
+                assert_eq!(tracker.programs_created, 6);
+                assert_eq!(
+                    tracker.programs_deleted, 6,
+                    "all 6 compiled shader programs must be deleted on partial failure"
+                );
+                assert_eq!(tracker.vaos_created, 3);
+                assert_eq!(
+                    tracker.vaos_deleted, tracker.vaos_created,
+                    "all partially created VAOs must be deleted on failure"
+                );
+                assert_eq!(tracker.buffers_created, 4);
+                assert_eq!(
+                    tracker.buffers_deleted, tracker.buffers_created,
+                    "all partially created VBOs/IBOs must be deleted on failure"
+                );
+            });
+        }
     }
 }

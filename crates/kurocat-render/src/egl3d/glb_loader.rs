@@ -11,8 +11,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::io::Cursor;
 
-use image::ImageFormat;
+use image::{ImageFormat, ImageReader, Limits};
 use kurocat_core::{
     decode_base64_bounded, CatPose, WardrobeSidecarGlbSpec, WardrobeSlot, WardrobeTransform,
     GLB_MAGIC, MAX_GLB_PAYLOAD_BYTES,
@@ -40,6 +41,9 @@ pub const MAX_GLB_TEXTURE_DIM: u32 = 4096;
 
 /// Maximum cumulative decoded RGBA8 texture memory across a single `.glb` accessory (64 MiB).
 pub const MAX_GLB_TOTAL_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum total scene-graph node visits during hierarchy flattening to prevent diamond-DAG CPU hangs.
+pub const MAX_GLB_NODE_VISITS: usize = 4096;
 
 /// Official KuroCat target bounding-box max dimension for each **Wardrobe Loadout** slot
 /// (`0.64` for `headTop`, `0.66` for `face`, `0.48` for `neck`).
@@ -255,12 +259,9 @@ fn is_finite_mat4(m: &[f32; 16]) -> bool {
     m.iter().all(|v| v.is_finite())
 }
 
-fn is_unsupported_required_extension(ext: &str) -> bool {
-    let clean = ext.trim();
-    clean.eq_ignore_ascii_case("KHR_draco_mesh_compression")
-        || clean.eq_ignore_ascii_case("EXT_meshopt_compression")
-        || clean.eq_ignore_ascii_case("KHR_mesh_quantization")
-        || clean.starts_with("MPEG_")
+#[inline]
+fn is_supported_required_extension(ext: &str) -> bool {
+    ext.trim().eq_ignore_ascii_case("KHR_materials_unlit")
 }
 
 fn validate_buffer_view_bounds(
@@ -330,6 +331,11 @@ fn validate_accessor_bounds(
 
     if let Some(sparse) = accessor.sparse() {
         let count = sparse.count();
+        if count > accessor.count() {
+            return Err(GlbLoadError::MalformedBinary(
+                "sparse accessor count exceeds base accessor count".to_string(),
+            ));
+        }
         let idx_info = sparse.indices();
         let idx_view = idx_info.view();
         validate_buffer_view_bounds(&idx_view, buffers)?;
@@ -430,9 +436,14 @@ fn decode_embedded_texture(
         _ => return None,
     };
 
-    let decoded_img = image::load_from_memory_with_format(raw_bytes, format).ok()?;
-    let width = decoded_img.width();
-    let height = decoded_img.height();
+    let remaining = MAX_GLB_TOTAL_TEXTURE_BYTES.checked_sub(*total_tex_bytes)?;
+    if remaining == 0 {
+        return None;
+    }
+
+    let (width, height) = ImageReader::with_format(Cursor::new(raw_bytes), format)
+        .into_dimensions()
+        .ok()?;
     if width == 0 || height == 0 || width > MAX_GLB_TEXTURE_DIM || height > MAX_GLB_TEXTURE_DIM {
         return None;
     }
@@ -440,11 +451,21 @@ fn decode_embedded_texture(
     let byte_len = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
-    let next_total = total_tex_bytes.checked_add(byte_len)?;
-    if next_total > MAX_GLB_TOTAL_TEXTURE_BYTES {
+    if byte_len > remaining {
         return None;
     }
-    *total_tex_bytes = next_total;
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_GLB_TEXTURE_DIM);
+    limits.max_image_height = Some(MAX_GLB_TEXTURE_DIM);
+    limits.max_alloc = Some(remaining as u64);
+    let mut reader = ImageReader::with_format(Cursor::new(raw_bytes), format);
+    reader.limits(limits);
+    let decoded_img = reader.decode().ok()?;
+    if decoded_img.width() != width || decoded_img.height() != height {
+        return None;
+    }
+    *total_tex_bytes = total_tex_bytes.checked_add(byte_len)?;
 
     let rgba8 = decoded_img.into_rgba8().into_raw();
     let sampler = tex.sampler();
@@ -523,6 +544,7 @@ fn extract_mesh_at_transform(
     mesh: &gltf::Mesh<'_>,
     world_mat: [f32; 16],
     buffers: &[Option<Vec<u8>>],
+    material_unlit_flags: &[bool],
     tex_cache: &mut HashMap<usize, Option<usize>>,
     textures: &mut Vec<DecodedGlbTexture>,
     total_tex_bytes: &mut usize,
@@ -548,19 +570,70 @@ fn extract_mesh_at_transform(
             // Compressed-only primitive without uncompressed POSITION attribute; skip safely.
             continue;
         };
-        validate_accessor_bounds(&pos_acc, buffers)?;
+        let pos_count = pos_acc.count();
+        if pos_count == 0 {
+            continue;
+        }
 
-        if let Some(nrm_acc) = prim.get(&gltf::Semantic::Normals) {
-            validate_accessor_bounds(&nrm_acc, buffers)?;
+        let vert_count_now = out_vertices.len() / GLB_VERTEX_FLOATS;
+        if pos_count > MAX_GLB_VERTICES
+            || vert_count_now.saturating_add(pos_count) > MAX_GLB_VERTICES
+        {
+            return Err(GlbLoadError::VertexBudgetExceeded {
+                vertices: vert_count_now.saturating_add(pos_count),
+                indices: out_indices.len(),
+            });
         }
-        if let Some(uv_acc) = prim.get(&gltf::Semantic::TexCoords(0)) {
-            validate_accessor_bounds(&uv_acc, buffers)?;
+
+        let idx_acc = prim.indices();
+        let raw_idx_count = idx_acc.as_ref().map_or(pos_count, gltf::Accessor::count);
+        let expanded_idx_count = match prim.mode() {
+            gltf::mesh::Mode::Triangles => (raw_idx_count / 3).saturating_mul(3),
+            gltf::mesh::Mode::TriangleStrip | gltf::mesh::Mode::TriangleFan => {
+                if raw_idx_count >= 3 {
+                    (raw_idx_count - 2).saturating_mul(3)
+                } else {
+                    0
+                }
+            }
+            _ => continue,
+        };
+        if raw_idx_count > MAX_GLB_INDICES.saturating_add(2)
+            || expanded_idx_count > MAX_GLB_INDICES
+            || out_indices.len().saturating_add(expanded_idx_count) > MAX_GLB_INDICES
+        {
+            return Err(GlbLoadError::VertexBudgetExceeded {
+                vertices: vert_count_now.saturating_add(pos_count),
+                indices: out_indices
+                    .len()
+                    .saturating_add(expanded_idx_count.max(raw_idx_count)),
+            });
         }
-        if let Some(col_acc) = prim.get(&gltf::Semantic::Colors(0)) {
-            validate_accessor_bounds(&col_acc, buffers)?;
+
+        let nrm_acc = prim.get(&gltf::Semantic::Normals);
+        let uv_acc = prim.get(&gltf::Semantic::TexCoords(0));
+        let col_acc = prim.get(&gltf::Semantic::Colors(0));
+        for attr_acc in [&nrm_acc, &uv_acc, &col_acc].into_iter().flatten() {
+            if attr_acc.count() > MAX_GLB_VERTICES {
+                return Err(GlbLoadError::VertexBudgetExceeded {
+                    vertices: vert_count_now.saturating_add(attr_acc.count()),
+                    indices: out_indices.len(),
+                });
+            }
         }
-        if let Some(idx_acc) = prim.indices() {
-            validate_accessor_bounds(&idx_acc, buffers)?;
+
+        validate_accessor_bounds(&pos_acc, buffers)?;
+        if let Some(ref acc) = nrm_acc {
+            validate_accessor_bounds(acc, buffers)?;
+        }
+        if let Some(ref acc) = uv_acc {
+            validate_accessor_bounds(acc, buffers)?;
+        }
+        if let Some(ref acc) = col_acc {
+            validate_accessor_bounds(acc, buffers)?;
+        }
+        if let Some(ref acc) = idx_acc {
+            validate_accessor_bounds(acc, buffers)?;
         }
 
         let reader =
@@ -572,14 +645,6 @@ fn extract_mesh_at_transform(
         let local_positions: Vec<[f32; 3]> = pos_iter.collect();
         if local_positions.is_empty() {
             continue;
-        }
-
-        let vert_count_now = out_vertices.len() / GLB_VERTEX_FLOATS;
-        if vert_count_now.saturating_add(local_positions.len()) > MAX_GLB_VERTICES {
-            return Err(GlbLoadError::VertexBudgetExceeded {
-                vertices: vert_count_now.saturating_add(local_positions.len()),
-                indices: out_indices.len(),
-            });
         }
 
         let mut world_positions = Vec::with_capacity(local_positions.len());
@@ -618,82 +683,103 @@ fn extract_mesh_at_transform(
             });
         }
 
-        let world_normals: Vec<[f32; 3]> = match reader.read_normals() {
-            Some(n_iter) => {
-                let collected: Vec<[f32; 3]> = n_iter
-                    .map(|n| {
-                        if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {
-                            normalize3(mat3_mul_vec3(nrm_mat, n))
-                        } else {
-                            [0.0, 1.0, 0.0]
-                        }
-                    })
-                    .collect();
-                if collected.len() == world_positions.len() {
-                    collected
-                } else {
-                    compute_smooth_normals(&world_positions, &tri_local_indices)
+        let world_normals: Vec<[f32; 3]> = if nrm_acc
+            .as_ref()
+            .is_some_and(|a| a.count() == world_positions.len())
+        {
+            match reader.read_normals() {
+                Some(n_iter) => {
+                    let collected: Vec<[f32; 3]> = n_iter
+                        .map(|n| {
+                            if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {
+                                normalize3(mat3_mul_vec3(nrm_mat, n))
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            }
+                        })
+                        .collect();
+                    if collected.len() == world_positions.len() {
+                        collected
+                    } else {
+                        compute_smooth_normals(&world_positions, &tri_local_indices)
+                    }
                 }
+                None => compute_smooth_normals(&world_positions, &tri_local_indices),
             }
-            None => compute_smooth_normals(&world_positions, &tri_local_indices),
+        } else {
+            compute_smooth_normals(&world_positions, &tri_local_indices)
         };
 
-        let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
-            Some(uv_iter) => {
-                let collected: Vec<[f32; 2]> = uv_iter
-                    .into_f32()
-                    .map(|uv| {
-                        [
-                            if uv[0].is_finite() { uv[0] } else { 0.0 },
-                            if uv[1].is_finite() { uv[1] } else { 0.0 },
-                        ]
-                    })
-                    .collect();
-                if collected.len() == world_positions.len() {
-                    collected
-                } else {
-                    vec![[0.0, 0.0]; world_positions.len()]
+        let uvs: Vec<[f32; 2]> = if uv_acc
+            .as_ref()
+            .is_some_and(|a| a.count() == world_positions.len())
+        {
+            match reader.read_tex_coords(0) {
+                Some(uv_iter) => {
+                    let collected: Vec<[f32; 2]> = uv_iter
+                        .into_f32()
+                        .map(|uv| {
+                            [
+                                if uv[0].is_finite() { uv[0] } else { 0.0 },
+                                if uv[1].is_finite() { uv[1] } else { 0.0 },
+                            ]
+                        })
+                        .collect();
+                    if collected.len() == world_positions.len() {
+                        collected
+                    } else {
+                        vec![[0.0, 0.0]; world_positions.len()]
+                    }
                 }
+                None => vec![[0.0, 0.0]; world_positions.len()],
             }
-            None => vec![[0.0, 0.0]; world_positions.len()],
+        } else {
+            vec![[0.0, 0.0]; world_positions.len()]
         };
 
-        let colors: Vec<[f32; 4]> = match reader.read_colors(0) {
-            Some(col_iter) => {
-                let collected: Vec<[f32; 4]> = col_iter
-                    .into_rgba_f32()
-                    .map(|c| {
-                        [
-                            if c[0].is_finite() {
-                                c[0].clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            },
-                            if c[1].is_finite() {
-                                c[1].clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            },
-                            if c[2].is_finite() {
-                                c[2].clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            },
-                            if c[3].is_finite() {
-                                c[3].clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            },
-                        ]
-                    })
-                    .collect();
-                if collected.len() == world_positions.len() {
-                    collected
-                } else {
-                    vec![[1.0, 1.0, 1.0, 1.0]; world_positions.len()]
+        let colors: Vec<[f32; 4]> = if col_acc
+            .as_ref()
+            .is_some_and(|a| a.count() == world_positions.len())
+        {
+            match reader.read_colors(0) {
+                Some(col_iter) => {
+                    let collected: Vec<[f32; 4]> = col_iter
+                        .into_rgba_f32()
+                        .map(|c| {
+                            [
+                                if c[0].is_finite() {
+                                    c[0].clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                },
+                                if c[1].is_finite() {
+                                    c[1].clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                },
+                                if c[2].is_finite() {
+                                    c[2].clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                },
+                                if c[3].is_finite() {
+                                    c[3].clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                },
+                            ]
+                        })
+                        .collect();
+                    if collected.len() == world_positions.len() {
+                        collected
+                    } else {
+                        vec![[1.0, 1.0, 1.0, 1.0]; world_positions.len()]
+                    }
                 }
+                None => vec![[1.0, 1.0, 1.0, 1.0]; world_positions.len()],
             }
-            None => vec![[1.0, 1.0, 1.0, 1.0]; world_positions.len()],
+        } else {
+            vec![[1.0, 1.0, 1.0, 1.0]; world_positions.len()]
         };
 
         let base_vertex = (out_vertices.len() / GLB_VERTEX_FLOATS) as u32;
@@ -773,13 +859,18 @@ fn extract_mesh_at_transform(
             gltf::material::AlphaMode::Blend => GlbAlphaMode::Blend,
         };
 
+        let unlit = mat
+            .index()
+            .and_then(|idx| material_unlit_flags.get(idx).copied())
+            .unwrap_or(false);
+
         out_primitives.push(GlbPrimitiveDraw3d {
             first_index,
             index_count: added_indices as i32,
             base_color_factor,
             base_color_texture,
             alpha_mode,
-            unlit: false,
+            unlit,
         });
     }
 
@@ -808,8 +899,10 @@ fn traverse_node_hierarchy(
     node: &gltf::Node<'_>,
     parent_mat: [f32; 16],
     depth: usize,
+    remaining_visits: &mut usize,
     ancestors: &mut Vec<usize>,
     buffers: &[Option<Vec<u8>>],
+    material_unlit_flags: &[bool],
     tex_cache: &mut HashMap<usize, Option<usize>>,
     textures: &mut Vec<DecodedGlbTexture>,
     total_tex_bytes: &mut usize,
@@ -817,6 +910,13 @@ fn traverse_node_hierarchy(
     out_indices: &mut Vec<u32>,
     out_primitives: &mut Vec<GlbPrimitiveDraw3d>,
 ) -> Result<(), GlbLoadError> {
+    if *remaining_visits == 0 {
+        return Err(GlbLoadError::MalformedBinary(format!(
+            "scene node traversal exceeded safety budget ({MAX_GLB_NODE_VISITS} node visits)"
+        )));
+    }
+    *remaining_visits -= 1;
+
     if depth > 64 {
         return Err(GlbLoadError::MalformedBinary(
             "scene node hierarchy exceeds maximum depth (64)".to_string(),
@@ -836,6 +936,7 @@ fn traverse_node_hierarchy(
             &mesh,
             world_mat,
             buffers,
+            material_unlit_flags,
             tex_cache,
             textures,
             total_tex_bytes,
@@ -851,8 +952,10 @@ fn traverse_node_hierarchy(
             &child,
             world_mat,
             depth + 1,
+            remaining_visits,
             ancestors,
             buffers,
+            material_unlit_flags,
             tex_cache,
             textures,
             total_tex_bytes,
@@ -901,44 +1004,88 @@ pub fn load_rigid_glb_for_slot(
     let glb_header = gltf::Glb::from_slice(glb_slice)
         .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
 
-    let json_val: serde_json::Value = serde_json::from_slice(&glb_header.json)
+    let mut json_val: serde_json::Value = serde_json::from_slice(&glb_header.json)
         .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
+    let mut strip_validated_unlit_req = false;
     if let Some(req_arr) = json_val
         .get("extensionsRequired")
         .and_then(serde_json::Value::as_array)
     {
         for ext_val in req_arr {
-            if let Some(ext) = ext_val.as_str() {
-                if is_unsupported_required_extension(ext)
-                    || (!ext.eq_ignore_ascii_case("KHR_materials_unlit")
-                        && !ext.eq_ignore_ascii_case("KHR_texture_transform"))
-                {
-                    return Err(GlbLoadError::UnsupportedRequiredExtension(ext.to_string()));
-                }
+            let Some(ext) = ext_val.as_str() else {
+                return Err(GlbLoadError::MalformedBinary(
+                    "non-string entry in extensionsRequired".to_string(),
+                ));
+            };
+            if !is_supported_required_extension(ext) {
+                return Err(GlbLoadError::UnsupportedRequiredExtension(ext.to_string()));
             }
+            strip_validated_unlit_req = true;
         }
     }
 
-    let parsed = gltf::Gltf::from_slice(glb_slice)
-        .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
+    let material_unlit_flags: Vec<bool> = json_val
+        .get("materials")
+        .and_then(serde_json::Value::as_array)
+        .map(|mats| {
+            mats.iter()
+                .map(|m| {
+                    m.get("extensions")
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|exts| {
+                            exts.keys()
+                                .any(|k| k.eq_ignore_ascii_case("KHR_materials_unlit"))
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-    for ext in parsed.extensions_required() {
-        if is_unsupported_required_extension(ext) {
+    let (document, mut blob) = if strip_validated_unlit_req {
+        if let Some(obj) = json_val.as_object_mut() {
+            obj.remove("extensionsRequired");
+        }
+        let root: gltf::json::Root = serde_json::from_value(json_val)
+            .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
+        let doc = gltf::Document::from_json(root)
+            .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
+        (doc, glb_header.bin.map(std::borrow::Cow::into_owned))
+    } else {
+        let parsed = gltf::Gltf::from_slice(glb_slice)
+            .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
+        (parsed.document, parsed.blob)
+    };
+
+    for ext in document.extensions_required() {
+        if !is_supported_required_extension(ext) {
             return Err(GlbLoadError::UnsupportedRequiredExtension(ext.to_string()));
         }
     }
 
-    let mut buffers: Vec<Option<Vec<u8>>> = Vec::with_capacity(parsed.buffers().len());
-    for buf in parsed.buffers() {
+    let mut buffers: Vec<Option<Vec<u8>>> = Vec::with_capacity(document.buffers().len());
+    let mut remaining_uri_bytes = MAX_GLB_PAYLOAD_BYTES;
+    for buf in document.buffers() {
         let resolved = match buf.source() {
-            gltf::buffer::Source::Bin => parsed.blob.clone(),
+            gltf::buffer::Source::Bin => {
+                if buf.index() != 0 {
+                    return Err(GlbLoadError::MalformedBinary(format!(
+                        "glTF buffer {} illegally references GLB BIN chunk (only buffer 0 may use BIN)",
+                        buf.index()
+                    )));
+                }
+                blob.take()
+            }
             gltf::buffer::Source::Uri(uri) => {
                 let trimmed = uri.trim();
                 if trimmed
                     .get(..5)
                     .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
                 {
-                    decode_base64_bounded(trimmed, MAX_GLB_PAYLOAD_BYTES).ok()
+                    decode_base64_bounded(trimmed, remaining_uri_bytes)
+                        .ok()
+                        .inspect(|decoded| {
+                            remaining_uri_bytes = remaining_uri_bytes.saturating_sub(decoded.len());
+                        })
                 } else {
                     None
                 }
@@ -954,15 +1101,21 @@ pub fn load_rigid_glb_for_slot(
     let mut tex_cache: HashMap<usize, Option<usize>> = HashMap::new();
     let mut total_tex_bytes = 0_usize;
     let mut ancestors = Vec::with_capacity(16);
+    let mut remaining_visits = MAX_GLB_NODE_VISITS;
 
-    if let Some(scene) = parsed.default_scene().or_else(|| parsed.scenes().next()) {
+    if let Some(scene) = document
+        .default_scene()
+        .or_else(|| document.scenes().next())
+    {
         for root_node in scene.nodes() {
             traverse_node_hierarchy(
                 &root_node,
                 mat4_identity(),
                 0,
+                &mut remaining_visits,
                 &mut ancestors,
                 &buffers,
+                &material_unlit_flags,
                 &mut tex_cache,
                 &mut textures,
                 &mut total_tex_bytes,
@@ -971,23 +1124,25 @@ pub fn load_rigid_glb_for_slot(
                 &mut primitives,
             )?;
         }
-    } else if parsed.nodes().len() > 0 {
-        let mut is_child = vec![false; parsed.nodes().len()];
-        for n in parsed.nodes() {
+    } else if document.nodes().len() > 0 {
+        let mut is_child = vec![false; document.nodes().len()];
+        for n in document.nodes() {
             for c in n.children() {
                 if let Some(flag) = is_child.get_mut(c.index()) {
                     *flag = true;
                 }
             }
         }
-        for n in parsed.nodes() {
+        for n in document.nodes() {
             if !is_child.get(n.index()).copied().unwrap_or(false) {
                 traverse_node_hierarchy(
                     &n,
                     mat4_identity(),
                     0,
+                    &mut remaining_visits,
                     &mut ancestors,
                     &buffers,
+                    &material_unlit_flags,
                     &mut tex_cache,
                     &mut textures,
                     &mut total_tex_bytes,
@@ -998,11 +1153,12 @@ pub fn load_rigid_glb_for_slot(
             }
         }
     } else {
-        for mesh in parsed.meshes() {
+        for mesh in document.meshes() {
             extract_mesh_at_transform(
                 &mesh,
                 mat4_identity(),
                 &buffers,
+                &material_unlit_flags,
                 &mut tex_cache,
                 &mut textures,
                 &mut total_tex_bytes,
@@ -1491,6 +1647,256 @@ mod tests {
         assert!(matches!(
             load_rigid_glb_for_slot(&empty_glb, WardrobeSlot::Neck),
             Err(GlbLoadError::EmptyMesh)
+        ));
+    }
+
+    #[test]
+    fn rejects_viewless_accessor_bombs_diamond_dag_multi_bin_and_png_bombs_and_supports_unlit() {
+        // Real glTF 2.0 viewless sparse-accessor OOM bomb:
+        // Only 52 bytes of BIN data (3 valid triangle vertices + 1 sparse u8 index + 1 sparse VEC3/SCALAR value),
+        // yet `accessor.bufferView` is omitted and `accessor.count = 100_000_000` (passes 100% of glTF 2.0
+        // schema & `sparse` byte-bounds validation, and would yield 100M elements on `.collect()`)!
+        let mut tri_and_sparse_bin = Vec::with_capacity(52);
+        for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            tri_and_sparse_bin.extend_from_slice(&f.to_le_bytes()); // 0..36: 3 valid VEC3 positions
+        }
+        tri_and_sparse_bin.extend_from_slice(&[0_u8, 0, 0, 0]); // 36..40: 1 sparse index (u8 = 0, padded)
+        for f in [0.0_f32, 0.0, 1.0] {
+            tri_and_sparse_bin.extend_from_slice(&f.to_le_bytes()); // 40..52: 1 sparse VEC3 / u32 value
+        }
+
+        let sparse_vec3 = json!({
+            "count": 1,
+            "indices": { "bufferView": 1, "componentType": 5121 },
+            "values": { "bufferView": 2 }
+        });
+        let sparse_u32 = json!({
+            "count": 1,
+            "indices": { "bufferView": 1, "componentType": 5121 },
+            "values": { "bufferView": 3 }
+        });
+        let bomb_views = json!([
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": 4 },
+            { "buffer": 0, "byteOffset": 40, "byteLength": 12 },
+            { "buffer": 0, "byteOffset": 40, "byteLength": 4 }
+        ]);
+
+        // 1a. Huge viewless sparse POSITION accessor (`count = 100_000_000`) fails BEFORE `.collect()`
+        let viewless_pos_doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 0 } }]
+            }],
+            "buffers": [{ "byteLength": tri_and_sparse_bin.len() }],
+            "bufferViews": bomb_views,
+            "accessors": [{
+                "componentType": 5126,
+                "count": 100_000_000,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 1.0],
+                "sparse": sparse_vec3
+            }]
+        });
+        let viewless_pos_glb = pack_glb_chunks(&viewless_pos_doc, &tri_and_sparse_bin);
+        let res_pos = load_rigid_glb_for_slot(&viewless_pos_glb, WardrobeSlot::HeadTop);
+        assert!(
+            matches!(res_pos, Err(GlbLoadError::VertexBudgetExceeded { .. })),
+            "expected VertexBudgetExceeded on viewless POSITION bomb, got {res_pos:?}"
+        );
+
+        // 1b. Small valid POSITION accessor + huge viewless sparse indices accessor (`count = 100_000_000`) fails BEFORE `.collect()`
+        let viewless_idx_doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }],
+            "buffers": [{ "byteLength": tri_and_sparse_bin.len() }],
+            "bufferViews": bomb_views,
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
+                { "componentType": 5125, "count": 100_000_000, "type": "SCALAR", "sparse": sparse_u32 }
+            ]
+        });
+        let viewless_idx_glb = pack_glb_chunks(&viewless_idx_doc, &tri_and_sparse_bin);
+        let res_idx = load_rigid_glb_for_slot(&viewless_idx_glb, WardrobeSlot::HeadTop);
+        assert!(
+            matches!(res_idx, Err(GlbLoadError::VertexBudgetExceeded { .. })),
+            "expected VertexBudgetExceeded on viewless indices bomb, got {res_idx:?}"
+        );
+
+        // 1c. `TriangleStrip` expansion (`600_000` strip indices -> `1_799_994 > MAX_GLB_INDICES`) fails BEFORE `.collect()`
+        let strip_bomb_doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1,
+                    "mode": 5
+                }]
+            }],
+            "buffers": [{ "byteLength": tri_and_sparse_bin.len() }],
+            "bufferViews": bomb_views,
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
+                { "componentType": 5125, "count": 600_000, "type": "SCALAR", "sparse": sparse_u32 }
+            ]
+        });
+        let strip_bomb_glb = pack_glb_chunks(&strip_bomb_doc, &tri_and_sparse_bin);
+        let res_strip = load_rigid_glb_for_slot(&strip_bomb_glb, WardrobeSlot::Face);
+        assert!(
+            matches!(res_strip, Err(GlbLoadError::VertexBudgetExceeded { .. })),
+            "expected VertexBudgetExceeded on TriangleStrip expansion bomb, got {res_strip:?}"
+        );
+
+        // 1d. Huge viewless sparse NORMAL attribute accessor (`count = 100_000_000`) fails BEFORE `.collect()`
+        let viewless_nrm_doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1 }
+                }]
+            }],
+            "buffers": [{ "byteLength": tri_and_sparse_bin.len() }],
+            "bufferViews": bomb_views,
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
+                { "componentType": 5126, "count": 100_000_000, "type": "VEC3", "sparse": sparse_vec3 }
+            ]
+        });
+        let viewless_nrm_glb = pack_glb_chunks(&viewless_nrm_doc, &tri_and_sparse_bin);
+        let res_nrm = load_rigid_glb_for_slot(&viewless_nrm_glb, WardrobeSlot::Neck);
+        assert!(
+            matches!(res_nrm, Err(GlbLoadError::VertexBudgetExceeded { .. })),
+            "expected VertexBudgetExceeded on viewless NORMAL bomb, got {res_nrm:?}"
+        );
+        let tri_bin: &[u8] = &tri_and_sparse_bin[..36];
+
+        // 2. 32-level Diamond DAG (`node[i].children = [i+1, i+1]`, 2^32 = 4.29 billion leaf paths!)
+        //    fails immediately once `MAX_GLB_NODE_VISITS` (4096) is reached without hanging CPU!
+        let mut dag_nodes = Vec::with_capacity(33);
+        for i in 0..32_usize {
+            dag_nodes.push(json!({ "children": [i + 1, i + 1] }));
+        }
+        dag_nodes.push(json!({ "name": "Leaf" }));
+        let dag_doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": dag_nodes
+        });
+        let dag_glb = pack_glb_chunks(&dag_doc, &[]);
+        assert!(matches!(
+            load_rigid_glb_for_slot(&dag_glb, WardrobeSlot::HeadTop),
+            Err(GlbLoadError::MalformedBinary(_))
+        ));
+
+        // 3. Repeated `Source::Bin` on non-zero buffer index (`buffers[1]` without `uri`) fails cleanly
+        let multi_bin_doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 0 } }]
+            }],
+            "buffers": [{ "byteLength": 36 }, { "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] }
+            ]
+        });
+        let multi_bin_glb = pack_glb_chunks(&multi_bin_doc, tri_bin);
+        assert!(matches!(
+            load_rigid_glb_for_slot(&multi_bin_glb, WardrobeSlot::HeadTop),
+            Err(GlbLoadError::MalformedBinary(_))
+        ));
+
+        // 4. Crafted PNG IHDR header claiming `65535 x 65535` pixels (~16 GiB RGBA) is rejected at header read
+        let mut fake_png_bomb = Vec::new();
+        fake_png_bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png_bomb.extend_from_slice(&13_u32.to_be_bytes());
+        fake_png_bomb.extend_from_slice(b"IHDR");
+        fake_png_bomb.extend_from_slice(&65535_u32.to_be_bytes()); // width > MAX_GLB_TEXTURE_DIM
+        fake_png_bomb.extend_from_slice(&65535_u32.to_be_bytes()); // height > MAX_GLB_TEXTURE_DIM
+        fake_png_bomb.extend_from_slice(&[8, 6, 0, 0, 0]);
+        fake_png_bomb.extend_from_slice(&0_u32.to_be_bytes()); // CRC (ignored by header dimension probe or fails cleanly)
+
+        let mut bomb_bin = tri_bin.to_vec();
+        let png_off = bomb_bin.len();
+        bomb_bin.extend_from_slice(&fake_png_bomb);
+
+        // 5. Also verify `KHR_materials_unlit` sets `prim.unlit = true`, while `extensionsRequired: ["KHR_texture_transform"]` is rejected!
+        let unlit_doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_materials_unlit"],
+            "extensionsRequired": ["KHR_materials_unlit"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "material": 0
+                }]
+            }],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.4, 0.8, 1.0, 1.0],
+                    "baseColorTexture": { "index": 0 }
+                },
+                "extensions": { "KHR_materials_unlit": {} }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "bufferView": 1, "mimeType": "image/png" }],
+            "buffers": [{ "byteLength": bomb_bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": png_off, "byteLength": fake_png_bomb.len() }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] }
+            ]
+        });
+        let unlit_glb = pack_glb_chunks(&unlit_doc, &bomb_bin);
+        let loaded_unlit =
+            load_rigid_glb_for_slot(&unlit_glb, WardrobeSlot::HeadTop).expect("load unlit .glb");
+        assert!(
+            loaded_unlit.textures.is_empty(),
+            "oversized PNG dimension bomb must be rejected without decoding"
+        );
+        assert_eq!(loaded_unlit.primitives.len(), 1);
+        assert!(
+            loaded_unlit.primitives[0].unlit,
+            "KHR_materials_unlit must set prim.unlit = true"
+        );
+
+        let tex_xf_req_doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_texture_transform"],
+            "extensionsRequired": ["KHR_texture_transform"],
+            "scenes": [{ "nodes": [] }]
+        });
+        let tex_xf_req_glb = pack_glb_chunks(&tex_xf_req_doc, &[]);
+        assert!(matches!(
+            load_rigid_glb_for_slot(&tex_xf_req_glb, WardrobeSlot::Face),
+            Err(GlbLoadError::UnsupportedRequiredExtension(ext)) if ext == "KHR_texture_transform"
         ));
     }
 }
