@@ -400,7 +400,8 @@ pub fn render_panel(model: &PanelModel) -> Element<'_, PanelMessage> {
             }),
     )
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .style(move |theme, status| panel_scrollable_style(pal, theme, status));
 
     let root = column![
         container(header).width(Length::Fill).padding(Padding {
@@ -2728,22 +2729,90 @@ fn card_box<'a>(pal: UiPalette, content: Element<'a, PanelMessage>) -> Element<'
     container(content)
         .width(Length::Fill)
         .padding(11)
-        .style(move |_theme| container::Style {
-            background: Some(Background::Color(pal.bg_card)),
-            text_color: Some(pal.text_primary),
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
-                offset: iced::Vector::new(0.0, 2.0),
-                blur_radius: 6.0,
-            },
-            ..container::Style::default()
-        })
+        .style(move |_theme| card_box_style(pal))
         .into()
+}
+
+/// Bordered card container style with zero drop shadow.
+///
+/// Upstream `iced_tiny_skia 0.14.1` (`Engine::draw_quad`) computes `rounded_box_sdf` per
+/// physical pixel across the entire quad on CPU and blits the shadow pixmap with
+/// `clip_mask = None` (ignoring `damage_bounds`), which both stalls HiDPI partial-damage
+/// repaints and stacks an unclipped dark mask over cards outside `damage_bounds`.
+fn card_box_style(pal: UiPalette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(pal.bg_card)),
+        text_color: Some(pal.text_primary),
+        border: Border {
+            color: pal.border_subtle,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..container::Style::default()
+    }
+}
+
+/// Scrollable style matching [`UiPalette`] with `container` and `auto_scroll` shadows
+/// forced to [`Shadow::default`] so no widget in `kurocat-panel` ever triggers
+/// `iced_tiny_skia`'s unclipped partial-damage shadow blit.
+fn panel_scrollable_style(
+    pal: UiPalette,
+    theme: &Theme,
+    status: scrollable::Status,
+) -> scrollable::Style {
+    let mut style = scrollable::default(theme, status);
+    let rail_bg = Some(Background::Color(pal.bg_elevated));
+    let idle_scroller_bg = Background::Color(pal.border_strong);
+
+    style.vertical_rail.background = rail_bg;
+    style.horizontal_rail.background = rail_bg;
+
+    match status {
+        scrollable::Status::Active { .. } => {
+            style.vertical_rail.scroller.background = idle_scroller_bg;
+            style.horizontal_rail.scroller.background = idle_scroller_bg;
+        }
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered,
+            is_vertical_scrollbar_hovered,
+            ..
+        } => {
+            style.vertical_rail.scroller.background = if is_vertical_scrollbar_hovered {
+                Background::Color(pal.accent_bg_hover)
+            } else {
+                idle_scroller_bg
+            };
+            style.horizontal_rail.scroller.background = if is_horizontal_scrollbar_hovered {
+                Background::Color(pal.accent_bg_hover)
+            } else {
+                idle_scroller_bg
+            };
+        }
+        scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged,
+            is_vertical_scrollbar_dragged,
+            ..
+        } => {
+            style.vertical_rail.scroller.background = if is_vertical_scrollbar_dragged {
+                Background::Color(pal.accent_bg)
+            } else {
+                idle_scroller_bg
+            };
+            style.horizontal_rail.scroller.background = if is_horizontal_scrollbar_dragged {
+                Background::Color(pal.accent_bg)
+            } else {
+                idle_scroller_bg
+            };
+        }
+    }
+
+    style.auto_scroll.background = Background::Color(pal.bg_elevated);
+    style.auto_scroll.border.color = pal.border_strong;
+    style.auto_scroll.icon = pal.text_primary;
+    style.auto_scroll.shadow = Shadow::default();
+    style.container.shadow = Shadow::default();
+    style
 }
 
 fn tinted_banner_style(bg: Color, border_color: Color) -> container::Style {
@@ -2857,6 +2926,8 @@ fn pin_button_style(pal: UiPalette, pinned: bool, status: button::Status) -> but
 
 #[cfg(test)]
 mod tests {
+    use kurocat_core::ipc::DaemonSnapshot;
+
     use super::*;
 
     #[test]
@@ -2865,5 +2936,104 @@ mod tests {
         assert_eq!(format_niri_app_count_badge(1), "1 项 · 1 app");
         assert_eq!(format_niri_app_count_badge(2), "2 项 · 2 apps");
         assert_eq!(format_niri_app_count_badge(5), "5 项 · 5 apps");
+    }
+
+    #[test]
+    fn card_and_scrollable_styles_never_emit_nonzero_shadow_and_all_tabs_render() {
+        let scrollable_statuses = [
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: true,
+                is_vertical_scrollbar_disabled: true,
+            },
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: false,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: true,
+                is_vertical_scrollbar_hovered: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged: false,
+                is_vertical_scrollbar_dragged: false,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged: true,
+                is_vertical_scrollbar_dragged: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        ];
+        let button_statuses = [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ];
+
+        for (mode, theme) in [
+            (PanelThemeMode::Dark, Theme::Dark),
+            (PanelThemeMode::Light, Theme::Light),
+        ] {
+            let pal = UiPalette::for_mode(mode);
+
+            let card_style = card_box_style(pal);
+            assert_eq!(card_style.shadow.color.a, 0.0);
+            assert_eq!(card_style.border.width, 1.0);
+            assert_eq!(card_style.border.color, pal.border_subtle);
+            assert_eq!(card_style.border.radius, 12.0.into());
+
+            assert_eq!(
+                tinted_banner_style(pal.info_bg, pal.info_border)
+                    .shadow
+                    .color
+                    .a,
+                0.0
+            );
+
+            for status in scrollable_statuses {
+                let scroll_style = panel_scrollable_style(pal, &theme, status);
+                assert_eq!(scroll_style.container.shadow.color.a, 0.0);
+                assert_eq!(scroll_style.auto_scroll.shadow.color.a, 0.0);
+            }
+
+            for status in button_statuses {
+                assert_eq!(primary_button_style(pal, status).shadow.color.a, 0.0);
+                assert_eq!(secondary_button_style(pal, status).shadow.color.a, 0.0);
+                assert_eq!(danger_button_style(pal, status).shadow.color.a, 0.0);
+                assert_eq!(pill_button_style(pal, false, status).shadow.color.a, 0.0);
+                assert_eq!(pill_button_style(pal, true, status).shadow.color.a, 0.0);
+                assert_eq!(tab_button_style(pal, false, status).shadow.color.a, 0.0);
+                assert_eq!(tab_button_style(pal, true, status).shadow.color.a, 0.0);
+                assert_eq!(pin_button_style(pal, false, status).shadow.color.a, 0.0);
+                assert_eq!(pin_button_style(pal, true, status).shadow.color.a, 0.0);
+            }
+
+            let mut model = PanelModel::from_snapshot(DaemonSnapshot::default())
+                .with_runtime_launch_defaults(mode);
+            for tab in [PanelTab::Settings, PanelTab::Wardrobe, PanelTab::Visit] {
+                let _ = model.update(PanelMessage::SelectTab(tab));
+                drop(render_panel(&model));
+                let _ = model.update(PanelMessage::WindowResized {
+                    width: 320.0,
+                    height: 520.0,
+                });
+                drop(render_panel(&model));
+                let _ = model.update(PanelMessage::WindowResized {
+                    width: 460.0,
+                    height: 620.0,
+                });
+            }
+        }
     }
 }
