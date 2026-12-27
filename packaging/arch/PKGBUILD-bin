@@ -2,9 +2,9 @@
 
 _pkgname=kurocat-wayland
 pkgname=kurocat-wayland-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Pure-Rust Wayland-native desktop typing companion — prebuilt binary (100% official KuroCat Visit & Drop-In Profile compatible)"
+pkgdesc="Pure-Rust Wayland-native 2D/3D desktop typing companion — prebuilt binary (100% official KuroCat Visit & Drop-In Profile compatible)"
 arch=('x86_64')
 url="https://github.com/CatZera/kurocat-wayland"
 license=('MIT')
@@ -21,11 +21,14 @@ depends=(
 optdepends=(
   'acl: Per-device read ACL grants on /dev/input/event* for global evdev input without re-login'
   'fcitx5: Native Wayland zwp_text_input_v3 CJK IME for inline and panel chat'
+  'libglvnd: libEGL.so.1 runtime loader for optional 3D EGL renderer mode'
+  'mesa: OpenGL ES 3.0 GPU driver for optional 3D EGL renderer mode (dynamically loaded via dlopen)'
   'pipewire-alsa: Route procedural audio cues through PipeWire'
 )
 options=('!strip' '!debug')
 source=("${_pkgname}-v${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/${_pkgname}-v${pkgver}-x86_64-linux.tar.gz")
-sha256sums=('b34d49ee2789f1c52b1015360624403651b7708f9715fed1017904bfb1316889')
+# Human-gated release step: replace 'SKIP' with the real release archive SHA-256 from `dist/SHA256SUMS` once tag `v0.2.0` is published on GitHub.
+sha256sums=('SKIP')
 
 package() {
   install -Dm755 "${srcdir}/bin/kurocat-wayland" \

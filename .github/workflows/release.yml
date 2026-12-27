@@ -39,15 +39,15 @@ jobs:
       - name: Build optimized stripped release binary
         run: cargo build --release --locked --bin kurocat-wayland
 
-      - name: Verify zero GTK / WebKit runtime dependencies
+      - name: Verify zero GTK/WebKit and zero hard-linked EGL/GLES/Wayland runtime dependencies
         run: |
           BIN="target/release/kurocat-wayland"
           test -x "${BIN}"
           "${BIN}" --version
           DYN_DEPS="$(readelf -d "${BIN}")"
           echo "${DYN_DEPS}"
-          if echo "${DYN_DEPS}" | grep -Eqi 'libgtk|libgdk|libwebkit|javascriptcoregtk|libayatana'; then
-            echo "::error::Forbidden GTK/WebKit/AppIndicator runtime dependency detected in ${BIN}"
+          if echo "${DYN_DEPS}" | grep -Eqi 'libgtk|libgdk|libwebkit|javascriptcoregtk|libayatana|libEGL|libwayland-egl|libGLESv2|libwayland-client'; then
+            echo "::error::Forbidden GTK/WebKit/AppIndicator or hard-linked EGL/GLES/Wayland DT_NEEDED dependency detected in ${BIN}"
             exit 1
           fi
 

@@ -1,9 +1,9 @@
 # Maintainer: CatZera <https://github.com/CatZera>
 
 pkgname=kurocat-wayland
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Pure-Rust Wayland-native desktop typing companion (100% official KuroCat Visit & Drop-In Profile compatible)"
+pkgdesc="Pure-Rust Wayland-native 2D/3D desktop typing companion (100% official KuroCat Visit & Drop-In Profile compatible)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/CatZera/kurocat-wayland"
 license=('MIT')
@@ -20,6 +20,8 @@ depends=(
 optdepends=(
   'acl: Per-device read ACL grants on /dev/input/event* for global evdev input without re-login'
   'fcitx5: Native Wayland zwp_text_input_v3 CJK IME for inline and panel chat'
+  'libglvnd: libEGL.so.1 runtime loader for optional 3D EGL renderer mode'
+  'mesa: OpenGL ES 3.0 GPU driver for optional 3D EGL renderer mode (dynamically loaded via dlopen)'
   'pipewire-alsa: Route procedural audio cues through PipeWire'
 )
 makedepends=(
@@ -28,7 +30,8 @@ makedepends=(
 )
 options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('aa7355e121d0400a4f94abe106c6b1d146712bcef23f912218d785084a9dbf1f')
+# Human-gated release step: replace 'SKIP' with the real v0.2.0 tag tarball SHA-256 (e.g. via `updpkgsums`) once tag `v0.2.0` is cut on GitHub.
+sha256sums=('SKIP')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"

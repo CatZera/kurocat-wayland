@@ -37,6 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            binutils \
             libwayland-dev \
             libxkbcommon-dev \
             libasound2-dev \
@@ -51,10 +52,35 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
-      - name: Run Clippy lints
+      - name: Run Clippy lints (default renderer-3d)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
+      - name: Run workspace tests (default renderer-3d)
         run: cargo test --workspace
+
+      - name: Verify default binary ELF DT_NEEDED contract (ADR 0001 & ADR 0010)
+        run: |
+          cargo build --locked --bin kurocat-wayland
+          BIN="target/debug/kurocat-wayland"
+          test -x "${BIN}"
+          "${BIN}" --version
+          DYN_DEPS="$(readelf -d "${BIN}")"
+          echo "${DYN_DEPS}"
+          if echo "${DYN_DEPS}" | grep -Eqi 'libgtk|libgdk|libwebkit|javascriptcoregtk|libayatana|libEGL|libwayland-egl|libGLESv2|libwayland-client'; then
+            echo "::error::Forbidden GTK/WebKit or hard-linked EGL/GLES/Wayland DT_NEEDED dependency detected in ${BIN}"
+            exit 1
+          fi
+
+      - name: Run Clippy lints (pure 2D --no-default-features)
+        run: cargo clippy -p kurocat-render -p kurocat-wayland -p kurocat-app --no-default-features --all-targets -- -D warnings
+
+      - name: Run pure-2D (--no-default-features) tests & dependency tree gate
+        run: |
+          cargo test -p kurocat-render -p kurocat-wayland -p kurocat-app --no-default-features
+          TREE_2D="$(cargo tree -p kurocat-app --no-default-features)"
+          if echo "${TREE_2D}" | grep -Eqi '\b(glow|gltf)\b'; then
+            echo "::error::Pure-2D (--no-default-features) dependency tree must not pull glow or gltf"
+            exit 1
+          fi
