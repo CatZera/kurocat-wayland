@@ -10,14 +10,18 @@ repository.workspace = true
 name = "kurocat-wayland"
 path = "src/main.rs"
 
+[features]
+default = ["renderer-3d"]
+renderer-3d = ["kurocat-render/renderer-3d", "kurocat-wayland/renderer-3d"]
+
 [dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 kurocat-core.workspace = true
 kurocat-input.workspace = true
 kurocat-panel.workspace = true
-kurocat-render.workspace = true
+kurocat-render = { path = "../kurocat-render", default-features = false }
 kurocat-visit.workspace = true
-kurocat-wayland.workspace = true
+kurocat-wayland = { path = "../kurocat-wayland", default-features = false }
 libc = "0.2"
 rodio = { version = "0.23", default-features = false, features = ["playback"] }
 serde.workspace = true

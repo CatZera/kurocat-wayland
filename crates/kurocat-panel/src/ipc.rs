@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand};
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
-    normalize_scale, normalize_sound_volume, ProfileSettings,
+    normalize_scale, normalize_sound_volume, ProfileSettings, RenderMode,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -281,6 +281,13 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
             snapshot
                 .settings
                 .set_keyboard_orientation_mode(*orientation);
+        }
+        PanelToDaemon::Command(PanelCommand::SetRenderMode { mode }) => {
+            snapshot.settings.set_render_mode_enum(*mode);
+            snapshot.active_render_mode = *mode;
+            if *mode == RenderMode::TwoD {
+                snapshot.render_fallback_notice = None;
+            }
         }
         PanelToDaemon::Command(PanelCommand::SetTailKeyMode { mode }) => {
             snapshot.settings.set_tail_key_mode(*mode);

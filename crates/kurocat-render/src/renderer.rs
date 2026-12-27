@@ -719,6 +719,21 @@ impl PresentError {
     {
         Self(Box::new(err))
     }
+
+    /// Construct a [`PresentError`] from a diagnostic message string.
+    pub fn message(msg: impl Into<String>) -> Self {
+        Self(msg.into().into())
+    }
+}
+
+/// Raw Wayland C handles passed to [`SurfacePresenter::present_wayland_egl`] so the 3D
+/// `PetRenderer` can bind `wl_egl_window` + `EGLSurface` and execute `eglSwapBuffers` as the
+/// single atomic surface commit (ADR 0007, ADR 0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaylandEglHandles {
+    pub surface_id: PresentSurfaceId,
+    pub wl_display: *mut core::ffi::c_void,
+    pub wl_surface: *mut core::ffi::c_void,
 }
 
 /// Surface-side presentation adapter owned by `WaylandShell` (or a headless test harness) per ADR 0007.
@@ -736,6 +751,19 @@ pub trait SurfacePresenter {
         physical_h: u32,
         fill_argb_le: &mut dyn FnMut(&mut [u8]),
     ) -> Result<(), PresentError>;
+
+    /// Present a 3D frame directly onto the underlying Wayland `wl_surface` via `wayland-egl`
+    /// and `eglSwapBuffers` (performing the single atomic surface commit inside `eglSwapBuffers`).
+    fn present_wayland_egl(
+        &mut self,
+        _physical_w: u32,
+        _physical_h: u32,
+        _present_egl: &mut dyn FnMut(WaylandEglHandles) -> Result<(), PresentError>,
+    ) -> Result<(), PresentError> {
+        Err(PresentError::message(
+            "Wayland EGL presentation is unavailable on this surface presenter",
+        ))
+    }
 }
 
 /// Presentation-capable rendering boundary (ADR 0007) decoupling CPU **Analytic Hit-Mask**

@@ -2,14 +2,19 @@
 //! and CPU `Analytic Hit-Mask` generation (ADR 0007).
 
 pub mod cat_draw;
+#[cfg(feature = "renderer-3d")]
+pub mod egl3d;
 pub mod hit_mask;
 pub mod renderer;
+pub mod runtime;
 pub mod skia2d;
 pub mod text;
 
 pub use cat_draw::{
     DesignRect, CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH, TYPING_BADGE_DESIGN_RECT,
 };
+#[cfg(feature = "renderer-3d")]
+pub use egl3d::{DynamicEglLibs, Egl3dRenderer, EglError};
 pub use hit_mask::{
     compute_analytic_hit_mask, compute_analytic_hit_mask_tiled, DEFAULT_HIT_ALPHA_THRESHOLD,
     DEFAULT_HIT_TILE_LOGICAL_PX,
@@ -19,8 +24,10 @@ pub use renderer::{
     rgba_to_argb8888_le_in_place, sanitize_scale, GuestPetScene, GuestTypingExt, HitZone,
     InlineChatCompose, LogicalRect, MainPetScene, PetRenderer, PresentError, PresentGeometry,
     PresentSurfaceId, RenderScene, RenderSurface, RenderedFrame, SurfacePresenter,
-    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH, GUEST_TYPING_BADGE_FADE_OUT_SECS,
+    WaylandEglHandles, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
+    GUEST_TYPING_BADGE_FADE_OUT_SECS,
 };
+pub use runtime::HybridPetRenderer;
 pub use skia2d::TinySkia2dRenderer;
 pub use text::TextEngine;
 
@@ -1605,5 +1612,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn render_scene_overlays_returns_none_when_idle_and_premultiplied_rgba_when_active() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        // 1. Idle MainPetScene (no bubble, no inline chat, no key bubbles, no name tag) -> None (0% upload cost)
+        let idle_main = RenderScene::main(PetState::new("ragdoll"));
+        assert!(!renderer.has_active_overlays(&idle_main));
+        assert!(renderer
+            .render_scene_overlays(&idle_main, 315, 330, 1.0)
+            .is_none());
+
+        // 2. Idle GuestPetScene (nickname hidden, no chat bubble, no inline chat, no typing badge) -> None
+        let idle_guest = RenderScene::Guest(
+            GuestPetScene::new(GuestPetState::new("KC-7K9M3P2", "糯米", "calico", true))
+                .with_show_name_tag(false),
+        );
+        assert!(!renderer.has_active_overlays(&idle_guest));
+        assert!(renderer
+            .render_scene_overlays(&idle_guest, 315, 330, 1.0)
+            .is_none());
+
+        // Helper verifying transparent background/corners + premultiplied non-empty overlay pixels
+        let assert_valid_overlay_surface = |label: &str, surface: &RenderSurface| {
+            assert_eq!((surface.width, surface.height), (630, 660));
+            let (w, h) = (surface.width, surface.height);
+            for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (315, 360)] {
+                assert_eq!(
+                    surface.pixel_at(cx, cy),
+                    Some([0, 0, 0, 0]),
+                    "{label}: expected cat torso / corner ({cx}, {cy}) to remain transparent"
+                );
+            }
+            let mut non_zero = 0_usize;
+            for &[r, g, b, a] in surface.as_bytes().as_chunks::<4>().0 {
+                assert!(
+                    r <= a && g <= a && b <= a,
+                    "{label}: premultiplied RGBA invariant violated [{r}, {g}, {b}, {a}]"
+                );
+                if a > 0 {
+                    non_zero += 1;
+                }
+            }
+            assert!(
+                non_zero > 120,
+                "{label}: expected visible overlay pixels, got only {non_zero}"
+            );
+        };
+
+        // 3a. Speech bubble active
+        let mut bubble_pet = PetState::new("ragdoll");
+        bubble_pet.show_default_bubble("你好 3D Overlay Quad!");
+        let bubble_overlay = renderer
+            .render_scene_overlays(&RenderScene::main(bubble_pet), 630, 660, 2.0)
+            .expect("speech bubble overlay must render");
+        assert_valid_overlay_surface("speech_bubble", &bubble_overlay);
+
+        // 3b. Inline chat bar (`zwp_text_input_v3`) active
+        let chat_scene =
+            RenderScene::Main(MainPetScene::new(PetState::new("black")).with_inline_chat(
+                InlineChatCompose::new("串门聊天", 6).with_preedit("ma", Some(2)),
+            ));
+        let chat_overlay = renderer
+            .render_scene_overlays(&chat_scene, 630, 660, 2.0)
+            .expect("inline chat overlay must render");
+        assert_valid_overlay_surface("inline_chat", &chat_overlay);
+
+        // 3c. Floating keycap pop-up bubbles active
+        let mut key_pet = PetState::new("orange-tabby");
+        key_pet.on_key_down("KeyK", Some(PawSide::Right));
+        let key_overlay = renderer
+            .render_scene_overlays(&RenderScene::main(key_pet), 630, 660, 2.0)
+            .expect("floating key bubble overlay must render");
+        assert_valid_overlay_surface("key_bubbles", &key_overlay);
+
+        // 3d. Name tag pill active (Main & Guest)
+        let tag_scene =
+            RenderScene::Main(MainPetScene::new(PetState::new("tuxedo")).with_name_tag("奶牛喵"));
+        let tag_overlay = renderer
+            .render_scene_overlays(&tag_scene, 630, 660, 2.0)
+            .expect("name tag pill overlay must render");
+        assert_valid_overlay_surface("name_tag", &tag_overlay);
+
+        // 3e. Guest Typing Feedback badge active
+        let mut typing_guest = GuestPetState::new("KC-7K9M3P2", "", "calico", true);
+        typing_guest.on_remote_key_pulse();
+        let badge_overlay = renderer
+            .render_scene_overlays(&RenderScene::guest(typing_guest), 630, 660, 2.0)
+            .expect("Guest Typing Feedback badge overlay must render");
+        assert_valid_overlay_surface("guest_typing_badge", &badge_overlay);
     }
 }

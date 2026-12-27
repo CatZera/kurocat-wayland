@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::animation::PetExpression;
-use crate::profile::{KeyboardOrientation, ProfileSettings, TailKeyMode};
+use crate::profile::{KeyboardOrientation, ProfileSettings, RenderMode, TailKeyMode};
 use crate::state::{CompanionProp, GuestDockMode};
 
 /// Default Unix domain socket filename inside `$XDG_RUNTIME_DIR`.
@@ -173,6 +173,12 @@ pub struct DaemonSnapshot {
     #[serde(default)]
     pub active_expression: PetExpression,
     pub overlay_mode: OverlayMode,
+    /// Active runtime `PetRenderer` backend (`"2d"` CPU `tiny-skia` or `"3d"` EGL/GLES 3.0).
+    #[serde(default)]
+    pub active_render_mode: RenderMode,
+    /// Non-empty diagnostic notice when `"3d"` fell back silently to `"2d"` (`dlopen`/EGL/GLES 3.0 failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_fallback_notice: Option<String>,
     pub grab_coordinate_mode: GrabCoordinateMode,
     pub global_input_active: bool,
     /// Connected Wayland `wl_output`s available for `Output Affinity` selection.
@@ -214,6 +220,8 @@ impl Default for DaemonSnapshot {
             pet_visible: true,
             active_expression: PetExpression::Neutral,
             overlay_mode: OverlayMode::OverlaySurface,
+            active_render_mode: RenderMode::TwoD,
+            render_fallback_notice: None,
             grab_coordinate_mode: GrabCoordinateMode::Unprobed,
             global_input_active: false,
             connected_outputs: Vec::new(),
@@ -285,6 +293,9 @@ pub enum PanelCommand {
     },
     SetKeyboardOrientation {
         orientation: KeyboardOrientation,
+    },
+    SetRenderMode {
+        mode: RenderMode,
     },
     SetTailKeyMode {
         mode: TailKeyMode,
@@ -371,6 +382,9 @@ mod tests {
             PanelCommand::SetKeyboardOrientation {
                 orientation: KeyboardOrientation::Viewer,
             },
+            PanelCommand::SetRenderMode {
+                mode: RenderMode::ThreeD,
+            },
             PanelCommand::SetTailKeyMode {
                 mode: TailKeyMode::Edge,
             },
@@ -415,6 +429,8 @@ mod tests {
 
         let snapshot = DaemonSnapshot {
             overlay_mode: OverlayMode::GracefulFallback,
+            active_render_mode: RenderMode::TwoD,
+            render_fallback_notice: Some("EGL unavailable; using 2D fallback".to_string()),
             grab_coordinate_mode: GrabCoordinateMode::CompositorToplevelMove,
             connected_outputs: vec![
                 ConnectedOutput {

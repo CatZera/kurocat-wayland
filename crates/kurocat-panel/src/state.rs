@@ -12,7 +12,7 @@ use kurocat_core::ipc::{
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
     normalize_scale, normalize_sound_volume, normalize_visit_uid, parse_niri_hide_app_ids,
-    KeyboardOrientation, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
+    KeyboardOrientation, RenderMode, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
     MENU_WIDTH_MIN,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
@@ -52,6 +52,9 @@ pub const PANEL_EXPRESSIONS: [PetExpression; 8] = PetExpression::ALL;
 
 /// Selectable desk keyboard orientations shown in the Settings tab (`cat`, `viewer`).
 pub const PANEL_KEYBOARD_ORIENTATIONS: [KeyboardOrientation; 2] = KeyboardOrientation::ALL;
+
+/// Selectable renderer modes shown in the Settings tab (`"2d"` CPU, `"3d"` EGL/GLES 3.0).
+pub const PANEL_RENDER_MODES: [RenderMode; 2] = RenderMode::ALL;
 
 /// Selectable 3rd-hand tail-key participation modes shown in the Settings tab (`smart`, `edge`, `off`).
 pub const PANEL_TAIL_KEY_MODES: [TailKeyMode; 3] = TailKeyMode::PANEL_MODES;
@@ -186,6 +189,7 @@ pub enum BannerTone {
 pub enum StatusBannerKind {
     DaemonDisconnected,
     GracefulFallback,
+    RenderFallback,
     EvdevInputHint,
     DaemonNotice,
 }
@@ -236,6 +240,7 @@ pub enum PanelMessage {
     ToggleTrackpadEnabled(bool),
     TogglePureDeskMode(bool),
     ToggleShowKeyBubbles(bool),
+    SelectRenderMode(RenderMode),
     SelectKeyboardOrientation(KeyboardOrientation),
     SelectTailKeyMode(TailKeyMode),
     SelectCollarColor(CollarColor),
@@ -488,6 +493,21 @@ impl PanelModel {
             });
         }
 
+        if let Some(fallback) = self
+            .snapshot
+            .render_fallback_notice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            banners.push(StatusBanner {
+                kind: StatusBannerKind::RenderFallback,
+                tone: BannerTone::Warning,
+                title: "3D 渲染已自动回退至 2D · 3D Renderer Fallback to 2D".to_string(),
+                detail: fallback.to_string(),
+            });
+        }
+
         let notice_text = self
             .snapshot
             .status_notice
@@ -725,6 +745,23 @@ impl PanelModel {
                 if self.snapshot.settings.show_key_bubbles != enabled {
                     self.snapshot.settings.show_key_bubbles = enabled;
                     self.emit_settings_update(&mut effects);
+                }
+            }
+
+            PanelMessage::SelectRenderMode(mode) => {
+                if self.snapshot.settings.render_mode_enum() != mode
+                    || (mode == RenderMode::ThreeD
+                        && self.snapshot.render_fallback_notice.is_some())
+                {
+                    self.snapshot.settings.set_render_mode_enum(mode);
+                    self.snapshot.active_render_mode = mode;
+                    if mode == RenderMode::TwoD {
+                        self.snapshot.render_fallback_notice = None;
+                    }
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetRenderMode { mode }),
+                    );
                 }
             }
 
@@ -2077,5 +2114,43 @@ mod tests {
             vec!["tab", "caps"],
             "switching tailKeyMode must preserve custom tailKeyIds in ProfileSettings.extra"
         );
+
+        // 10. Live 2D <-> 3D RenderMode switcher & fallback status banner
+        assert_eq!(model.snapshot.settings.render_mode_enum(), RenderMode::TwoD);
+        assert!(model
+            .update(PanelMessage::SelectRenderMode(RenderMode::TwoD))
+            .is_empty());
+        assert_eq!(
+            model.update(PanelMessage::SelectRenderMode(RenderMode::ThreeD)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetRenderMode {
+                    mode: RenderMode::ThreeD
+                }
+            ))]
+        );
+        assert_eq!(model.snapshot.settings.render_mode, "3d");
+        assert_eq!(model.snapshot.active_render_mode, RenderMode::ThreeD);
+
+        // Simulate daemon broadcasting 2D fallback notice when dlopen / EGL fails
+        let mut fb_snap = model.snapshot.clone();
+        fb_snap.active_render_mode = RenderMode::TwoD;
+        fb_snap.render_fallback_notice =
+            Some("libEGL.so.1 unavailable; using 2D fallback".to_string());
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(fb_snap)));
+        assert!(model.settings_status_banners().iter().any(|b| b.kind
+            == StatusBannerKind::RenderFallback
+            && b.detail.contains("libEGL.so.1")));
+
+        // Switching back to 2D clears the fallback notice
+        assert_eq!(
+            model.update(PanelMessage::SelectRenderMode(RenderMode::TwoD)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetRenderMode {
+                    mode: RenderMode::TwoD
+                }
+            ))]
+        );
+        assert_eq!(model.snapshot.settings.render_mode, "2d");
+        assert_eq!(model.snapshot.render_fallback_notice, None);
     }
 }

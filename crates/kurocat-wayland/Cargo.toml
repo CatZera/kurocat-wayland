@@ -6,14 +6,24 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["renderer-3d"]
+renderer-3d = [
+    "kurocat-render/renderer-3d",
+    "dep:wayland-backend",
+    "wayland-backend/client_system",
+    "wayland-backend/dlopen",
+]
+
 [dependencies]
 kurocat-core.workspace = true
-kurocat-render.workspace = true
+kurocat-render = { path = "../kurocat-render", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 calloop = "0.13"
 smithay-client-toolkit = "0.19"
+wayland-backend = { version = "0.3", optional = true }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 

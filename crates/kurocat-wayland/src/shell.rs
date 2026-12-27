@@ -479,6 +479,10 @@ fn reap_unmapped_surfaces<S, R: PetRenderer + ?Sized>(
 }
 
 struct ShmWaylandSurfaceAdapter<'a> {
+    #[cfg(feature = "renderer-3d")]
+    conn: &'a Connection,
+    #[cfg(feature = "renderer-3d")]
+    present_id: PresentSurfaceId,
     compositor: &'a CompositorState,
     qh: &'a QueueHandle<ShellState>,
     pool: &'a mut SlotPool,
@@ -536,6 +540,33 @@ impl SurfacePresenter for ShmWaylandSurfaceAdapter<'_> {
 
         wl_surface.commit();
         Ok(())
+    }
+
+    #[cfg(feature = "renderer-3d")]
+    fn present_wayland_egl(
+        &mut self,
+        _physical_w: u32,
+        _physical_h: u32,
+        present_egl: &mut dyn FnMut(kurocat_render::WaylandEglHandles) -> Result<(), PresentError>,
+    ) -> Result<(), PresentError> {
+        // Release cached wl_shm buffers immediately when presenting via Wayland EGL (2D -> 3D).
+        self.buffers.clear();
+
+        let wl_display: *mut core::ffi::c_void = self.conn.backend().display_ptr().cast();
+        let wl_surface: *mut core::ffi::c_void = self.role.wl_surface().id().as_ptr().cast();
+        if wl_display.is_null() || wl_surface.is_null() {
+            return Err(PresentError::message(
+                "Wayland C display_ptr or wl_surface proxy pointer is null",
+            ));
+        }
+
+        present_egl(kurocat_render::WaylandEglHandles {
+            surface_id: self.present_id,
+            wl_display,
+            wl_surface,
+        })
+        // CRITICAL (ADR 0007): Do NOT call `wl_surface.commit()` here — `eglSwapBuffers`
+        // inside `present_egl` executes the single atomic surface commit!
     }
 }
 
@@ -813,6 +844,32 @@ fn shutdown_surface_slots<M, R: PetRenderer + ?Sized>(
     );
     reap_unmapped_surfaces(unmapped_surfaces, renderer, id_of);
     flush();
+}
+
+/// Release per-surface renderer backing (`EGLSurface`/`wl_egl_window` or cached SHM buffers)
+/// across all queued unmapped and currently mapped surfaces WITHOUT unmapping the Wayland windows,
+/// marking live mapped surfaces dirty for immediate re-presentation after a `2D <-> 3D` backend switch.
+fn release_all_surface_slots<M, R: PetRenderer + ?Sized>(
+    main: &mut SurfaceEntry<M>,
+    guest: &mut Option<SurfaceEntry<M>>,
+    unmapped_surfaces: &mut Vec<M>,
+    renderer: &mut R,
+    id_of: impl Fn(&M) -> PresentSurfaceId,
+    mut reset_mapped_for_rebind: impl FnMut(&mut M),
+) {
+    reap_unmapped_surfaces(unmapped_surfaces, renderer, &id_of);
+    if let Some(guest_entry) = guest.as_mut() {
+        if let Some(mapped) = guest_entry.mapped.as_mut() {
+            let id = id_of(mapped);
+            renderer.release_surface(id);
+            reset_mapped_for_rebind(mapped);
+        }
+    }
+    if let Some(mapped) = main.mapped.as_mut() {
+        let id = id_of(mapped);
+        renderer.release_surface(id);
+        reset_mapped_for_rebind(mapped);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1157,6 +1214,21 @@ impl ShellState {
     fn unmap_all_for_shutdown(&mut self) {
         self.unmap_surface(SurfaceId::VisitGuest);
         self.unmap_surface(SurfaceId::Main);
+    }
+
+    fn release_all_surfaces<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
+        release_all_surface_slots(
+            &mut self.main,
+            &mut self.guest,
+            &mut self.unmapped_surfaces,
+            renderer,
+            |m| m.tracking.present_id,
+            |mapped| {
+                mapped.buffers.clear();
+                mapped.tracking.needs_redraw = true;
+                mapped.tracking.force_immediate_present = true;
+            },
+        );
     }
 
     fn shutdown<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
@@ -1851,6 +1923,8 @@ impl ShellState {
         let inline_chat_active = self.inline_chat.is_active_on(id);
         let click_through_locked = self.click_through_locked;
 
+        #[cfg(feature = "renderer-3d")]
+        let conn = &self.conn;
         let qh = self.qh.clone();
         let compositor = &self.compositor;
         let pool = &mut self.pool;
@@ -1878,6 +1952,10 @@ impl ShellState {
         };
 
         let mut target = ShmWaylandSurfaceAdapter {
+            #[cfg(feature = "renderer-3d")]
+            conn,
+            #[cfg(feature = "renderer-3d")]
+            present_id: mapped.tracking.present_id,
             compositor,
             qh: &qh,
             pool,
@@ -3149,6 +3227,14 @@ impl WaylandShell {
         Ok(self.state.events.drain(..).collect())
     }
 
+    /// Release per-surface renderer backing (`EGLSurface`/`wl_egl_window` or cached `wl_shm` buffers)
+    /// across all mapped surfaces without unmapping the Wayland windows, marking them dirty for
+    /// immediate re-presentation after a live `2D <-> 3D` backend switch (ADR 0007, ADR 0010).
+    pub fn release_all_surfaces<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
+        self.state.release_all_surfaces(renderer);
+        self.waker.wake();
+    }
+
     /// Deterministically unmap all managed surfaces, release per-surface renderer resources
     /// (`PetRenderer::release_surface`) strictly BEFORE dropping any `WlSurface` (ADR 0007),
     /// and flush the Wayland socket.
@@ -3397,6 +3483,8 @@ mod tests {
         ops: Vec<&'static str>,
         commit_count: usize,
         shm_present_count: usize,
+        egl_present_count: usize,
+        cached_shm_buffers: usize,
         last_input_region: Vec<LogicalRect>,
         last_viewport: Option<(u32, u32)>,
         last_buffer_size: Option<(u32, u32)>,
@@ -3415,9 +3503,34 @@ mod tests {
             self.argb_bytes.resize(len, 0);
             fill_argb_le(&mut self.argb_bytes);
             self.last_buffer_size = Some((physical_w, physical_h));
+            self.cached_shm_buffers = self.cached_shm_buffers.max(1);
             self.shm_present_count += 1;
             self.commit_count += 1;
             Ok(())
+        }
+
+        fn present_wayland_egl(
+            &mut self,
+            physical_w: u32,
+            physical_h: u32,
+            present_egl: &mut dyn FnMut(
+                kurocat_render::WaylandEglHandles,
+            ) -> Result<(), PresentError>,
+        ) -> Result<(), PresentError> {
+            // Mirrors `ShmWaylandSurfaceAdapter::present_wayland_egl`: drops cached SHM buffers
+            // and delegates the single atomic commit strictly to `eglSwapBuffers` inside `present_egl`
+            // (emitting ZERO extra `wl_surface.commit()` calls!).
+            self.cached_shm_buffers = 0;
+            self.last_buffer_size = Some((physical_w, physical_h));
+            self.egl_present_count += 1;
+            self.ops.push("present_wayland_egl");
+            let sentinel_display = core::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+            let sentinel_surface = core::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+            present_egl(kurocat_render::WaylandEglHandles {
+                surface_id: PresentSurfaceId(1),
+                wl_display: sentinel_display,
+                wl_surface: sentinel_surface,
+            })
         }
     }
 
@@ -3961,5 +4074,301 @@ mod tests {
         );
         assert_eq!(outcome_visible.map_action, GuestMapAction::Map);
         assert!(guest.as_ref().unwrap().visible);
+    }
+
+    #[test]
+    fn present_wayland_egl_commits_atomically_once_and_live_2d_3d_switch_releases_surfaces_before_backend_swap(
+    ) {
+        use kurocat_core::RenderMode;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let egl_swap_commits: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+
+        struct SwitchableMockRenderer {
+            mode: RenderMode,
+            log: Rc<RefCell<Vec<String>>>,
+            egl_swap_commits: Rc<RefCell<usize>>,
+        }
+
+        impl SwitchableMockRenderer {
+            fn set_mode(&mut self, next: RenderMode) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("set_mode:{}", next.as_wire_str()));
+                self.mode = next;
+            }
+        }
+
+        impl PetRenderer for SwitchableMockRenderer {
+            fn render_frame(
+                &mut self,
+                scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> kurocat_render::RenderedFrame {
+                let (lw, lh) =
+                    kurocat_render::logical_size_from_physical(physical_w, physical_h, scale);
+                kurocat_render::RenderedFrame {
+                    surface: kurocat_render::RenderSurface::new(physical_w, physical_h),
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                    hit_mask: self.hit_mask(scene, lw, lh),
+                }
+            }
+
+            fn present_frame(
+                &mut self,
+                _scene: &RenderScene,
+                geometry: PresentGeometry,
+                presenter: &mut dyn SurfacePresenter,
+            ) -> Result<(), PresentError> {
+                match self.mode {
+                    RenderMode::TwoD => {
+                        self.log
+                            .borrow_mut()
+                            .push(format!("present_2d_shm:{}", geometry.surface_id.0));
+                        presenter.present_shm_argb8888(
+                            geometry.physical_width,
+                            geometry.physical_height,
+                            &mut |dst| dst.fill(0x7F),
+                        )
+                    }
+                    RenderMode::ThreeD => presenter.present_wayland_egl(
+                        geometry.physical_width,
+                        geometry.physical_height,
+                        &mut |handles| {
+                            assert!(!handles.wl_display.is_null());
+                            assert!(!handles.wl_surface.is_null());
+                            self.log
+                                .borrow_mut()
+                                .push(format!("egl_swap_buffers:{}", geometry.surface_id.0));
+                            *self.egl_swap_commits.borrow_mut() += 1;
+                            Ok(())
+                        },
+                    ),
+                }
+            }
+
+            fn release_surface(&mut self, surface_id: PresentSurfaceId) {
+                self.log.borrow_mut().push(format!(
+                    "release_surface({}):{}",
+                    self.mode.as_wire_str(),
+                    surface_id.0
+                ));
+            }
+        }
+
+        struct FakeLiveSurface {
+            tracking: PresentTrackingState,
+            cached_shm_count: usize,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for FakeLiveSurface {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("drop_wl_surface:{}", self.tracking.present_id.0));
+            }
+        }
+
+        let mut renderer = SwitchableMockRenderer {
+            mode: RenderMode::TwoD,
+            log: Rc::clone(&log),
+            egl_swap_commits: Rc::clone(&egl_swap_commits),
+        };
+        let mut target = MockWaylandPresentTarget::default();
+        let scene = RenderScene::main(PetState::new("ragdoll"));
+
+        let mut main_tracking = PresentTrackingState::new(PresentSurfaceId(1));
+        main_tracking.configured = true;
+        let mut guest_tracking = PresentTrackingState::new(PresentSurfaceId(2));
+        guest_tracking.configured = true;
+
+        let mut main_entry = SurfaceEntry {
+            scene: scene.clone(),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (1200, 650),
+            position: (1200, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(FakeLiveSurface {
+                tracking: main_tracking,
+                cached_shm_count: 1,
+                log: Rc::clone(&log),
+            }),
+        };
+        let mut guest_entry = Some(SurfaceEntry {
+            scene: RenderScene::guest(GuestPetState::new("KC-9P4Q2W8", "糯米", "ragdoll", true)),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (870, 650),
+            position: (870, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(FakeLiveSurface {
+                tracking: guest_tracking,
+                cached_shm_count: 1,
+                log: Rc::clone(&log),
+            }),
+        });
+        let mut unmapped: Vec<FakeLiveSurface> = Vec::new();
+
+        // 1. Frame 1 in 2D (`wl_shm`)
+        let presented_2d = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &main_entry.scene,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 240,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut main_entry.mapped.as_mut().unwrap().tracking,
+            &mut main_entry.last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("2D frame");
+        assert!(presented_2d);
+        assert_eq!(target.shm_present_count, 1);
+        assert_eq!(target.commit_count, 1);
+        assert_eq!(target.cached_shm_buffers, 1);
+
+        // 2. Live 2D -> 3D switch: release_all_surface_slots runs strictly BEFORE `set_mode(ThreeD)`
+        //    and does NOT drop any live `WlSurface`!
+        log.borrow_mut().clear();
+        target.ops.clear();
+        release_all_surface_slots(
+            &mut main_entry,
+            &mut guest_entry,
+            &mut unmapped,
+            &mut renderer,
+            |m| m.tracking.present_id,
+            |m| {
+                m.cached_shm_count = 0;
+                m.tracking.needs_redraw = true;
+                m.tracking.force_immediate_present = true;
+            },
+        );
+        renderer.set_mode(RenderMode::ThreeD);
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "release_surface(2d):2".to_string(),
+                "release_surface(2d):1".to_string(),
+                "set_mode:3d".to_string(),
+            ]
+        );
+        assert_eq!(main_entry.mapped.as_ref().unwrap().cached_shm_count, 0);
+
+        // 3. Immediate 3D frame via `present_wayland_egl` (even while prior frame_callback_pending is true,
+        //    `force_immediate_present` forces immediate 3D re-present!)
+        let presented_3d = coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &main_entry.scene,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 240,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut main_entry.mapped.as_mut().unwrap().tracking,
+            &mut main_entry.last_hit_mask,
+            &mut renderer,
+            &mut target,
+        )
+        .expect("3D EGL frame");
+        assert!(presented_3d);
+        assert_eq!(target.egl_present_count, 1);
+        assert_eq!(
+            target.cached_shm_buffers, 0,
+            "present_wayland_egl must clear cached SHM buffers"
+        );
+        assert_eq!(
+            target.commit_count, 1,
+            "present_wayland_egl must emit ZERO redundant wl_surface.commit() calls after eglSwapBuffers"
+        );
+        assert_eq!(
+            *egl_swap_commits.borrow(),
+            1,
+            "eglSwapBuffers commits atomically once"
+        );
+        assert_eq!(
+            target.ops,
+            vec![
+                "stage_viewport_and_scale",
+                "stage_window_geometry",
+                "present_wayland_egl",
+            ]
+        );
+
+        // 4. Live 3D -> 2D switch: `release_surface(3d)` runs strictly BEFORE `set_mode(TwoD)`!
+        log.borrow_mut().clear();
+        release_all_surface_slots(
+            &mut main_entry,
+            &mut guest_entry,
+            &mut unmapped,
+            &mut renderer,
+            |m| m.tracking.present_id,
+            |m| {
+                m.cached_shm_count = 0;
+                m.tracking.needs_redraw = true;
+                m.tracking.force_immediate_present = true;
+            },
+        );
+        renderer.set_mode(RenderMode::TwoD);
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "release_surface(3d):2".to_string(),
+                "release_surface(3d):1".to_string(),
+                "set_mode:2d".to_string(),
+            ]
+        );
+
+        // 5. Shutdown still releases surfaces strictly BEFORE dropping `WlSurface`
+        log.borrow_mut().clear();
+        let mut hovered = None;
+        let mut drag = None;
+        let mut events = VecDeque::new();
+        shutdown_surface_slots(
+            &mut main_entry,
+            &mut guest_entry,
+            &mut unmapped,
+            &mut hovered,
+            &mut drag,
+            &mut events,
+            &mut renderer,
+            |m| m.tracking.present_id,
+            || {},
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "release_surface(2d):2".to_string(),
+                "drop_wl_surface:2".to_string(),
+                "release_surface(2d):1".to_string(),
+                "drop_wl_surface:1".to_string(),
+            ]
+        );
     }
 }

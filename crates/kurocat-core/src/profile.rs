@@ -35,6 +35,38 @@ pub const EXTRA_KEY_TAIL_KEY_IDS: &str = "tailKeyIds";
 /// Default official `tailKeyIds` list when `tailKeyMode == "custom"` and `tailKeyIds` is unset.
 pub const DEFAULT_TAIL_KEY_IDS: &[&str] = &["enter", "space", "backspace", "esc"];
 
+/// Desktop pet renderer backend mode (`"2d"` CPU `tiny-skia` by default, `"3d"` EGL/GLES 3.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderMode {
+    #[default]
+    #[serde(rename = "2d")]
+    TwoD,
+    #[serde(rename = "3d")]
+    ThreeD,
+}
+
+impl RenderMode {
+    pub const ALL: [Self; 2] = [Self::TwoD, Self::ThreeD];
+
+    /// Parse an official `renderMode` wire/config string (case-insensitive `"3d"` -> [`Self::ThreeD`], else [`Self::TwoD`]).
+    pub fn from_wire_str(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("3d") {
+            Self::ThreeD
+        } else {
+            Self::TwoD
+        }
+    }
+
+    /// Official wire / `settings.json` string identifier (`"2d" | "3d"`).
+    pub const fn as_wire_str(&self) -> &'static str {
+        match self {
+            Self::TwoD => "2d",
+            Self::ThreeD => "3d",
+        }
+    }
+}
+
 /// Desk keyboard & peripheral orientation (`"cat"` facing the cat by default, `"viewer"` facing the screen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -287,6 +319,10 @@ fn default_keyboard_orientation() -> String {
     "cat".to_string()
 }
 
+fn default_render_mode() -> String {
+    "2d".to_string()
+}
+
 fn default_companion_mode() -> String {
     "clingy".to_string()
 }
@@ -435,6 +471,8 @@ pub struct ProfileSettings {
     pub white_keyboard: bool,
     #[serde(default = "default_keyboard_orientation")]
     pub keyboard_orientation: String,
+    #[serde(default = "default_render_mode")]
+    pub render_mode: String,
     #[serde(default = "default_true")]
     pub privacy_password_guard: bool,
     #[serde(default = "default_companion_mode")]
@@ -482,6 +520,7 @@ impl Default for ProfileSettings {
             trackpad_enabled: false,
             white_keyboard: false,
             keyboard_orientation: default_keyboard_orientation(),
+            render_mode: default_render_mode(),
             privacy_password_guard: true,
             companion_mode: default_companion_mode(),
             companion_bubble_style: default_companion_bubble_style(),
@@ -517,6 +556,10 @@ impl ProfileSettings {
         self.keyboard_orientation = self.keyboard_orientation.trim().to_string();
         if self.keyboard_orientation.is_empty() {
             self.keyboard_orientation = default_keyboard_orientation();
+        }
+        self.render_mode = self.render_mode.trim().to_string();
+        if self.render_mode.is_empty() {
+            self.render_mode = default_render_mode();
         }
         self.companion_mode = self.companion_mode.trim().to_string();
         if self.companion_mode.is_empty() {
@@ -785,6 +828,16 @@ impl ProfileSettings {
     /// Update `self.keyboard_orientation` (`"cat" | "viewer"`).
     pub fn set_keyboard_orientation_mode(&mut self, orientation: KeyboardOrientation) {
         self.keyboard_orientation = orientation.as_wire_str().to_string();
+    }
+
+    /// Resolve `self.render_mode` into [`RenderMode`] (defaulting to [`RenderMode::TwoD`]).
+    pub fn render_mode_enum(&self) -> RenderMode {
+        RenderMode::from_wire_str(&self.render_mode)
+    }
+
+    /// Update `self.render_mode` (`"2d" | "3d"`).
+    pub fn set_render_mode_enum(&mut self, mode: RenderMode) {
+        self.render_mode = mode.as_wire_str().to_string();
     }
 
     /// Read configured `tailKeyMode` from `self.extra` (defaulting to [`TailKeyMode::Smart`]).
@@ -1502,6 +1555,9 @@ mod tests {
         assert!(loaded.trackpad_enabled);
         assert!(loaded.white_keyboard);
         assert_eq!(loaded.keyboard_orientation, "viewer");
+        assert_eq!(loaded.render_mode, "3d");
+        assert_eq!(loaded.render_mode_enum(), RenderMode::ThreeD);
+        assert!(!loaded.extra.contains_key("renderMode"));
         assert_eq!(loaded.companion_mode, "quiet");
         assert!(!loaded.companion_night_lamp);
         assert_eq!(loaded.menu_width, Some(420.0));
@@ -1545,6 +1601,8 @@ mod tests {
         assert!(!loaded.menu_pinned);
         assert!(loaded.visit_guest_show_typing);
         assert_eq!(loaded.cat_breed, "black");
+        assert_eq!(loaded.render_mode, "2d");
+        assert_eq!(loaded.render_mode_enum(), RenderMode::TwoD);
 
         // Verify lower/upper opposite bounds, official 0.2/0.25 scale, percentage normalization, and non-finite handling
         assert_eq!(normalize_scale(0.1), 0.2);
@@ -2103,5 +2161,35 @@ mod tests {
         assert_eq!(reloaded.tail_key_mode(), TailKeyMode::Edge);
         assert_eq!(reloaded.tail_key_ids(), vec!["enter", "space", "bs", "esc"]);
         assert_eq!(reloaded.extra["wardrobePreview"]["slot"], json!("headTop"));
+    }
+
+    #[test]
+    fn render_mode_defaults_to_2d_and_preserves_3d_losslessly() {
+        assert_eq!(RenderMode::default(), RenderMode::TwoD);
+        assert_eq!(RenderMode::TwoD.as_wire_str(), "2d");
+        assert_eq!(RenderMode::ThreeD.as_wire_str(), "3d");
+        assert_eq!(RenderMode::from_wire_str("3d"), RenderMode::ThreeD);
+        assert_eq!(RenderMode::from_wire_str(" 3D "), RenderMode::ThreeD);
+        assert_eq!(RenderMode::from_wire_str("2d"), RenderMode::TwoD);
+        assert_eq!(RenderMode::from_wire_str(""), RenderMode::TwoD);
+
+        let mut blank = ProfileSettings {
+            render_mode: "   ".to_string(),
+            ..Default::default()
+        };
+        blank.normalize();
+        assert_eq!(blank.render_mode, "2d");
+        assert_eq!(blank.render_mode_enum(), RenderMode::TwoD);
+
+        blank.set_render_mode_enum(RenderMode::ThreeD);
+        assert_eq!(blank.render_mode, "3d");
+        assert_eq!(blank.render_mode_enum(), RenderMode::ThreeD);
+
+        let encoded = serde_json::to_value(&blank).expect("serialize ProfileSettings");
+        assert_eq!(encoded["renderMode"], json!("3d"));
+        let decoded: ProfileSettings =
+            serde_json::from_value(encoded).expect("deserialize ProfileSettings");
+        assert_eq!(decoded.render_mode, "3d");
+        assert_eq!(decoded.render_mode_enum(), RenderMode::ThreeD);
     }
 }

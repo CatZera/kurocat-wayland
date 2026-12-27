@@ -20,7 +20,7 @@ use kurocat_core::profile::{
     load_settings_or_default_in, normalize_display_id, normalize_menu_height, normalize_menu_width,
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
     normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path, save_settings_in,
-    sync_xdg_autostart_at, ProfileSettings, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
+    sync_xdg_autostart_at, ProfileSettings, RenderMode, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
     EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
@@ -32,7 +32,7 @@ use kurocat_input::{
 };
 use kurocat_panel::{default_socket_path, DoorPolicy, IpcError, PanelIpcServer, PanelToDaemon};
 use kurocat_render::{
-    GuestPetScene, HitZone, MainPetScene, PetRenderer, RenderScene, TinySkia2dRenderer,
+    GuestPetScene, HitZone, HybridPetRenderer, MainPetScene, PetRenderer, RenderScene,
     DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
 };
 use kurocat_visit::{
@@ -116,6 +116,7 @@ pub enum DaemonEffect {
     SyncAutostart(bool),
     SetPauseHotkey(String),
     SetExpressionHotkeys(bool),
+    SetRenderMode(RenderMode),
     SaveSettings,
     SaveClientUid(String),
     BroadcastSnapshot,
@@ -291,6 +292,8 @@ pub struct DaemonCore {
     pub main_hovered: bool,
     pub guest_hovered: bool,
     pub overlay_mode: OverlayMode,
+    pub active_render_mode: RenderMode,
+    pub render_fallback_notice: Option<String>,
     pub grab_coordinate_mode: GrabCoordinateMode,
     pub connected_outputs: Vec<ConnectedOutput>,
     pub active_output: Option<String>,
@@ -354,6 +357,8 @@ impl DaemonCore {
             notice: None,
         };
 
+        let initial_render_mode = settings.render_mode_enum();
+
         Self {
             settings,
             pet,
@@ -362,6 +367,8 @@ impl DaemonCore {
             main_hovered: false,
             guest_hovered: false,
             overlay_mode: OverlayMode::OverlaySurface,
+            active_render_mode: initial_render_mode,
+            render_fallback_notice: None,
             grab_coordinate_mode: GrabCoordinateMode::Unprobed,
             connected_outputs: Vec::new(),
             active_output: None,
@@ -432,6 +439,23 @@ impl DaemonCore {
         (self.pet.opacity * self.guest_hover_opacity_factor).clamp(0.05, 1.0)
     }
 
+    /// Synchronize active runtime [`RenderMode`] and optional 2D fallback diagnostic notice
+    /// reported by [`HybridPetRenderer`], emitting [`DaemonEffect::BroadcastSnapshot`] on change.
+    pub fn sync_renderer_state(
+        &mut self,
+        active_mode: RenderMode,
+        fallback_notice: Option<String>,
+    ) -> Vec<DaemonEffect> {
+        if self.active_render_mode != active_mode || self.render_fallback_notice != fallback_notice
+        {
+            self.active_render_mode = active_mode;
+            self.render_fallback_notice = fallback_notice;
+            vec![DaemonEffect::BroadcastSnapshot]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Build the live [`DaemonSnapshot`] pushed to connected `--panel` clients.
     pub fn snapshot(&self) -> DaemonSnapshot {
         DaemonSnapshot {
@@ -440,6 +464,8 @@ impl DaemonCore {
             pet_visible: self.pet_visible,
             active_expression: self.pet.expression,
             overlay_mode: self.overlay_mode,
+            active_render_mode: self.active_render_mode,
+            render_fallback_notice: self.render_fallback_notice.clone(),
             grab_coordinate_mode: self.grab_coordinate_mode,
             global_input_active: self.input_status.is_active(),
             connected_outputs: self.connected_outputs.clone(),
@@ -1637,6 +1663,15 @@ impl DaemonCore {
                     }));
                 }
 
+                let next_render_mode = self.settings.render_mode_enum();
+                if prev.render_mode_enum() != next_render_mode {
+                    self.active_render_mode = next_render_mode;
+                    if next_render_mode == RenderMode::TwoD {
+                        self.render_fallback_notice = None;
+                    }
+                    effects.push(DaemonEffect::SetRenderMode(next_render_mode));
+                }
+
                 let vis_transitioned = self.sync_compositor_visibility(&mut effects);
                 if !vis_transitioned && self.effective_visible() {
                     effects.push(self.update_main_scene_effect());
@@ -1867,6 +1902,28 @@ impl DaemonCore {
                     self.pet.apply_profile(&self.settings);
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetRenderMode { mode } => {
+                if self.settings.render_mode_enum() != mode
+                    || self.settings.render_mode != mode.as_wire_str()
+                    || self.active_render_mode != mode
+                    || (mode == RenderMode::ThreeD && self.render_fallback_notice.is_some())
+                {
+                    self.settings.set_render_mode_enum(mode);
+                    self.active_render_mode = mode;
+                    if mode == RenderMode::TwoD {
+                        self.render_fallback_notice = None;
+                    }
+                    effects.push(DaemonEffect::SetRenderMode(mode));
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                        if let Some(fx) = self.update_guest_scene_effect() {
+                            effects.push(fx);
+                        }
                     }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);
@@ -2886,6 +2943,7 @@ trait DaemonShellDriver<R: PetRenderer> {
         renderer: &mut R,
         timeout: Option<Duration>,
     ) -> Result<Vec<WaylandEvent>, WaylandError>;
+    fn release_all_surfaces(&mut self, renderer: &mut R);
     fn shutdown(&mut self, renderer: &mut R);
 }
 
@@ -2905,9 +2963,31 @@ impl<R: PetRenderer> DaemonShellDriver<R> for WaylandShell {
     }
 
     #[inline]
+    fn release_all_surfaces(&mut self, renderer: &mut R) {
+        WaylandShell::release_all_surfaces(self, renderer);
+    }
+
+    #[inline]
     fn shutdown(&mut self, renderer: &mut R) {
         WaylandShell::shutdown(self, renderer);
     }
+}
+
+/// Release all live mapped surfaces on the old backend strictly BEFORE switching
+/// [`HybridPetRenderer`] to `mode`, then sync active/fallback renderer status back into `core`.
+fn apply_render_mode_switch<S: DaemonShellDriver<HybridPetRenderer>>(
+    shell: &mut S,
+    renderer: &mut HybridPetRenderer,
+    core: &mut DaemonCore,
+    mode: RenderMode,
+) -> bool {
+    shell.release_all_surfaces(renderer);
+    renderer.set_desired_mode(mode);
+    let sync_fx = core.sync_renderer_state(
+        renderer.active_mode(),
+        renderer.fallback_notice().map(ToString::to_string),
+    );
+    !sync_fx.is_empty()
 }
 
 fn run_shell_loop_with_teardown<S, R, StepFn>(
@@ -2919,15 +2999,15 @@ fn run_shell_loop_with_teardown<S, R, StepFn>(
 where
     S: DaemonShellDriver<R>,
     R: PetRenderer,
-    StepFn: FnMut(&mut S, Vec<WaylandEvent>, bool) -> Option<Duration>,
+    StepFn: FnMut(&mut S, &mut R, Vec<WaylandEvent>, bool) -> Option<Duration>,
 {
     let loop_result = (|| -> Result<(), DaemonError> {
         let initial_wl_events = shell.step(renderer, Some(Duration::ZERO))?;
-        let mut next_timeout = on_events(shell, initial_wl_events, true);
+        let mut next_timeout = on_events(shell, renderer, initial_wl_events, true);
 
         while !shell.should_exit() && !shutdown_requested.load(Ordering::Relaxed) {
             let wl_events = shell.step(renderer, next_timeout)?;
-            next_timeout = on_events(shell, wl_events, false);
+            next_timeout = on_events(shell, renderer, wl_events, false);
         }
         Ok(())
     })();
@@ -3014,7 +3094,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
     // 1. Connect Wayland shell (`Overlay Surface` or automatic `xdg_toplevel` `Graceful Fallback`)
     //    `renderer` is declared BEFORE `shell` so even stack-drop ordering outlives `WlSurface`.
-    let mut renderer = TinySkia2dRenderer::new();
+    let mut renderer = HybridPetRenderer::new(settings.render_mode_enum());
     let boot_pet = PetState::from_profile(&settings);
     let initial_main_scene = RenderScene::main_with_profile(boot_pet, &settings);
     let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
@@ -3038,6 +3118,10 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
     // 3. Initialize pure daemon state machine + Unix domain socket IPC server
     let mut core = DaemonCore::new(settings, client_uid, initial_input_status);
+    let _ = core.sync_renderer_state(
+        renderer.active_mode(),
+        renderer.fallback_notice().map(ToString::to_string),
+    );
     if core.settings.autostart_enabled() {
         sync_default_xdg_autostart(true);
     }
@@ -3122,9 +3206,11 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     let mut last_input_status_check = Instant::now();
 
     // Helper closure applying batches of declarative `DaemonEffect`s to live adapters.
+    #[allow(clippy::too_many_arguments)]
     let dispatch_effects = |effects: Vec<DaemonEffect>,
                             core: &mut DaemonCore,
                             shell: &mut WaylandShell,
+                            renderer: &mut HybridPetRenderer,
                             visit_handle: &Option<VisitClientHandle>,
                             audio: &mut AudioEngine,
                             evdev_handle: &kurocat_input::EvdevListenerHandle,
@@ -3161,6 +3247,11 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 }
                 DaemonEffect::SetExpressionHotkeys(enabled) => {
                     evdev_handle.set_expression_hotkeys_enabled(enabled);
+                }
+                DaemonEffect::SetRenderMode(mode) => {
+                    if apply_render_mode_switch(shell, renderer, core, mode) {
+                        need_broadcast = true;
+                    }
                 }
                 DaemonEffect::SaveSettings => {
                     need_save = true;
@@ -3201,9 +3292,12 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         &mut shell,
         &mut renderer,
         &shutdown_requested,
-        |shell, wl_events, is_initial| {
+        |shell, renderer, wl_events, is_initial| {
             if is_initial {
-                let mut boot_effects = Vec::new();
+                let mut boot_effects = core.sync_renderer_state(
+                    renderer.active_mode(),
+                    renderer.fallback_notice().map(ToString::to_string),
+                );
                 for ev in wl_events {
                     boot_effects.extend(core.on_wayland_event(ev));
                 }
@@ -3211,6 +3305,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                     boot_effects,
                     &mut core,
                     shell,
+                    renderer,
                     &visit_handle,
                     &mut audio,
                     &evdev_handle,
@@ -3228,7 +3323,10 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
             panel_mgr.reap_if_exited();
 
-            let mut frame_effects = Vec::new();
+            let mut frame_effects = core.sync_renderer_state(
+                renderer.active_mode(),
+                renderer.fallback_notice().map(ToString::to_string),
+            );
 
             for ev in wl_events {
                 frame_effects.extend(core.on_wayland_event(ev));
@@ -3264,6 +3362,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 frame_effects,
                 &mut core,
                 shell,
+                renderer,
                 &visit_handle,
                 &mut audio,
                 &evdev_handle,
@@ -5115,6 +5214,12 @@ mod tests {
                 Ok(Vec::new())
             }
 
+            fn release_all_surfaces(&mut self, renderer: &mut RecordingRenderer) {
+                if let Some(surf) = self.mapped.as_ref() {
+                    renderer.release_surface(surf.id);
+                }
+            }
+
             fn shutdown(&mut self, renderer: &mut RecordingRenderer) {
                 if let Some(surf) = self.mapped.take() {
                     renderer.release_surface(surf.id);
@@ -5141,7 +5246,7 @@ mod tests {
             &mut shell1,
             &mut renderer1,
             &shutdown_flag1,
-            |_s, _events, is_initial| {
+            |_s, _r, _events, is_initial| {
                 if !is_initial {
                     shutdown_flag1.store(true, Ordering::SeqCst);
                 }
@@ -5176,7 +5281,7 @@ mod tests {
             &mut shell2,
             &mut renderer2,
             &shutdown_flag2,
-            |_s, _events, _is_initial| Some(Duration::from_millis(33)),
+            |_s, _r, _events, _is_initial| Some(Duration::from_millis(33)),
         );
         assert!(res2.is_err());
         drop(shell2);
@@ -5299,5 +5404,141 @@ mod tests {
             hidden_move_fx.is_empty(),
             "hidden pet must emit zero UpdateScene effects on MouseMove"
         );
+    }
+
+    #[test]
+    fn live_render_mode_switch_releases_surfaces_strictly_before_backend_swap_and_syncs_fallback_notice(
+    ) {
+        use kurocat_render::{PresentError, PresentGeometry, PresentSurfaceId, SurfacePresenter};
+
+        let mut core = DaemonCore::new(
+            ProfileSettings::default(),
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::Active {
+                keyboards: 1,
+                pointers: 1,
+            },
+        );
+        assert_eq!(core.settings.render_mode_enum(), RenderMode::TwoD);
+        assert_eq!(core.snapshot().active_render_mode, RenderMode::TwoD);
+        assert_eq!(core.snapshot().render_fallback_notice, None);
+
+        // 1. PanelCommand::SetRenderMode(ThreeD) updates settings and emits SetRenderMode + SaveSettings + BroadcastSnapshot
+        let fx_3d = core.on_panel_command(PanelCommand::SetRenderMode {
+            mode: RenderMode::ThreeD,
+        });
+        assert_eq!(core.settings.render_mode, "3d");
+        assert!(fx_3d.contains(&DaemonEffect::SetRenderMode(RenderMode::ThreeD)));
+        assert!(fx_3d.contains(&DaemonEffect::SaveSettings));
+        assert!(fx_3d.contains(&DaemonEffect::BroadcastSnapshot));
+
+        struct SwitchOrderingShell {
+            surface_ids: Vec<PresentSurfaceId>,
+            observed_release_modes: Vec<(PresentSurfaceId, RenderMode)>,
+        }
+
+        impl DaemonShellDriver<HybridPetRenderer> for SwitchOrderingShell {
+            fn should_exit(&self) -> bool {
+                true
+            }
+
+            fn step(
+                &mut self,
+                _renderer: &mut HybridPetRenderer,
+                _timeout: Option<Duration>,
+            ) -> Result<Vec<WaylandEvent>, WaylandError> {
+                Ok(Vec::new())
+            }
+
+            fn release_all_surfaces(&mut self, renderer: &mut HybridPetRenderer) {
+                for &id in &self.surface_ids {
+                    // Record which mode `renderer` was STILL in at the exact moment `release_surface` ran!
+                    self.observed_release_modes
+                        .push((id, renderer.desired_mode()));
+                    renderer.release_surface(id);
+                }
+            }
+
+            fn shutdown(&mut self, renderer: &mut HybridPetRenderer) {
+                self.release_all_surfaces(renderer);
+            }
+        }
+
+        let mut shell = SwitchOrderingShell {
+            surface_ids: vec![PresentSurfaceId(1), PresentSurfaceId(2)],
+            observed_release_modes: Vec::new(),
+        };
+        let mut renderer = HybridPetRenderer::new(RenderMode::TwoD);
+
+        // 2. apply_render_mode_switch releases all surfaces while renderer is STILL in TwoD, THEN flips to ThreeD
+        let switched_broadcast =
+            apply_render_mode_switch(&mut shell, &mut renderer, &mut core, RenderMode::ThreeD);
+        assert_eq!(
+            shell.observed_release_modes,
+            vec![
+                (PresentSurfaceId(1), RenderMode::TwoD),
+                (PresentSurfaceId(2), RenderMode::TwoD),
+            ],
+            "shell.release_all_surfaces must run strictly BEFORE renderer.set_desired_mode(ThreeD)"
+        );
+        assert_eq!(renderer.desired_mode(), RenderMode::ThreeD);
+
+        // 3. Simulate lazy 3D init failing on first frame -> renderer falls back silently to 2D
+        struct ShmOnlyPresenter;
+        impl SurfacePresenter for ShmOnlyPresenter {
+            fn present_shm_argb8888(
+                &mut self,
+                _physical_w: u32,
+                _physical_h: u32,
+                fill_argb_le: &mut dyn FnMut(&mut [u8]),
+            ) -> Result<(), PresentError> {
+                let mut buf = [0_u8; 16];
+                fill_argb_le(&mut buf);
+                Ok(())
+            }
+        }
+
+        let scene = core.build_main_scene();
+        renderer
+            .present_frame(
+                &scene,
+                PresentGeometry::from_physical(PresentSurfaceId(1), 2, 2, 1.0),
+                &mut ShmOnlyPresenter,
+            )
+            .expect("silent 2D fallback present");
+        assert_eq!(renderer.active_mode(), RenderMode::TwoD);
+        assert!(renderer.fallback_notice().is_some());
+
+        let sync_fx = core.sync_renderer_state(
+            renderer.active_mode(),
+            renderer.fallback_notice().map(ToString::to_string),
+        );
+        assert!(
+            switched_broadcast || sync_fx == vec![DaemonEffect::BroadcastSnapshot],
+            "fallback notice must trigger BroadcastSnapshot on either immediate or lazy 2D fallback"
+        );
+        let snap = core.snapshot();
+        assert_eq!(snap.active_render_mode, RenderMode::TwoD);
+        assert!(snap
+            .render_fallback_notice
+            .as_deref()
+            .is_some_and(|n| !n.is_empty()));
+
+        // 4. Switching back to TwoD releases surfaces BEFORE flipping desired_mode to TwoD and clears fallback notice
+        shell.observed_release_modes.clear();
+        let _ = core.on_panel_command(PanelCommand::SetRenderMode {
+            mode: RenderMode::TwoD,
+        });
+        let _ = apply_render_mode_switch(&mut shell, &mut renderer, &mut core, RenderMode::TwoD);
+        assert_eq!(
+            shell.observed_release_modes,
+            vec![
+                (PresentSurfaceId(1), RenderMode::ThreeD),
+                (PresentSurfaceId(2), RenderMode::ThreeD),
+            ],
+            "shell.release_all_surfaces must run strictly BEFORE renderer.set_desired_mode(TwoD)"
+        );
+        assert_eq!(core.snapshot().active_render_mode, RenderMode::TwoD);
+        assert_eq!(core.snapshot().render_fallback_notice, None);
     }
 }

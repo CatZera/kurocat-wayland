@@ -942,6 +942,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
 
 [[package]]
+name = "glow"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08"
+dependencies = [
+ "js-sys",
+ "slotmap",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1473,7 +1485,9 @@ name = "kurocat-render"
 version = "0.1.0"
 dependencies = [
  "cosmic-text 0.19.0",
+ "glow",
  "kurocat-core",
+ "libc",
  "serde_json",
  "thiserror 2.0.24",
  "tiny-skia 0.12.0",
@@ -1509,6 +1523,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
 ]

@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["renderer-3d"]
+renderer-3d = ["dep:glow", "dep:libc"]
+
 [dependencies]
 kurocat-core.workspace = true
 serde_json.workspace = true
@@ -13,3 +17,5 @@ thiserror.workspace = true
 tracing.workspace = true
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 cosmic-text = "0.19"
+glow = { version = "0.16", optional = true }
+libc = { version = "0.2", optional = true }

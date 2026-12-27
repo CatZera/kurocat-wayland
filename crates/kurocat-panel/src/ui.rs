@@ -19,7 +19,7 @@ use kurocat_core::ipc::{
     OverlayMode, PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
 };
 use kurocat_core::profile::{
-    KeyboardOrientation, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
+    KeyboardOrientation, RenderMode, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
     MENU_WIDTH_MIN, OPACITY_MAX, OPACITY_MIN, SCALE_MAX, SCALE_MIN, SOUND_VOLUME_MAX,
     SOUND_VOLUME_MIN,
 };
@@ -34,7 +34,7 @@ use crate::ipc::{
 use crate::state::{
     format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
     PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
-    PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_TAIL_KEY_MODES,
+    PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_RENDER_MODES, PANEL_TAIL_KEY_MODES,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -1511,6 +1511,54 @@ fn render_desk_appearance_card(
         .on_press(PanelMessage::SubmitCatNameTag)
         .style(move |_theme, status| secondary_button_style(pal, status));
 
+    let desired_render_mode = s.render_mode_enum();
+    let render_mode_chips: Vec<Element<'_, PanelMessage>> = PANEL_RENDER_MODES
+        .into_iter()
+        .map(|mode| {
+            let selected = desired_render_mode == mode;
+            let label = match mode {
+                RenderMode::TwoD => "2D (CPU)",
+                RenderMode::ThreeD => "3D (EGL)",
+            };
+            button(text(label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::SelectRenderMode(mode))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let active_render_badge = if model.snapshot.render_fallback_notice.is_some() {
+        "回退 2D · Fallback".to_string()
+    } else {
+        match model.snapshot.active_render_mode {
+            RenderMode::TwoD => "生效: 2D (CPU)".to_string(),
+            RenderMode::ThreeD => "生效: 3D (EGL)".to_string(),
+        }
+    };
+
+    let render_fallback_hint: Option<Element<'_, PanelMessage>> = model
+        .snapshot
+        .render_fallback_notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .map(|msg| {
+            container(text(msg).size(11).color(pal.warning_fg))
+                .padding([6, 8])
+                .width(Length::Fill)
+                .style(move |_theme| container::Style {
+                    background: Some(Background::Color(pal.warning_bg)),
+                    border: Border {
+                        color: pal.warning_border,
+                        width: 1.0,
+                        radius: 7.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        });
+
     let active_orientation = s.keyboard_orientation_mode();
     let orientation_chips: Vec<Element<'_, PanelMessage>> = PANEL_KEYBOARD_ORIENTATIONS
         .into_iter()
@@ -1570,10 +1618,28 @@ fn render_desk_appearance_card(
             .into()
     };
 
+    let mut render_mode_section = column![
+        row![
+            text("渲染模式 · Render Mode")
+                .size(12)
+                .color(pal.text_secondary),
+            space::horizontal(),
+            badge_pill(active_render_badge, pal),
+        ]
+        .align_y(Alignment::Center),
+        row(render_mode_chips).spacing(6).wrap(),
+    ]
+    .spacing(6);
+    if let Some(hint) = render_fallback_hint {
+        render_mode_section = render_mode_section.push(hint);
+    }
+
     card_box(
         pal,
         column![
             section_heading("桌面外设与外观 · Desk & Appearance", pal),
+            render_mode_section,
+            rule::horizontal(1),
             setting_toggle_row(
                 "纯净无外设模式 · Pure Desk Mode",
                 s.desk_peripherals_hidden(),

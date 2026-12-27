@@ -1965,6 +1965,185 @@ fn emit_floating_key_bubbles_analytic(
     }
 }
 
+/// Returns `true` when `scene` has any visible 2D UI overlay (speech bubble, inline chat bar,
+/// floating keycap pop-up bubbles, name tag pill, or `Guest Typing Feedback` badge) requiring
+/// an on-demand **Overlay Quad** pass in 3D mode (ADR 0010).
+pub(crate) fn has_active_scene_overlays(scene: &RenderScene) -> bool {
+    match scene {
+        RenderScene::Main(main) => {
+            (main.show_key_bubbles && !main.pet.key_bubbles.is_empty())
+                || main.pet.active_bubble.is_some()
+                || main.inline_chat.is_some()
+                || main
+                    .name_tag
+                    .as_deref()
+                    .is_some_and(|tag| !tag.trim().is_empty())
+        }
+        RenderScene::Guest(guest_scene) => {
+            let guest = &guest_scene.guest;
+            (guest.show_guest_typing && guest.typing_badge_alpha() > 0.0)
+                || guest.chat_bubble.is_some()
+                || guest_scene.inline_chat.is_some()
+                || (guest_scene.show_name_tag && !guest.nick.trim().is_empty())
+        }
+    }
+}
+
+/// Draw the 5 shared 2D overlays (floating keycap bubbles, speech bubble, `zwp_text_input_v3`
+/// inline chat bar, name tag pill, and `Guest Typing Feedback` badge) into `pixmap`.
+///
+/// Returns `true` if at least one overlay element was painted.
+fn draw_scene_overlays(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    scene: &RenderScene,
+    layout: &SceneLayout,
+    vp: &ViewportTransform,
+) -> bool {
+    match scene {
+        RenderScene::Main(main) => {
+            draw_main_scene_overlays(pixmap, text_engine, main, layout, vp, true)
+        }
+        RenderScene::Guest(guest_scene) => {
+            draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp)
+        }
+    }
+}
+
+fn draw_main_scene_overlays(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    main: &MainPetScene,
+    layout: &SceneLayout,
+    vp: &ViewportTransform,
+    include_main_name_pill: bool,
+) -> bool {
+    let palette = &layout.palette;
+    let pet = &main.pet;
+    let mut drew_any = false;
+
+    if main.show_key_bubbles && !pet.key_bubbles.is_empty() {
+        draw_floating_key_bubbles(pixmap, text_engine, &pet.key_bubbles, palette, vp);
+        drew_any = true;
+    }
+    if let Some(bubble) = &pet.active_bubble {
+        draw_speech_bubble(
+            pixmap,
+            text_engine,
+            bubble,
+            layout.head_center.0,
+            (layout.crown_pt.1 - 12.0).max(56.0),
+            palette,
+            vp,
+        );
+        drew_any = true;
+    }
+    if let Some(compose) = &main.inline_chat {
+        draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
+        drew_any = true;
+    } else if include_main_name_pill {
+        if let Some(tag) = main
+            .name_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            draw_name_tag_pill(pixmap, text_engine, tag, layout.cat_cx, palette, vp);
+            drew_any = true;
+        }
+    }
+
+    drew_any
+}
+
+fn draw_guest_scene_overlays(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    guest_scene: &GuestPetScene,
+    layout: &SceneLayout,
+    vp: &ViewportTransform,
+) -> bool {
+    let palette = &layout.palette;
+    let guest = &guest_scene.guest;
+    let xf = vp.skia_transform();
+    let mut drew_any = false;
+
+    let badge_alpha = guest.typing_badge_alpha();
+    if guest.show_guest_typing && badge_alpha > 0.0 {
+        draw_guest_typing_badge(
+            pixmap,
+            TYPING_BADGE_DESIGN_RECT,
+            badge_alpha,
+            guest.typing_badge_timer_secs,
+            xf,
+        );
+        drew_any = true;
+    }
+    if let Some(bubble) = &guest.chat_bubble {
+        draw_speech_bubble(
+            pixmap,
+            text_engine,
+            bubble,
+            layout.head_center.0,
+            (layout.crown_pt.1 - 12.0).max(56.0),
+            palette,
+            vp,
+        );
+        drew_any = true;
+    }
+    if let Some(compose) = &guest_scene.inline_chat {
+        draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
+        drew_any = true;
+    } else if guest_scene.show_name_tag && !guest.nick.trim().is_empty() {
+        draw_name_tag_pill(
+            pixmap,
+            text_engine,
+            guest.nick.trim(),
+            layout.cat_cx,
+            palette,
+            vp,
+        );
+        drew_any = true;
+    }
+
+    drew_any
+}
+
+/// Paint only the active 2D overlays for `scene` into a cleared transparent `pixmap` and apply
+/// scene opacity (`MainPetScene.pet.opacity` / `GuestPetScene.opacity`) for 3D **Overlay Quad** upload.
+pub(crate) fn render_scene_overlays_into(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    scene: &RenderScene,
+    logical_w: f32,
+    logical_h: f32,
+) -> bool {
+    if !has_active_scene_overlays(scene) {
+        return false;
+    }
+    let vp = ViewportTransform::new(logical_w, logical_h, pixmap.width(), pixmap.height());
+    let layout = SceneLayout::from_scene(scene);
+    if !draw_scene_overlays(pixmap, text_engine, scene, &layout, &vp) {
+        return false;
+    }
+    let opacity = scene_effective_opacity(scene);
+    apply_premultiplied_opacity(pixmap, opacity);
+    true
+}
+
+#[inline]
+pub(crate) fn scene_effective_opacity(scene: &RenderScene) -> f32 {
+    let raw = match scene {
+        RenderScene::Main(main) => main.pet.opacity,
+        RenderScene::Guest(guest_scene) => guest_scene.opacity,
+    };
+    if raw.is_finite() {
+        raw.clamp(0.05, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// Top-level scene renderer painting `RenderScene` into a cleared `tiny_skia::Pixmap`.
 pub(crate) fn draw_scene(
     pixmap: &mut Pixmap,
@@ -2105,28 +2284,8 @@ fn draw_main_scene(
         );
     }
 
-    // 5b. Optional rising/fading floating keycap pop-up bubbles (`showKeyBubbles`)
-    if main.show_key_bubbles && !pet.key_bubbles.is_empty() {
-        draw_floating_key_bubbles(pixmap, text_engine, &pet.key_bubbles, palette, vp);
-    }
-
-    // 6. Optional speech bubble above crown
-    if let Some(bubble) = &pet.active_bubble {
-        draw_speech_bubble(
-            pixmap,
-            text_engine,
-            bubble,
-            layout.head_center.0,
-            (layout.crown_pt.1 - 12.0).max(56.0),
-            palette,
-            vp,
-        );
-    }
-
-    // 7. Optional inline-chat composer bar (`zwp_text_input_v3`)
-    if let Some(compose) = &main.inline_chat {
-        draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
-    }
+    // 5b..7. Shared 2D overlays (floating keycap bubbles, speech bubble, inline-chat composer)
+    let _ = draw_main_scene_overlays(pixmap, text_engine, main, layout, vp, false);
 
     let opacity = if pet.opacity.is_finite() {
         pet.opacity.clamp(0.05, 1.0)
@@ -2191,44 +2350,8 @@ fn draw_guest_scene(
         );
     }
 
-    // 6. Local-only Guest Typing Feedback badge (#vg-typing-badge style)
-    let badge_alpha = guest.typing_badge_alpha();
-    if guest.show_guest_typing && badge_alpha > 0.0 {
-        draw_guest_typing_badge(
-            pixmap,
-            TYPING_BADGE_DESIGN_RECT,
-            badge_alpha,
-            guest.typing_badge_timer_secs,
-            xf,
-        );
-    }
-
-    // 7. Optional visiting friend chat bubble
-    if let Some(bubble) = &guest.chat_bubble {
-        draw_speech_bubble(
-            pixmap,
-            text_engine,
-            bubble,
-            layout.head_center.0,
-            (layout.crown_pt.1 - 12.0).max(56.0),
-            palette,
-            vp,
-        );
-    }
-
-    // 8. Optional inline-chat composer or cleanly legible friend nickname badge
-    if let Some(compose) = &guest_scene.inline_chat {
-        draw_inline_chat_overlay(pixmap, text_engine, compose, palette, vp);
-    } else if guest_scene.show_name_tag && !guest.nick.trim().is_empty() {
-        draw_name_tag_pill(
-            pixmap,
-            text_engine,
-            guest.nick.trim(),
-            layout.cat_cx,
-            palette,
-            vp,
-        );
-    }
+    // 6..8. Shared 2D overlays (Guest Typing Feedback badge, chat bubble, inline chat / nickname pill)
+    let _ = draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp);
 
     let opacity = if guest_scene.opacity.is_finite() {
         guest_scene.opacity.clamp(0.05, 1.0)
