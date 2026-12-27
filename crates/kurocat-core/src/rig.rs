@@ -291,6 +291,8 @@ impl ShakeAxisTracker {
 /// Deterministic, renderer-agnostic animation posture consumed identically by 2D and 3D renderers.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CatPose {
+    #[serde(default)]
+    pub elapsed_secs: f32,
     pub spine_lean: f32,
     pub typing_sway: f32,
     pub hunch: f32,
@@ -362,6 +364,7 @@ fn default_half() -> f32 {
 impl Default for CatPose {
     fn default() -> Self {
         Self {
+            elapsed_secs: 0.0,
             spine_lean: 0.0,
             typing_sway: 0.0,
             hunch: 0.0,
@@ -1450,7 +1453,14 @@ impl CatRig {
             return;
         }
 
-        self.elapsed_secs += dt;
+        let was_deep_sleep_static = !self.is_dragging
+            && self.dizzy_timer_secs <= 0.0
+            && self.idle_secs >= DEEP_SLEEP_STATIC_ONSET_SECS
+            && self.sleep_amount >= 0.98
+            && self.springs_settled();
+        if !was_deep_sleep_static {
+            self.elapsed_secs += dt;
+        }
         if !self.is_dragging {
             self.idle_secs += dt;
         }
@@ -1873,6 +1883,7 @@ impl CatRig {
             (self.tail_pat_timer_secs / TAIL_PAT_DURATION_SECS).clamp(0.0, 1.0);
 
         CatPose {
+            elapsed_secs: self.elapsed_secs,
             spine_lean: self.spine_lean.x.clamp(-1.2, 1.2),
             typing_sway: self.typing_sway,
             hunch: self.hunch.x.clamp(-0.2, 1.2),
@@ -2549,5 +2560,90 @@ mod tests {
         let post_release = hold_rig.pose(PetExpression::Neutral);
         assert!((post_release.left_paw_lift - 0.68).abs() < 1e-5);
         assert_eq!(post_release.left_paw_contact, 0.0);
+    }
+
+    #[test]
+    fn cat_pose_exposes_monotonic_elapsed_secs_freezes_in_deep_sleep_static_and_verifies_paw_hold_linger(
+    ) {
+        let mut rig = CatRig::new();
+        assert_eq!(rig.pose(PetExpression::Neutral).elapsed_secs, 0.0);
+
+        // 1. Keystroke reach lingers across ~0.55s KEYBOARD_PAW_HOLD_SECS window, then tucks gently to 0.0
+        rig.on_key_down(PawSide::Left);
+        let mut prev_elapsed = 0.0_f32;
+        for _ in 0..15 {
+            rig.tick(0.03, false, PetExpression::Neutral);
+            let p = rig.pose(PetExpression::Neutral);
+            assert!(
+                p.elapsed_secs > prev_elapsed,
+                "elapsed_secs must advance monotonically while active: {} <= {}",
+                p.elapsed_secs,
+                prev_elapsed
+            );
+            prev_elapsed = p.elapsed_secs;
+        }
+        // At t = 0.45s (< 0.55s hold window), typing paw is still hovering over keyboard
+        assert!(
+            rig.pose(PetExpression::Neutral).left_paw_reach > 0.85,
+            "expected typing paw to linger during ~0.55s hold window, got {}",
+            rig.pose(PetExpression::Neutral).left_paw_reach
+        );
+        // Advance past 0.55s + smooth tuck settle (~0.9s more): paw retracts completely to low resting tuckHome (0.0)
+        for _ in 0..32 {
+            rig.tick(1.0 / 30.0, false, PetExpression::Neutral);
+        }
+        assert_eq!(
+            rig.pose(PetExpression::Neutral).left_paw_reach,
+            0.0,
+            "typing paw must retract smoothly to low resting tuck after ~0.55s linger"
+        );
+
+        // 2. Mouse activity lingers across ~1.35s MOUSE_PAW_HOLD_SECS window with body lean, then tucks
+        rig.on_mouse_move(0.20, 0.60);
+        for _ in 0..36 {
+            rig.tick(1.0 / 30.0, false, PetExpression::Neutral);
+        }
+        // At 1.20s (< 1.35s mouse linger), mouse paw & torso lean remain engaged
+        let mousing = rig.pose(PetExpression::Neutral);
+        assert!(
+            mousing.mouse_paw_reach > 0.90 && mousing.spine_lean < -0.50,
+            "expected mouse paw reach & body lean during 1.35s linger, got reach={}, lean={}",
+            mousing.mouse_paw_reach,
+            mousing.spine_lean
+        );
+        for _ in 0..36 {
+            rig.tick(1.0 / 30.0, false, PetExpression::Neutral);
+        }
+        assert_eq!(
+            rig.pose(PetExpression::Neutral).mouse_paw_reach,
+            0.0,
+            "mouse paw must retract smoothly after 1.35s linger"
+        );
+
+        // 3. Advance into DeepSleepStatic (0-Hz): CatPose (including elapsed_secs) freezes identically,
+        //    then resumes monotonically the instant new input arrives!
+        for _ in 0..900 {
+            rig.tick(0.1, false, PetExpression::Neutral);
+        }
+        let frozen_pose_1 = rig.pose(PetExpression::Neutral);
+        assert_eq!(frozen_pose_1.pacing, FpsPacingTier::DeepSleepStatic);
+        let frozen_elapsed = frozen_pose_1.elapsed_secs;
+        assert!(frozen_elapsed > 75.0);
+
+        rig.tick(0.25, false, PetExpression::Neutral);
+        let frozen_pose_2 = rig.pose(PetExpression::Neutral);
+        assert_eq!(
+            frozen_pose_1, frozen_pose_2,
+            "CatPose (including elapsed_secs) must remain 100% frozen in DeepSleepStatic"
+        );
+
+        rig.on_key_down(PawSide::Right);
+        rig.tick(0.05, false, PetExpression::Neutral);
+        let woken_pose = rig.pose(PetExpression::Neutral);
+        assert_eq!(woken_pose.pacing, FpsPacingTier::Active);
+        assert!(
+            (woken_pose.elapsed_secs - (frozen_elapsed + 0.05)).abs() < 1e-4,
+            "elapsed_secs must resume monotonically upon waking from DeepSleepStatic"
+        );
     }
 }

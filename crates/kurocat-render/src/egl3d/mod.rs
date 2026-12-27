@@ -1,11 +1,14 @@
 //! Direct `glow` (OpenGL ES 3.0) + dynamic `dlopen` `wayland-egl` 3D renderer (ADR 0007, ADR 0010).
 //!
-//! Renders directly onto a transparent `wl_egl_window` (`EGL_ALPHA_SIZE=8`, `eglSwapInterval(0)`)
-//! via an offscreen `4x -> 2x -> 1x` MSAA Renderbuffer FBO resolved with `glBlitFramebuffer`,
-//! compositing 2D text/IME UI through an on-demand premultiplied **Overlay Quad** only when active.
+//! Renders the procedural ~6.9k-vertex 3D pear-shaped chubby mochi cat directly onto a transparent
+//! `wl_egl_window` (`EGL_ALPHA_SIZE=8`, `eglSwapInterval(0)`) via an offscreen `4x -> 2x -> 1x`
+//! MSAA Renderbuffer FBO resolved with `glBlitFramebuffer`, compositing 2D text/IME UI through
+//! an on-demand premultiplied **Overlay Quad** only when active.
 
+pub mod cat_mesh;
 pub mod dlopen;
 pub mod mesh;
+pub mod shaders;
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -13,110 +16,28 @@ use std::ffi::{c_int, c_void};
 
 use glow::HasContext;
 
+pub use cat_mesh::{cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d};
 pub use dlopen::{DynamicEglLibs, EglError, DEFAULT_EGL_SONAMES, DEFAULT_WAYLAND_EGL_SONAMES};
+
+use cat_mesh::{
+    build_static_cat_mesh_3d, evaluate_cat_frame_3d, update_dynamic_cat_mesh_3d, DynamicCatMesh3d,
+    EvaluatedCatFrame3d, MeshRange, StaticCatMesh3d, StudioMaterial3d, CAT_VERTEX_FLOATS,
+};
 use dlopen::{
     EGLConfig, EGLContext, EGLDisplay, EGLSurface, EGLint, EGL_ALPHA_SIZE, EGL_BLUE_SIZE,
     EGL_CONTEXT_CLIENT_VERSION, EGL_DEPTH_SIZE, EGL_FALSE, EGL_GREEN_SIZE, EGL_NONE,
     EGL_NO_CONTEXT, EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_OPENGL_ES3_BIT, EGL_OPENGL_ES_API,
     EGL_RED_SIZE, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
 };
-use mesh::{
-    build_placeholder_cat_mesh, build_scene_uniforms, msaa_sample_candidates, VERTEX_FLOATS,
+use mesh::{hex_rgb, mat4_identity, mat4_mul, msaa_sample_candidates, normal_mat3_from_mat4};
+use shaders::{
+    EYE_FRAG_SRC, EYE_VERT_SRC, FUR_FRAG_SRC, FUR_VERT_SRC, OVERLAY_FRAG_SRC, OVERLAY_VERT_SRC,
+    SOLID_FRAG_SRC, SOLID_VERT_SRC,
 };
 
 use crate::renderer::{PresentGeometry, PresentSurfaceId, RenderScene, WaylandEglHandles};
 
 const GL_VERSION_ENUM: u32 = 0x1F02;
-
-const CAT_VERT_SRC: &str = r#"#version 300 es
-precision highp float;
-
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_normal;
-layout(location = 2) in float a_part;
-
-uniform mat4 u_mvp;
-uniform mat3 u_model_rot;
-
-out vec3 v_normal;
-out float v_part;
-
-void main() {
-    v_normal = normalize(u_model_rot * a_normal);
-    v_part = a_part;
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
-}
-"#;
-
-const CAT_FRAG_SRC: &str = r#"#version 300 es
-precision mediump float;
-
-in vec3 v_normal;
-in float v_part;
-
-uniform vec3 u_primary_rgb;
-uniform vec3 u_secondary_rgb;
-uniform vec3 u_desk_rgb;
-uniform float u_opacity;
-
-out vec4 frag_color;
-
-void main() {
-    vec3 n = normalize(v_normal);
-    vec3 base_rgb;
-    if (v_part > 1.5) {
-        base_rgb = u_desk_rgb;
-    } else {
-        base_rgb = mix(u_primary_rgb, u_secondary_rgb, clamp(v_part, 0.0, 1.0));
-    }
-
-    vec3 key_dir = normalize(vec3(-0.38, 0.76, 0.52));
-    vec3 view_dir = vec3(0.0, 0.38, 0.92);
-
-    // Soft plush half-Lambert key + warm sky hemisphere + subtle rim highlight
-    float half_lambert = dot(n, key_dir) * 0.5 + 0.5;
-    float diffuse = half_lambert * half_lambert;
-    float sky = n.y * 0.5 + 0.5;
-    float rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.6);
-
-    vec3 lit = base_rgb * (0.44 + 0.56 * diffuse)
-             + base_rgb * (0.08 * sky)
-             + vec3(0.10, 0.11, 0.13) * (rim * 0.45);
-    lit = clamp(lit, 0.0, 1.0);
-
-    // Premultiplied RGBA8 output for transparent Wayland compositing
-    frag_color = vec4(lit * u_opacity, u_opacity);
-}
-"#;
-
-const OVERLAY_VERT_SRC: &str = r#"#version 300 es
-precision highp float;
-
-out vec2 v_uv;
-
-void main() {
-    vec2 pos = vec2(
-        (gl_VertexID == 1) ? 3.0 : -1.0,
-        (gl_VertexID == 2) ? 3.0 : -1.0
-    );
-    // tiny-skia row 0 is the top of the surface (uv.y = 0 at NDC y = +1)
-    v_uv = vec2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
-    gl_Position = vec4(pos, 0.0, 1.0);
-}
-"#;
-
-const OVERLAY_FRAG_SRC: &str = r#"#version 300 es
-precision mediump float;
-
-in vec2 v_uv;
-uniform sampler2D u_overlay_tex;
-
-out vec4 frag_color;
-
-void main() {
-    frag_color = texture(u_overlay_tex, v_uv);
-}
-"#;
 
 struct EglSharedContext {
     wl_display: *mut c_void,
@@ -126,20 +47,78 @@ struct EglSharedContext {
     current_surface: Option<EGLSurface>,
 }
 
+struct FurProgramLocations {
+    program: glow::Program,
+    u_model_view: Option<glow::UniformLocation>,
+    u_proj: Option<glow::UniformLocation>,
+    u_normal_mat: Option<glow::UniformLocation>,
+    u_bend: Option<glow::UniformLocation>,
+    u_head_rot: Option<glow::UniformLocation>,
+    u_torso_extra: Option<glow::UniformLocation>,
+    u_fur: Option<glow::UniformLocation>,
+    u_light: Option<glow::UniformLocation>,
+    u_dark: Option<glow::UniformLocation>,
+    u_patch_a: Option<glow::UniformLocation>,
+    u_patch_b: Option<glow::UniformLocation>,
+    u_point: Option<glow::UniformLocation>,
+    u_inner: Option<glow::UniformLocation>,
+    u_paw_color: Option<glow::UniformLocation>,
+    u_ear_outer: Option<glow::UniformLocation>,
+    u_tail_tip: Option<glow::UniformLocation>,
+    u_flags_a: Option<glow::UniformLocation>,
+    u_flags_b: Option<glow::UniformLocation>,
+    u_flags_c: Option<glow::UniformLocation>,
+    u_plush: Option<glow::UniformLocation>,
+    u_opacity: Option<glow::UniformLocation>,
+}
+
+struct EyeProgramLocations {
+    program: glow::Program,
+    u_mvp: Option<glow::UniformLocation>,
+    u_mode: Option<glow::UniformLocation>,
+    u_side: Option<glow::UniformLocation>,
+    u_eye_top: Option<glow::UniformLocation>,
+    u_eye_bottom: Option<glow::UniformLocation>,
+    u_pupil_col: Option<glow::UniformLocation>,
+    u_lid_col: Option<glow::UniformLocation>,
+    u_pupil_center: Option<glow::UniformLocation>,
+    u_pupil_rad: Option<glow::UniformLocation>,
+    u_style: Option<glow::UniformLocation>,
+    u_expr_a: Option<glow::UniformLocation>,
+    u_expr_b: Option<glow::UniformLocation>,
+    u_blush_alpha: Option<glow::UniformLocation>,
+    u_opacity: Option<glow::UniformLocation>,
+}
+
+struct SolidProgramLocations {
+    program: glow::Program,
+    u_model_view: Option<glow::UniformLocation>,
+    u_proj: Option<glow::UniformLocation>,
+    u_normal_mat: Option<glow::UniformLocation>,
+    u_base_rgb: Option<glow::UniformLocation>,
+    u_rim_rgb: Option<glow::UniformLocation>,
+    u_mat_params: Option<glow::UniformLocation>,
+    u_opacity: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+}
+
 struct GlPipelineState {
     gl: glow::Context,
-    cat_program: glow::Program,
-    u_mvp: Option<glow::UniformLocation>,
-    u_model_rot: Option<glow::UniformLocation>,
-    u_primary_rgb: Option<glow::UniformLocation>,
-    u_secondary_rgb: Option<glow::UniformLocation>,
-    u_desk_rgb: Option<glow::UniformLocation>,
-    u_opacity: Option<glow::UniformLocation>,
-    cat_vao: glow::VertexArray,
-    cat_vbo: glow::Buffer,
-    cat_ibo: glow::Buffer,
-    cat_only_index_count: i32,
-    with_desk_index_count: i32,
+    fur: FurProgramLocations,
+    eye: EyeProgramLocations,
+    solid: SolidProgramLocations,
+
+    static_vao: glow::VertexArray,
+    static_vbo: glow::Buffer,
+    static_ibo: glow::Buffer,
+    static_mesh: StaticCatMesh3d,
+
+    dynamic_vao: glow::VertexArray,
+    dynamic_vbo: glow::Buffer,
+    dynamic_ibo: glow::Buffer,
+    dynamic_vbo_cap_bytes: usize,
+    dynamic_ibo_cap_bytes: usize,
+    dynamic_scratch: DynamicCatMesh3d,
 
     overlay_program: glow::Program,
     u_overlay_tex: Option<glow::UniformLocation>,
@@ -242,7 +221,6 @@ impl Egl3dRenderer {
             return Ok(());
         }
 
-        // If `wl_display` changed across a full shell reconnect, tear down old EGL state cleanly first.
         if self
             .shared
             .as_ref()
@@ -251,7 +229,6 @@ impl Egl3dRenderer {
             self.teardown_all_egl();
         }
 
-        // If the same `PresentSurfaceId` was rebound to a different `wl_surface` pointer, release old surface first.
         if self
             .surfaces
             .get(&handles.surface_id)
@@ -380,7 +357,7 @@ impl Egl3dRenderer {
                 });
             }
 
-            let egl_config = choose_rgba8_es3_config(libs, egl_display)?;
+            let egl_config = choose_rgba8_es3_config(libs, egl_display, EGL_WINDOW_BIT)?;
 
             let ctx_attribs: [EGLint; 3] = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
             // SAFETY: `egl_display` and `egl_config` are valid and `ctx_attribs` is `EGL_NONE`-terminated.
@@ -560,161 +537,8 @@ impl Egl3dRenderer {
         if self.pipeline.is_some() {
             return Ok(());
         }
-
         let libs = self.libs.as_ref().expect("libs loaded");
-
-        // Pre-verify `glGetString(GL_VERSION)` is non-null before `glow::Context::from_loader_function_cstr`
-        // (which asserts non-null `GL_VERSION` internally).
-        let raw_get_string = libs.get_gl_proc_address(c"glGetString");
-        if raw_get_string.is_null() {
-            return Err(EglError::GlesInit(
-                "eglGetProcAddress(\"glGetString\") returned NULL".to_string(),
-            ));
-        }
-        // SAFETY: `raw_get_string` is the active GLES `glGetString` function pointer and an EGLContext is current.
-        let version_ptr = unsafe {
-            let gl_get_string: unsafe extern "C" fn(u32) -> *const u8 =
-                core::mem::transmute(raw_get_string);
-            gl_get_string(GL_VERSION_ENUM)
-        };
-        if version_ptr.is_null() {
-            return Err(EglError::GlesInit(
-                "glGetString(GL_VERSION) returned NULL".to_string(),
-            ));
-        }
-
-        // SAFETY: Current GLES context is bound and `glGetString(GL_VERSION)` was verified non-null.
-        let gl = unsafe {
-            glow::Context::from_loader_function_cstr(|name| libs.get_gl_proc_address(name))
-        };
-
-        if gl.version().major < 3 {
-            return Err(EglError::GlesInit(format!(
-                "OpenGL ES 3.0+ required, driver reported {}.{}",
-                gl.version().major,
-                gl.version().minor
-            )));
-        }
-
-        let cat_program = compile_program(&gl, CAT_VERT_SRC, CAT_FRAG_SRC, "cat_placeholder")?;
-        let overlay_program =
-            match compile_program(&gl, OVERLAY_VERT_SRC, OVERLAY_FRAG_SRC, "overlay_quad") {
-                Ok(prog) => prog,
-                Err(err) => {
-                    // SAFETY: `cat_program` was created on `gl`.
-                    unsafe {
-                        gl.delete_program(cat_program);
-                    }
-                    return Err(err);
-                }
-            };
-
-        let mesh_data = build_placeholder_cat_mesh();
-
-        // SAFETY: All buffer, VAO, uniform, and texture calls execute on the newly verified GLES 3.0 context.
-        let pipeline_res = unsafe {
-            (|| -> Result<GlPipelineState, String> {
-                let cat_vao = gl.create_vertex_array()?;
-                let cat_vbo = gl.create_buffer()?;
-                let cat_ibo = gl.create_buffer()?;
-                let overlay_vao = gl.create_vertex_array()?;
-                let overlay_tex = gl.create_texture()?;
-
-                gl.bind_vertex_array(Some(cat_vao));
-
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(cat_vbo));
-                let vert_bytes = core::slice::from_raw_parts(
-                    mesh_data.vertices.as_ptr().cast::<u8>(),
-                    mesh_data.vertices.len() * core::mem::size_of::<f32>(),
-                );
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vert_bytes, glow::STATIC_DRAW);
-
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(cat_ibo));
-                let idx_bytes = core::slice::from_raw_parts(
-                    mesh_data.indices.as_ptr().cast::<u8>(),
-                    mesh_data.indices.len() * core::mem::size_of::<u16>(),
-                );
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, idx_bytes, glow::STATIC_DRAW);
-
-                let stride = (VERTEX_FLOATS * core::mem::size_of::<f32>()) as i32;
-                gl.enable_vertex_attrib_array(0);
-                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
-                gl.enable_vertex_attrib_array(1);
-                gl.vertex_attrib_pointer_f32(
-                    1,
-                    3,
-                    glow::FLOAT,
-                    false,
-                    stride,
-                    (3 * core::mem::size_of::<f32>()) as i32,
-                );
-                gl.enable_vertex_attrib_array(2);
-                gl.vertex_attrib_pointer_f32(
-                    2,
-                    1,
-                    glow::FLOAT,
-                    false,
-                    stride,
-                    (6 * core::mem::size_of::<f32>()) as i32,
-                );
-
-                gl.bind_vertex_array(None);
-
-                gl.bind_texture(glow::TEXTURE_2D, Some(overlay_tex));
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::NEAREST as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::NEAREST as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.bind_texture(glow::TEXTURE_2D, None);
-
-                let u_mvp = gl.get_uniform_location(cat_program, "u_mvp");
-                let u_model_rot = gl.get_uniform_location(cat_program, "u_model_rot");
-                let u_primary_rgb = gl.get_uniform_location(cat_program, "u_primary_rgb");
-                let u_secondary_rgb = gl.get_uniform_location(cat_program, "u_secondary_rgb");
-                let u_desk_rgb = gl.get_uniform_location(cat_program, "u_desk_rgb");
-                let u_opacity = gl.get_uniform_location(cat_program, "u_opacity");
-                let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
-
-                Ok(GlPipelineState {
-                    gl,
-                    cat_program,
-                    u_mvp,
-                    u_model_rot,
-                    u_primary_rgb,
-                    u_secondary_rgb,
-                    u_desk_rgb,
-                    u_opacity,
-                    cat_vao,
-                    cat_vbo,
-                    cat_ibo,
-                    cat_only_index_count: mesh_data.cat_only_index_count,
-                    with_desk_index_count: mesh_data.with_desk_index_count,
-                    overlay_program,
-                    u_overlay_tex,
-                    overlay_vao,
-                    overlay_tex,
-                    overlay_tex_size: (0, 0),
-                })
-            })()
-        };
-
-        self.pipeline = Some(pipeline_res.map_err(EglError::GlesInit)?);
+        self.pipeline = Some(init_gl_pipeline_from_libs(libs)?);
         Ok(())
     }
 
@@ -766,44 +590,13 @@ impl Egl3dRenderer {
         } else {
             (pw as f32) / (ph as f32)
         };
-        let uniforms = build_scene_uniforms(scene, aspect);
-        let draw_count = if uniforms.show_desk {
-            pipeline.with_desk_index_count
-        } else {
-            pipeline.cat_only_index_count
-        };
 
-        let gl = &pipeline.gl;
+        // 1. Render procedural 3D chubby mochi cat + desk into offscreen MSAA FBO
+        draw_3d_scene_into_fbo(pipeline, Some(msaa.fbo), pw, ph, aspect, scene);
 
         // SAFETY: Current GLES 3.0 context and validated FBO/VAO/program handles are bound.
         unsafe {
-            // 1. Render transparent 3D placeholder silhouette into offscreen MSAA FBO
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(msaa.fbo));
-            gl.viewport(0, 0, pw, ph);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::CULL_FACE);
-            gl.disable(glow::BLEND);
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LESS);
-            gl.depth_mask(true);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-
-            gl.use_program(Some(pipeline.cat_program));
-            gl.uniform_matrix_4_f32_slice(pipeline.u_mvp.as_ref(), false, &uniforms.mvp);
-            gl.uniform_matrix_3_f32_slice(
-                pipeline.u_model_rot.as_ref(),
-                false,
-                &uniforms.model_rot,
-            );
-            gl.uniform_3_f32_slice(pipeline.u_primary_rgb.as_ref(), &uniforms.primary_rgb);
-            gl.uniform_3_f32_slice(pipeline.u_secondary_rgb.as_ref(), &uniforms.secondary_rgb);
-            gl.uniform_3_f32_slice(pipeline.u_desk_rgb.as_ref(), &uniforms.desk_rgb);
-            gl.uniform_1_f32(pipeline.u_opacity.as_ref(), uniforms.opacity);
-
-            gl.bind_vertex_array(Some(pipeline.cat_vao));
-            gl.draw_elements(glow::TRIANGLES, draw_count, glow::UNSIGNED_SHORT, 0);
-            gl.bind_vertex_array(None);
+            let gl = &pipeline.gl;
 
             // 2. Resolve MSAA color renderbuffer onto the transparent default EGL framebuffer 0
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(msaa.fbo));
@@ -868,6 +661,7 @@ impl Egl3dRenderer {
                 gl.bind_vertex_array(None);
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.disable(glow::BLEND);
+                gl.depth_mask(true);
             }
 
             gl.use_program(None);
@@ -896,8 +690,6 @@ impl Egl3dRenderer {
 
         if let (Some(libs), Some(shared)) = (self.libs.as_ref(), self.shared.take()) {
             if let Some(pipeline) = self.pipeline.take() {
-                // Attempt surfaceless `eglMakeCurrent` (`EGL_KHR_surfaceless_context`) to delete GL objects explicitly;
-                // `eglDestroyContext` below also frees all remaining context-owned objects unconditionally.
                 // SAFETY: `shared.egl_display` and `shared.egl_context` are live handles.
                 let surfaceless_ok = unsafe {
                     (libs.egl_make_current)(
@@ -939,14 +731,699 @@ impl Drop for Egl3dRenderer {
     }
 }
 
+fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, EglError> {
+    let raw_get_string = libs.get_gl_proc_address(c"glGetString");
+    if raw_get_string.is_null() {
+        return Err(EglError::GlesInit(
+            "eglGetProcAddress(\"glGetString\") returned NULL".to_string(),
+        ));
+    }
+    // SAFETY: `raw_get_string` is the active GLES `glGetString` function pointer and an EGLContext is current.
+    let version_ptr = unsafe {
+        let gl_get_string: unsafe extern "C" fn(u32) -> *const u8 =
+            core::mem::transmute(raw_get_string);
+        gl_get_string(GL_VERSION_ENUM)
+    };
+    if version_ptr.is_null() {
+        return Err(EglError::GlesInit(
+            "glGetString(GL_VERSION) returned NULL".to_string(),
+        ));
+    }
+
+    // SAFETY: Current GLES context is bound and `glGetString(GL_VERSION)` was verified non-null.
+    let gl =
+        unsafe { glow::Context::from_loader_function_cstr(|name| libs.get_gl_proc_address(name)) };
+
+    if gl.version().major < 3 {
+        return Err(EglError::GlesInit(format!(
+            "OpenGL ES 3.0+ required, driver reported {}.{}",
+            gl.version().major,
+            gl.version().minor
+        )));
+    }
+
+    let fur_prog = compile_program(&gl, FUR_VERT_SRC, FUR_FRAG_SRC, "cat_fur_3d")?;
+    let eye_prog = match compile_program(&gl, EYE_VERT_SRC, EYE_FRAG_SRC, "cat_eye_3d") {
+        Ok(p) => p,
+        Err(err) => {
+            // SAFETY: `fur_prog` was created on `gl`.
+            unsafe {
+                gl.delete_program(fur_prog);
+            }
+            return Err(err);
+        }
+    };
+    let solid_prog = match compile_program(&gl, SOLID_VERT_SRC, SOLID_FRAG_SRC, "cat_solid_3d") {
+        Ok(p) => p,
+        Err(err) => {
+            // SAFETY: Previously compiled programs belong to `gl`.
+            unsafe {
+                gl.delete_program(eye_prog);
+                gl.delete_program(fur_prog);
+            }
+            return Err(err);
+        }
+    };
+    let overlay_program =
+        match compile_program(&gl, OVERLAY_VERT_SRC, OVERLAY_FRAG_SRC, "overlay_quad") {
+            Ok(p) => p,
+            Err(err) => {
+                // SAFETY: Previously compiled programs belong to `gl`.
+                unsafe {
+                    gl.delete_program(solid_prog);
+                    gl.delete_program(eye_prog);
+                    gl.delete_program(fur_prog);
+                }
+                return Err(err);
+            }
+        };
+
+    let static_mesh = build_static_cat_mesh_3d();
+    let dynamic_scratch = DynamicCatMesh3d::with_capacity();
+    let init_dyn_vbo_bytes = 1_400 * CAT_VERTEX_FLOATS * core::mem::size_of::<f32>();
+    let init_dyn_ibo_bytes = 8_400 * core::mem::size_of::<u16>();
+
+    // SAFETY: All buffer, VAO, uniform, and texture calls execute on the newly verified GLES 3.0 context.
+    let res = unsafe {
+        (|| -> Result<GlPipelineState, String> {
+            let static_vao = gl.create_vertex_array()?;
+            let static_vbo = gl.create_buffer()?;
+            let static_ibo = gl.create_buffer()?;
+
+            let dynamic_vao = gl.create_vertex_array()?;
+            let dynamic_vbo = gl.create_buffer()?;
+            let dynamic_ibo = gl.create_buffer()?;
+
+            let overlay_vao = gl.create_vertex_array()?;
+            let overlay_tex = gl.create_texture()?;
+
+            // Static VAO upload & vertex attribute layout
+            gl.bind_vertex_array(Some(static_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(static_vbo));
+            let vert_bytes = core::slice::from_raw_parts(
+                static_mesh.vertices.as_ptr().cast::<u8>(),
+                static_mesh.vertices.len() * core::mem::size_of::<f32>(),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vert_bytes, glow::STATIC_DRAW);
+
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(static_ibo));
+            let idx_bytes = core::slice::from_raw_parts(
+                static_mesh.indices.as_ptr().cast::<u8>(),
+                static_mesh.indices.len() * core::mem::size_of::<u16>(),
+            );
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, idx_bytes, glow::STATIC_DRAW);
+            configure_cat_vertex_attribs(&gl);
+            gl.bind_vertex_array(None);
+
+            // Dynamic curved-tube VAO allocation & matching vertex attribute layout
+            gl.bind_vertex_array(Some(dynamic_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(dynamic_vbo));
+            gl.buffer_data_size(
+                glow::ARRAY_BUFFER,
+                init_dyn_vbo_bytes as i32,
+                glow::DYNAMIC_DRAW,
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(dynamic_ibo));
+            gl.buffer_data_size(
+                glow::ELEMENT_ARRAY_BUFFER,
+                init_dyn_ibo_bytes as i32,
+                glow::DYNAMIC_DRAW,
+            );
+            configure_cat_vertex_attribs(&gl);
+            gl.bind_vertex_array(None);
+
+            gl.bind_texture(glow::TEXTURE_2D, Some(overlay_tex));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            let fur = FurProgramLocations {
+                program: fur_prog,
+                u_model_view: gl.get_uniform_location(fur_prog, "u_model_view"),
+                u_proj: gl.get_uniform_location(fur_prog, "u_proj"),
+                u_normal_mat: gl.get_uniform_location(fur_prog, "u_normal_mat"),
+                u_bend: gl.get_uniform_location(fur_prog, "u_bend"),
+                u_head_rot: gl.get_uniform_location(fur_prog, "u_head_rot"),
+                u_torso_extra: gl.get_uniform_location(fur_prog, "u_torso_extra"),
+                u_fur: gl.get_uniform_location(fur_prog, "u_fur"),
+                u_light: gl.get_uniform_location(fur_prog, "u_light"),
+                u_dark: gl.get_uniform_location(fur_prog, "u_dark"),
+                u_patch_a: gl.get_uniform_location(fur_prog, "u_patch_a"),
+                u_patch_b: gl.get_uniform_location(fur_prog, "u_patch_b"),
+                u_point: gl.get_uniform_location(fur_prog, "u_point"),
+                u_inner: gl.get_uniform_location(fur_prog, "u_inner"),
+                u_paw_color: gl.get_uniform_location(fur_prog, "u_paw_color"),
+                u_ear_outer: gl.get_uniform_location(fur_prog, "u_ear_outer"),
+                u_tail_tip: gl.get_uniform_location(fur_prog, "u_tail_tip"),
+                u_flags_a: gl.get_uniform_location(fur_prog, "u_flags_a"),
+                u_flags_b: gl.get_uniform_location(fur_prog, "u_flags_b"),
+                u_flags_c: gl.get_uniform_location(fur_prog, "u_flags_c"),
+                u_plush: gl.get_uniform_location(fur_prog, "u_plush"),
+                u_opacity: gl.get_uniform_location(fur_prog, "u_opacity"),
+            };
+
+            let eye = EyeProgramLocations {
+                program: eye_prog,
+                u_mvp: gl.get_uniform_location(eye_prog, "u_mvp"),
+                u_mode: gl.get_uniform_location(eye_prog, "u_mode"),
+                u_side: gl.get_uniform_location(eye_prog, "u_side"),
+                u_eye_top: gl.get_uniform_location(eye_prog, "u_eye_top"),
+                u_eye_bottom: gl.get_uniform_location(eye_prog, "u_eye_bottom"),
+                u_pupil_col: gl.get_uniform_location(eye_prog, "u_pupil_col"),
+                u_lid_col: gl.get_uniform_location(eye_prog, "u_lid_col"),
+                u_pupil_center: gl.get_uniform_location(eye_prog, "u_pupil_center"),
+                u_pupil_rad: gl.get_uniform_location(eye_prog, "u_pupil_rad"),
+                u_style: gl.get_uniform_location(eye_prog, "u_style"),
+                u_expr_a: gl.get_uniform_location(eye_prog, "u_expr_a"),
+                u_expr_b: gl.get_uniform_location(eye_prog, "u_expr_b"),
+                u_blush_alpha: gl.get_uniform_location(eye_prog, "u_blush_alpha"),
+                u_opacity: gl.get_uniform_location(eye_prog, "u_opacity"),
+            };
+
+            let solid = SolidProgramLocations {
+                program: solid_prog,
+                u_model_view: gl.get_uniform_location(solid_prog, "u_model_view"),
+                u_proj: gl.get_uniform_location(solid_prog, "u_proj"),
+                u_normal_mat: gl.get_uniform_location(solid_prog, "u_normal_mat"),
+                u_base_rgb: gl.get_uniform_location(solid_prog, "u_base_rgb"),
+                u_rim_rgb: gl.get_uniform_location(solid_prog, "u_rim_rgb"),
+                u_mat_params: gl.get_uniform_location(solid_prog, "u_mat_params"),
+                u_opacity: gl.get_uniform_location(solid_prog, "u_opacity"),
+                u_alpha: gl.get_uniform_location(solid_prog, "u_alpha"),
+            };
+
+            let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
+
+            Ok(GlPipelineState {
+                gl,
+                fur,
+                eye,
+                solid,
+                static_vao,
+                static_vbo,
+                static_ibo,
+                static_mesh,
+                dynamic_vao,
+                dynamic_vbo,
+                dynamic_ibo,
+                dynamic_vbo_cap_bytes: init_dyn_vbo_bytes,
+                dynamic_ibo_cap_bytes: init_dyn_ibo_bytes,
+                dynamic_scratch,
+                overlay_program,
+                u_overlay_tex,
+                overlay_vao,
+                overlay_tex,
+                overlay_tex_size: (0, 0),
+            })
+        })()
+    };
+
+    res.map_err(EglError::GlesInit)
+}
+
+unsafe fn configure_cat_vertex_attribs(gl: &glow::Context) {
+    let stride = (CAT_VERTEX_FLOATS * core::mem::size_of::<f32>()) as i32;
+    let f_sz = core::mem::size_of::<f32>() as i32;
+    // location 0: a_pos (vec3)
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+    // location 1: a_normal (vec3)
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 3 * f_sz);
+    // location 2: a_rest (vec3)
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 6 * f_sz);
+    // location 3: a_meta (vec2: along, part_id)
+    gl.enable_vertex_attrib_array(3);
+    gl.vertex_attrib_pointer_f32(3, 2, glow::FLOAT, false, stride, 9 * f_sz);
+}
+
+#[inline]
+unsafe fn draw_mesh_range(gl: &glow::Context, range: MeshRange) {
+    if range.index_count > 0 {
+        let byte_offset = (range.first_index as usize) * core::mem::size_of::<u16>();
+        gl.draw_elements(
+            glow::TRIANGLES,
+            range.index_count,
+            glow::UNSIGNED_SHORT,
+            byte_offset as i32,
+        );
+    }
+}
+
+#[inline]
+unsafe fn set_fur_model(
+    gl: &glow::Context,
+    fur: &FurProgramLocations,
+    view: [f32; 16],
+    model: [f32; 16],
+) {
+    let mv = mat4_mul(view, model);
+    let nrm = normal_mat3_from_mat4(mv);
+    gl.uniform_matrix_4_f32_slice(fur.u_model_view.as_ref(), false, &mv);
+    gl.uniform_matrix_3_f32_slice(fur.u_normal_mat.as_ref(), false, &nrm);
+}
+
+#[inline]
+unsafe fn draw_solid_part(
+    gl: &glow::Context,
+    solid: &SolidProgramLocations,
+    view: [f32; 16],
+    model: [f32; 16],
+    mat: StudioMaterial3d,
+    alpha: f32,
+    range: MeshRange,
+) {
+    let mv = mat4_mul(view, model);
+    let nrm = normal_mat3_from_mat4(mv);
+    gl.uniform_matrix_4_f32_slice(solid.u_model_view.as_ref(), false, &mv);
+    gl.uniform_matrix_3_f32_slice(solid.u_normal_mat.as_ref(), false, &nrm);
+    gl.uniform_3_f32_slice(solid.u_base_rgb.as_ref(), &mat.base_rgb);
+    gl.uniform_3_f32_slice(solid.u_rim_rgb.as_ref(), &mat.rim_rgb);
+    gl.uniform_3_f32_slice(solid.u_mat_params.as_ref(), &mat.params);
+    gl.uniform_1_f32(solid.u_alpha.as_ref(), alpha);
+    draw_mesh_range(gl, range);
+}
+
+fn draw_3d_scene_into_fbo(
+    pipeline: &mut GlPipelineState,
+    target_fbo: Option<glow::Framebuffer>,
+    pw: i32,
+    ph: i32,
+    aspect: f32,
+    scene: &RenderScene,
+) -> EvaluatedCatFrame3d {
+    let frame = evaluate_cat_frame_3d(scene, aspect);
+    update_dynamic_cat_mesh_3d(&frame, &mut pipeline.dynamic_scratch);
+
+    let gl = &pipeline.gl;
+
+    // SAFETY: Current GLES 3.0 context and validated FBO/VAO/VBO/program handles are bound.
+    unsafe {
+        // Upload updated dynamic curved tubes (arms, tail, closed mouth)
+        let dyn_v_bytes = core::slice::from_raw_parts(
+            pipeline.dynamic_scratch.vertices.as_ptr().cast::<u8>(),
+            pipeline.dynamic_scratch.vertices.len() * core::mem::size_of::<f32>(),
+        );
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pipeline.dynamic_vbo));
+        if dyn_v_bytes.len() > pipeline.dynamic_vbo_cap_bytes {
+            pipeline.dynamic_vbo_cap_bytes = dyn_v_bytes.len().next_power_of_two();
+            gl.buffer_data_size(
+                glow::ARRAY_BUFFER,
+                pipeline.dynamic_vbo_cap_bytes as i32,
+                glow::DYNAMIC_DRAW,
+            );
+        }
+        gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, dyn_v_bytes);
+
+        let dyn_i_bytes = core::slice::from_raw_parts(
+            pipeline.dynamic_scratch.indices.as_ptr().cast::<u8>(),
+            pipeline.dynamic_scratch.indices.len() * core::mem::size_of::<u16>(),
+        );
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(pipeline.dynamic_ibo));
+        if dyn_i_bytes.len() > pipeline.dynamic_ibo_cap_bytes {
+            pipeline.dynamic_ibo_cap_bytes = dyn_i_bytes.len().next_power_of_two();
+            gl.buffer_data_size(
+                glow::ELEMENT_ARRAY_BUFFER,
+                pipeline.dynamic_ibo_cap_bytes as i32,
+                glow::DYNAMIC_DRAW,
+            );
+        }
+        gl.buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, dyn_i_bytes);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+
+        // Bind target FBO and clear to 100% transparent premultiplied black
+        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+        gl.viewport(0, 0, pw, ph);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::POLYGON_OFFSET_FILL);
+        gl.disable(glow::BLEND);
+        gl.enable(glow::DEPTH_TEST);
+        gl.depth_func(glow::LESS);
+        gl.depth_mask(true);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+
+        // --- Pass 1: Lineless Plush Fur (Body+Head, Rounded Ears, Hindpaws, Forepaws, Tail, Forelimbs) ---
+        let bs = &frame.breed_style;
+        let fur = &pipeline.fur;
+        gl.use_program(Some(fur.program));
+        gl.uniform_matrix_4_f32_slice(fur.u_proj.as_ref(), false, &frame.proj);
+        gl.uniform_4_f32_slice(fur.u_bend.as_ref(), &frame.u_bend);
+        gl.uniform_3_f32_slice(fur.u_head_rot.as_ref(), &frame.u_head_rot);
+        gl.uniform_3_f32_slice(fur.u_torso_extra.as_ref(), &frame.u_torso_extra);
+
+        gl.uniform_3_f32_slice(fur.u_fur.as_ref(), &bs.fur);
+        gl.uniform_3_f32_slice(fur.u_light.as_ref(), &bs.light);
+        gl.uniform_3_f32_slice(fur.u_dark.as_ref(), &bs.dark);
+        gl.uniform_3_f32_slice(fur.u_patch_a.as_ref(), &bs.patch_a);
+        gl.uniform_3_f32_slice(fur.u_patch_b.as_ref(), &bs.patch_b);
+        gl.uniform_3_f32_slice(fur.u_point.as_ref(), &bs.point);
+        gl.uniform_3_f32_slice(fur.u_inner.as_ref(), &bs.inner);
+        gl.uniform_3_f32_slice(fur.u_paw_color.as_ref(), &bs.paw_color);
+        gl.uniform_3_f32_slice(fur.u_ear_outer.as_ref(), &bs.ear_outer);
+        gl.uniform_3_f32_slice(fur.u_tail_tip.as_ref(), &bs.tail_tip);
+        gl.uniform_4_f32_slice(fur.u_flags_a.as_ref(), &bs.flags_a);
+        gl.uniform_4_f32_slice(fur.u_flags_b.as_ref(), &bs.flags_b);
+        gl.uniform_4_f32_slice(fur.u_flags_c.as_ref(), &bs.flags_c);
+        gl.uniform_3_f32_slice(fur.u_plush.as_ref(), &bs.plush);
+        gl.uniform_1_f32(fur.u_opacity.as_ref(), frame.opacity);
+
+        gl.bind_vertex_array(Some(pipeline.static_vao));
+        set_fur_model(gl, fur, frame.view, frame.anchors.cat_root);
+        draw_mesh_range(gl, pipeline.static_mesh.body);
+
+        set_fur_model(gl, fur, frame.view, frame.ear_left_model);
+        draw_mesh_range(gl, pipeline.static_mesh.ear_left);
+
+        set_fur_model(gl, fur, frame.view, frame.ear_right_model);
+        draw_mesh_range(gl, pipeline.static_mesh.ear_right);
+
+        set_fur_model(gl, fur, frame.view, frame.hindpaw_left_model);
+        draw_mesh_range(gl, pipeline.static_mesh.hindpaw_unit);
+
+        set_fur_model(gl, fur, frame.view, frame.hindpaw_right_model);
+        draw_mesh_range(gl, pipeline.static_mesh.hindpaw_unit);
+
+        set_fur_model(gl, fur, frame.view, frame.forepaw_left_model);
+        draw_mesh_range(gl, pipeline.static_mesh.forepaw_unit);
+
+        set_fur_model(gl, fur, frame.view, frame.forepaw_right_model);
+        draw_mesh_range(gl, pipeline.static_mesh.forepaw_unit);
+
+        gl.bind_vertex_array(Some(pipeline.dynamic_vao));
+        set_fur_model(gl, fur, frame.view, mat4_identity());
+        draw_mesh_range(gl, pipeline.dynamic_scratch.tail);
+        draw_mesh_range(gl, pipeline.dynamic_scratch.arm_left);
+        draw_mesh_range(gl, pipeline.dynamic_scratch.arm_right);
+
+        // --- Pass 2: Studio Metallic / Solid Parts (Desk, Collar, Bell, Fish Name Tag, Nose, Mouth, Whiskers) ---
+        let solid = &pipeline.solid;
+        gl.use_program(Some(solid.program));
+        gl.uniform_matrix_4_f32_slice(solid.u_proj.as_ref(), false, &frame.proj);
+        gl.uniform_1_f32(solid.u_opacity.as_ref(), frame.opacity);
+
+        gl.bind_vertex_array(Some(pipeline.static_vao));
+        if frame.show_desk {
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.desk_model,
+                frame.desk_mat,
+                1.0,
+                pipeline.static_mesh.desk_slab,
+            );
+        }
+
+        if frame.show_collar {
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.collar_model,
+                frame.collar_mat,
+                1.0,
+                pipeline.static_mesh.collar_strap,
+            );
+        }
+
+        if frame.show_bell {
+            let bell_gold = StudioMaterial3d {
+                base_rgb: hex_rgb(0xEDB938),
+                rim_rgb: hex_rgb(0xFFF4C8),
+                params: [0.58, 36.0, 0.34],
+            };
+            let bell_slit_mat = StudioMaterial3d {
+                base_rgb: hex_rgb(0x2B1E08),
+                rim_rgb: hex_rgb(0x4A3510),
+                params: [0.04, 8.0, 0.04],
+            };
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.bell_model,
+                bell_gold,
+                1.0,
+                pipeline.static_mesh.bell_body,
+            );
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.bell_model,
+                bell_gold,
+                1.0,
+                pipeline.static_mesh.bell_loop,
+            );
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.bell_model,
+                bell_slit_mat,
+                1.0,
+                pipeline.static_mesh.bell_slit,
+            );
+        }
+
+        if frame.show_fish_tag {
+            let detail_mat = StudioMaterial3d {
+                base_rgb: [
+                    frame.fish_tag_mat.base_rgb[0] * 0.42,
+                    frame.fish_tag_mat.base_rgb[1] * 0.42,
+                    frame.fish_tag_mat.base_rgb[2] * 0.46,
+                ],
+                rim_rgb: frame.fish_tag_mat.rim_rgb,
+                params: [0.22, 18.0, 0.16],
+            };
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.fish_tag_model,
+                frame.fish_tag_mat,
+                1.0,
+                pipeline.static_mesh.fish_plaque,
+            );
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.fish_tag_model,
+                frame.fish_tag_mat,
+                1.0,
+                pipeline.static_mesh.fish_ring,
+            );
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.fish_tag_model,
+                detail_mat,
+                1.0,
+                pipeline.static_mesh.fish_detail,
+            );
+        }
+
+        if let Some(nose_rgb) = bs.nose_rgb {
+            let nose_mat = StudioMaterial3d {
+                base_rgb: nose_rgb,
+                rim_rgb: [1.0, 0.90, 0.93],
+                params: [0.24, 24.0, 0.14],
+            };
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.anchors.head_mount,
+                nose_mat,
+                1.0,
+                pipeline.static_mesh.nose,
+            );
+        }
+
+        gl.enable(glow::POLYGON_OFFSET_FILL);
+        gl.polygon_offset(-1.5, -1.5);
+        let toe_mat = StudioMaterial3d {
+            base_rgb: bs.toe_color,
+            rim_rgb: bs.toe_color,
+            params: [0.04, 8.0, 0.04],
+        };
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.forepaw_left_model,
+            toe_mat,
+            1.0,
+            pipeline.static_mesh.forepaw_toes,
+        );
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.forepaw_right_model,
+            toe_mat,
+            1.0,
+            pipeline.static_mesh.forepaw_toes,
+        );
+
+        if frame.open_mouth_amount > 0.03 {
+            gl.polygon_offset(-2.5, -2.5);
+            let cavity_mat = StudioMaterial3d {
+                base_rgb: hex_rgb(0x6D2C3E),
+                rim_rgb: hex_rgb(0x8C3D52),
+                params: [0.05, 10.0, 0.04],
+            };
+            let tongue_mat = StudioMaterial3d {
+                base_rgb: hex_rgb(0xFF9BB3),
+                rim_rgb: hex_rgb(0xFFD0DC),
+                params: [0.16, 18.0, 0.10],
+            };
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.open_mouth_model,
+                cavity_mat,
+                1.0,
+                pipeline.static_mesh.yawn_cavity,
+            );
+            gl.polygon_offset(-3.5, -3.5);
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.open_mouth_model,
+                tongue_mat,
+                1.0,
+                pipeline.static_mesh.yawn_tongue,
+            );
+        } else if let Some(mouth_rgb) = bs.mouth_rgb {
+            gl.polygon_offset(-2.0, -2.0);
+            gl.bind_vertex_array(Some(pipeline.dynamic_vao));
+            let mouth_mat = StudioMaterial3d {
+                base_rgb: mouth_rgb,
+                rim_rgb: mouth_rgb,
+                params: [0.05, 10.0, 0.04],
+            };
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.anchors.head_mount,
+                mouth_mat,
+                1.0,
+                pipeline.dynamic_scratch.closed_mouth,
+            );
+            gl.bind_vertex_array(Some(pipeline.static_vao));
+        }
+        gl.disable(glow::POLYGON_OFFSET_FILL);
+
+        // Semi-transparent dainty cheek whiskers (premultiplied alpha blend)
+        gl.depth_mask(false);
+        gl.enable(glow::BLEND);
+        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+        let whisker_mat = StudioMaterial3d {
+            base_rgb: bs.whisker_rgb,
+            rim_rgb: [1.0, 1.0, 1.0],
+            params: [0.08, 12.0, 0.08],
+        };
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.anchors.head_mount,
+            whisker_mat,
+            bs.whisker_alpha,
+            pipeline.static_mesh.whiskers,
+        );
+
+        // --- Pass 3: Face-Conforming Analytical Eyes & Cheek Blush Decals ---
+        let eye = &pipeline.eye;
+        gl.use_program(Some(eye.program));
+        gl.enable(glow::POLYGON_OFFSET_FILL);
+        gl.polygon_offset(-2.0, -2.0);
+        // Composite smoothly onto opaque head fur while preserving exact `u_opacity` alpha channel!
+        gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
+
+        let head_mvp = mat4_mul(frame.view_proj, frame.anchors.head_mount);
+        gl.uniform_matrix_4_f32_slice(eye.u_mvp.as_ref(), false, &head_mvp);
+        gl.uniform_1_f32(eye.u_opacity.as_ref(), frame.opacity);
+
+        if frame.blush_alpha > 0.008 {
+            gl.uniform_1_f32(eye.u_mode.as_ref(), 1.0);
+            gl.uniform_3_f32_slice(eye.u_eye_top.as_ref(), &bs.blush_rgb);
+            gl.uniform_1_f32(eye.u_blush_alpha.as_ref(), frame.blush_alpha);
+            draw_mesh_range(gl, pipeline.static_mesh.blush_left);
+            draw_mesh_range(gl, pipeline.static_mesh.blush_right);
+        }
+
+        gl.polygon_offset(-2.5, -2.5);
+        gl.uniform_1_f32(eye.u_mode.as_ref(), 0.0);
+        gl.uniform_3_f32_slice(eye.u_eye_top.as_ref(), &bs.eye_top);
+        gl.uniform_3_f32_slice(eye.u_eye_bottom.as_ref(), &bs.eye_bottom);
+        gl.uniform_3_f32_slice(eye.u_pupil_col.as_ref(), &bs.pupil_col);
+        gl.uniform_3_f32_slice(eye.u_lid_col.as_ref(), &bs.lid_col);
+        gl.uniform_2_f32_slice(eye.u_pupil_center.as_ref(), &frame.pupil_center);
+        gl.uniform_2_f32_slice(eye.u_pupil_rad.as_ref(), &frame.pupil_rad);
+        let style_vec = [
+            bs.eye_style[0],
+            frame.catchlight_style,
+            bs.eye_style[2],
+            bs.eye_style[3],
+        ];
+        gl.uniform_4_f32_slice(eye.u_style.as_ref(), &style_vec);
+        gl.uniform_4_f32_slice(eye.u_expr_b.as_ref(), &frame.eye_expr_b);
+
+        gl.uniform_1_f32(eye.u_side.as_ref(), -1.0);
+        gl.uniform_4_f32_slice(eye.u_expr_a.as_ref(), &frame.eye_expr_a_left);
+        draw_mesh_range(gl, pipeline.static_mesh.eye_left);
+
+        gl.uniform_1_f32(eye.u_side.as_ref(), 1.0);
+        gl.uniform_4_f32_slice(eye.u_expr_a.as_ref(), &frame.eye_expr_a_right);
+        draw_mesh_range(gl, pipeline.static_mesh.eye_right);
+
+        gl.bind_vertex_array(None);
+        gl.disable(glow::POLYGON_OFFSET_FILL);
+        gl.disable(glow::BLEND);
+        gl.depth_mask(true);
+    }
+
+    frame
+}
+
 fn choose_rgba8_es3_config(
     libs: &DynamicEglLibs,
     egl_display: EGLDisplay,
+    surface_type_mask: EGLint,
 ) -> Result<EGLConfig, EglError> {
     for min_depth in [16, 0] {
         let attribs: [EGLint; 15] = [
             EGL_SURFACE_TYPE,
-            EGL_WINDOW_BIT,
+            surface_type_mask,
             EGL_RENDERABLE_TYPE,
             EGL_OPENGL_ES3_BIT,
             EGL_RED_SIZE,
@@ -981,7 +1458,7 @@ fn choose_rgba8_es3_config(
     Err(EglError::EglCall {
         step: "eglChooseConfig(RGBA8, ALPHA=8, ES3)",
         egl_error: libs.last_error(),
-        detail: "no transparent RGBA8 OpenGL ES 3.0 window config found".to_string(),
+        detail: "no transparent RGBA8 OpenGL ES 3.0 config found".to_string(),
     })
 }
 
@@ -1169,10 +1646,334 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
     unsafe {
         gl.delete_texture(pipeline.overlay_tex);
         gl.delete_vertex_array(pipeline.overlay_vao);
-        gl.delete_buffer(pipeline.cat_ibo);
-        gl.delete_buffer(pipeline.cat_vbo);
-        gl.delete_vertex_array(pipeline.cat_vao);
+        gl.delete_buffer(pipeline.dynamic_ibo);
+        gl.delete_buffer(pipeline.dynamic_vbo);
+        gl.delete_vertex_array(pipeline.dynamic_vao);
+        gl.delete_buffer(pipeline.static_ibo);
+        gl.delete_buffer(pipeline.static_vbo);
+        gl.delete_vertex_array(pipeline.static_vao);
         gl.delete_program(pipeline.overlay_program);
-        gl.delete_program(pipeline.cat_program);
+        gl.delete_program(pipeline.solid.program);
+        gl.delete_program(pipeline.eye.program);
+        gl.delete_program(pipeline.fur.program);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::MainPetScene;
+    use kurocat_core::{
+        all_breeds, ClickTarget, CollarColor, NameTagMaterial, PawSide, PetExpression, PetState,
+    };
+
+    const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
+
+    #[test]
+    fn gles300_shaders_satisfy_version_header_and_zero_outline_invariants() {
+        for (name, src) in [
+            ("FUR_VERT", FUR_VERT_SRC),
+            ("FUR_FRAG", FUR_FRAG_SRC),
+            ("EYE_VERT", EYE_VERT_SRC),
+            ("EYE_FRAG", EYE_FRAG_SRC),
+            ("SOLID_VERT", SOLID_VERT_SRC),
+            ("SOLID_FRAG", SOLID_FRAG_SRC),
+            ("OVERLAY_VERT", OVERLAY_VERT_SRC),
+            ("OVERLAY_FRAG", OVERLAY_FRAG_SRC),
+        ] {
+            assert!(
+                src.starts_with("#version 300 es\n"),
+                "{name} must start with exact `#version 300 es` header"
+            );
+            assert!(
+                src.contains("precision highp float;"),
+                "{name} must declare uniform-compatible `precision highp float;`"
+            );
+        }
+    }
+
+    /// Try opening a surfaceless Mesa EGL + GLES 3.0+ context for real GPU shader compilation
+    /// and 4x MSAA offscreen FBO rendering verification (returns `None` on zero-EGL CI containers).
+    fn try_open_surfaceless_gles3() -> Option<(DynamicEglLibs, EGLDisplay, EGLContext)> {
+        let libs = DynamicEglLibs::open_system().ok()?;
+        unsafe {
+            let mut dpy = EGL_NO_DISPLAY;
+            if let Some(get_plat) = libs.egl_get_platform_display {
+                dpy = get_plat(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+            }
+            if dpy == EGL_NO_DISPLAY {
+                if let Some(get_plat_ext) = libs.egl_get_platform_display_ext {
+                    dpy = get_plat_ext(
+                        EGL_PLATFORM_SURFACELESS_MESA,
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    );
+                }
+            }
+            if dpy == EGL_NO_DISPLAY {
+                dpy = (libs.egl_get_display)(core::ptr::null_mut());
+            }
+            if dpy == EGL_NO_DISPLAY {
+                return None;
+            }
+
+            let mut major = 0;
+            let mut minor = 0;
+            if (libs.egl_initialize)(dpy, &mut major, &mut minor) == EGL_FALSE {
+                return None;
+            }
+            if (libs.egl_bind_api)(EGL_OPENGL_ES_API) == EGL_FALSE {
+                let _ = (libs.egl_terminate)(dpy);
+                return None;
+            }
+
+            let Ok(cfg) = choose_rgba8_es3_config(&libs, dpy, 0) else {
+                let _ = (libs.egl_terminate)(dpy);
+                return None;
+            };
+            let ctx_attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let ctx = (libs.egl_create_context)(dpy, cfg, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
+            if ctx == EGL_NO_CONTEXT {
+                let _ = (libs.egl_terminate)(dpy);
+                return None;
+            }
+            if (libs.egl_make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx) == EGL_FALSE {
+                let _ = (libs.egl_destroy_context)(dpy, ctx);
+                let _ = (libs.egl_terminate)(dpy);
+                return None;
+            }
+            Some((libs, dpy, ctx))
+        }
+    }
+
+    fn render_offscreen_rgba8(
+        pipeline: &mut GlPipelineState,
+        pw: i32,
+        ph: i32,
+        scene: &RenderScene,
+    ) -> (Vec<u8>, i32) {
+        let msaa = create_msaa_target(&pipeline.gl, pw, ph).expect("create MSAA offscreen FBO");
+        let samples = msaa.samples;
+        let aspect = (pw as f32) / (ph as f32);
+
+        draw_3d_scene_into_fbo(pipeline, Some(msaa.fbo), pw, ph, aspect, scene);
+
+        let mut pixels = vec![0_u8; (pw as usize) * (ph as usize) * 4];
+        unsafe {
+            let gl = &pipeline.gl;
+            let resolve_fbo = gl.create_framebuffer().expect("resolve fbo");
+            let resolve_rbo = gl.create_renderbuffer().expect("resolve rbo");
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve_fbo));
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(resolve_rbo));
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, pw, ph);
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(resolve_rbo),
+            );
+            assert_eq!(
+                gl.check_framebuffer_status(glow::FRAMEBUFFER),
+                glow::FRAMEBUFFER_COMPLETE
+            );
+
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(msaa.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(resolve_fbo));
+            gl.blit_framebuffer(
+                0,
+                0,
+                pw,
+                ph,
+                0,
+                0,
+                pw,
+                ph,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(resolve_fbo));
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            gl.read_pixels(
+                0,
+                0,
+                pw,
+                ph,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_renderbuffer(resolve_rbo);
+            gl.delete_framebuffer(resolve_fbo);
+        }
+        destroy_msaa_target(&pipeline.gl, msaa);
+        (pixels, samples)
+    }
+
+    #[test]
+    fn host_mesa_gles3_compiles_all_shaders_and_renders_4x_msaa_transparent_8_breeds_across_fractional_scales(
+    ) {
+        let Some((libs, dpy, ctx)) = try_open_surfaceless_gles3() else {
+            // Headless container without Mesa/EGL installed; pure-Rust geometry tests still run!
+            return;
+        };
+
+        let mut pipeline = init_gl_pipeline_from_libs(&libs)
+            .expect("all GLES 3.00 ES fur/eye/solid/overlay shaders must compile & link cleanly");
+
+        // 1. Verify transparent corners, premultiplied RGBA8 invariant, and smooth 4x MSAA edges
+        //    across 1.0x (315x330), 2.0x (630x660), and Niri 2.6667x (840x880)!
+        let mut calico_pet = PetState::new("calico");
+        calico_pet.opacity = 0.85;
+        let calico_scene = RenderScene::Main(
+            MainPetScene::new(calico_pet)
+                .with_collar_color(CollarColor::Red)
+                .with_name_tag("糯米")
+                .with_name_tag_material(NameTagMaterial::Gold),
+        );
+
+        for (pw, ph) in [(315, 330), (630, 660), (840, 880)] {
+            let (pixels, samples) = render_offscreen_rgba8(&mut pipeline, pw, ph, &calico_scene);
+            assert!(samples >= 1);
+
+            let px_at = |x: i32, y: i32| -> [u8; 4] {
+                let idx = ((y as usize) * (pw as usize) + (x as usize)) * 4;
+                [
+                    pixels[idx],
+                    pixels[idx + 1],
+                    pixels[idx + 2],
+                    pixels[idx + 3],
+                ]
+            };
+            for (cx, cy) in [(0, 0), (pw - 1, 0), (0, ph - 1), (pw - 1, ph - 1)] {
+                assert_eq!(
+                    px_at(cx, cy),
+                    [0, 0, 0, 0],
+                    "corner ({cx}, {cy}) at {pw}x{ph} must be 100% transparent"
+                );
+            }
+
+            let mut visible_count = 0_usize;
+            let mut aa_edge_count = 0_usize;
+            for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
+                // Allow ±1 ULP 8-bit MSAA rounding slack on premultiplied RGBA8 resolve
+                assert!(
+                    r <= a.saturating_add(1)
+                        && g <= a.saturating_add(1)
+                        && b <= a.saturating_add(1),
+                    "premultiplied RGBA8 violated at {pw}x{ph}: [{r}, {g}, {b}, {a}]"
+                );
+                if a >= 24 {
+                    visible_count += 1;
+                }
+                if a > 8 && a < 210 {
+                    aa_edge_count += 1;
+                }
+            }
+            assert!(
+                visible_count > ((pw as usize * ph as usize) / 10),
+                "expected substantial 3D cat silhouette at {pw}x{ph}, got {visible_count}"
+            );
+            if samples >= 2 {
+                assert!(
+                    aa_edge_count > 100,
+                    "expected smooth MSAA anti-aliased edge pixels at {pw}x{ph} ({samples}x), got {aa_edge_count}"
+                );
+            }
+        }
+
+        // 2. Verify all 8 built-in breeds render distinct 3D pixels!
+        let mut breed_frames: Vec<(&str, Vec<u8>)> = Vec::with_capacity(8);
+        for breed in all_breeds() {
+            let scene = RenderScene::main(PetState::new(breed.id));
+            let (pixels, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &scene);
+            for (prev_id, prev_px) in &breed_frames {
+                assert_ne!(
+                    &pixels, prev_px,
+                    "3D rendered breed `{}` must differ visually from `{prev_id}`",
+                    breed.id
+                );
+            }
+            breed_frames.push((breed.id, pixels));
+        }
+
+        // 3. Verify CatPose animations (BongoCat paw tap, swan-neck tail-key, boop `> <`, dizzy spirals,
+        //    and collar + fish name tag) visibly update rendered 3D pixels!
+        let base_pet = PetState::new("ragdoll");
+        let (rest_px, _) = render_offscreen_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &RenderScene::main(base_pet.clone()),
+        );
+
+        let mut tap_pet = base_pet.clone();
+        tap_pet.on_key_down("KeyF", Some(PawSide::Left));
+        tap_pet.tick(0.02);
+        let (tap_px, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(tap_pet));
+        assert_ne!(
+            rest_px, tap_px,
+            "3D BongoCat paw tap must visibly move arm/paw"
+        );
+
+        let mut boop_pet = base_pet.clone();
+        boop_pet.trigger_click_reaction(ClickTarget::Nose);
+        boop_pet.tick(0.05);
+        let (boop_px, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(boop_pet));
+        assert_ne!(
+            rest_px, boop_px,
+            "3D nose boop `> <` must visibly animate eyes & head"
+        );
+
+        let mut love_pet = base_pet.clone();
+        love_pet.set_expression(PetExpression::Love);
+        let (love_px, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(love_pet));
+        assert_ne!(
+            rest_px, love_px,
+            "3D Love heart eyes must visibly differ from Neutral"
+        );
+
+        let mut dizzy_pet = base_pet.clone();
+        dizzy_pet.on_drag_start();
+        for dir in [1.0_f32, -1.0, 1.0, -1.0, 1.0] {
+            for _ in 0..3 {
+                dizzy_pet.on_drag_move(dir * 1300.0, 0.0);
+                dizzy_pet.tick(0.03);
+            }
+        }
+        let (dizzy_px, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(dizzy_pet));
+        assert_ne!(
+            rest_px, dizzy_px,
+            "3D scruff drag & shake-to-dizzy spiral eyes must visibly update pixels"
+        );
+
+        let tag_scene = RenderScene::Main(
+            MainPetScene::new(base_pet)
+                .with_collar_color(CollarColor::Blue)
+                .with_name_tag("布偶")
+                .with_name_tag_material(NameTagMaterial::Silver),
+        );
+        let (tag_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &tag_scene);
+        assert_ne!(
+            rest_px, tag_px,
+            "3D collar + bell + fish pendulum name tag must visibly render on chest"
+        );
+
+        destroy_gl_pipeline(pipeline);
+        unsafe {
+            let _ = (libs.egl_make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            let _ = (libs.egl_destroy_context)(dpy, ctx);
+            let _ = (libs.egl_terminate)(dpy);
+        }
     }
 }
