@@ -393,9 +393,16 @@ fn headless_view_renders_across_widths_tabs_and_themes_without_panicking() {
             });
             for theme in [PanelThemeMode::Dark, PanelThemeMode::Light] {
                 model.theme_mode = theme;
-                for tab in [PanelTab::Settings, PanelTab::Visit] {
+                for tab in PanelTab::ALL {
                     let _ = model.update(PanelMessage::SelectTab(tab));
-                    let _element = render_panel(&model);
+                    if tab == PanelTab::Wardrobe {
+                        for slot in kurocat_core::WardrobeSlot::ALL {
+                            let _ = model.update(PanelMessage::SelectWardrobeSlot(slot));
+                            let _element = render_panel(&model);
+                        }
+                    } else {
+                        let _element = render_panel(&model);
+                    }
                 }
             }
         }
@@ -660,5 +667,201 @@ async fn bind_at_with_waker_wakes_sleeping_daemon_immediately_with_message_queue
         }))
     );
 
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn panel_wardrobe_controls_round_trip_over_unix_ipc_and_persist_wardrobe_json_losslessly() {
+    use kurocat_core::{
+        load_wardrobe_state, save_wardrobe_state, WardrobeSlot, WardrobeState, WardrobeTransform,
+        UNTOUCHED_MINIGAME_FILES,
+    };
+    use kurocat_panel::PanelEffect;
+    use serde_json::json;
+
+    let dir = tempdir().expect("create temp dir");
+    let sock_path = dir.path().join("kurocat-wardrobe.sock");
+    let profile_dir = dir.path().join("profile");
+    fs::create_dir_all(&profile_dir).expect("create profile dir");
+
+    // Seed untouched mini-game files to prove save_wardrobe_state never alters them
+    for &fname in UNTOUCHED_MINIGAME_FILES {
+        fs::write(
+            profile_dir.join(fname),
+            format!(r#"{{"minigame":"{fname}","score":42}}"#),
+        )
+        .expect("seed minigame file");
+    }
+
+    let mut initial_wardrobe = WardrobeState::default();
+    initial_wardrobe.extra.insert(
+        "futurePlazaFeature".to_string(),
+        json!({ "enabled": true, "season": "winter-2026" }),
+    );
+    initial_wardrobe.active_accessories.extra.insert(
+        "customSticker".to_string(),
+        json!({ "id": "star-paw", "opacity": 0.9 }),
+    );
+
+    let initial_snap = DaemonSnapshot {
+        wardrobe: initial_wardrobe,
+        ..Default::default()
+    };
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial_snap).expect("bind server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+
+    let PanelIpcEvent::Snapshot(welcome) =
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected welcome snapshot");
+    };
+
+    let mut model = PanelModel::from_snapshot(*welcome);
+    let _ = model.update(PanelMessage::SelectTab(PanelTab::Wardrobe));
+    assert!(
+        model.should_show_wardrobe_2d_notice(),
+        "default 2D mode must display the 3D wardrobe notice"
+    );
+
+    let mut outbound = Vec::new();
+    outbound.extend(model.update(PanelMessage::EquipWardrobeAccessory {
+        slot: WardrobeSlot::HeadTop,
+        item_id: Some("witch-hat".to_string()),
+    }));
+    outbound.extend(model.update(PanelMessage::ToggleWardrobeHeadset(true)));
+    outbound.extend(model.update(PanelMessage::SelectWardrobeColor {
+        slot: WardrobeSlot::HeadTop,
+        color: "#3D7FD6".to_string(),
+        accent: Some("#FFE066".to_string()),
+    }));
+    outbound.extend(model.update(PanelMessage::WardrobeOffsetXChanged(0.25)));
+    outbound.extend(model.update(PanelMessage::WardrobeOffsetYChanged(-0.15)));
+    outbound.extend(model.update(PanelMessage::WardrobeScaleChanged(1.20)));
+    outbound.extend(model.update(PanelMessage::EquipWardrobeAccessory {
+        slot: WardrobeSlot::Face,
+        item_id: Some("round-glasses".to_string()),
+    }));
+    outbound.extend(model.update(PanelMessage::SelectWardrobeColor {
+        slot: WardrobeSlot::Face,
+        color: "#e87ea1".to_string(),
+        accent: Some("#fff0c2".to_string()),
+    }));
+    outbound.extend(model.update(PanelMessage::ResetWardrobeSlot(WardrobeSlot::Face)));
+    outbound.extend(model.update(PanelMessage::EquipWardrobeAccessory {
+        slot: WardrobeSlot::Neck,
+        item_id: Some("red-bowtie".to_string()),
+    }));
+
+    for fx in outbound {
+        if let PanelEffect::SendIpc(msg) = fx {
+            client.send(msg).expect("send wardrobe IPC msg");
+        }
+    }
+
+    let expected_cmds = vec![
+        PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::HeadTop,
+            item_id: Some("witch-hat".to_string()),
+        },
+        PanelCommand::SetWardrobeHeadset { enabled: true },
+        PanelCommand::SetWardrobeSlotColor {
+            slot: WardrobeSlot::HeadTop,
+            color: "#3d7fd6".to_string(),
+            accent: Some("#ffe066".to_string()),
+        },
+        PanelCommand::SetWardrobeTransform {
+            slot: WardrobeSlot::HeadTop,
+            transform: WardrobeTransform::new(0.25, 0.0, 1.0),
+        },
+        PanelCommand::SetWardrobeTransform {
+            slot: WardrobeSlot::HeadTop,
+            transform: WardrobeTransform::new(0.25, -0.15, 1.0),
+        },
+        PanelCommand::SetWardrobeTransform {
+            slot: WardrobeSlot::HeadTop,
+            transform: WardrobeTransform::new(0.25, -0.15, 1.20),
+        },
+        PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::Face,
+            item_id: Some("round-glasses".to_string()),
+        },
+        PanelCommand::SetWardrobeSlotColor {
+            slot: WardrobeSlot::Face,
+            color: "#e87ea1".to_string(),
+            accent: Some("#fff0c2".to_string()),
+        },
+        PanelCommand::ResetWardrobeSlot {
+            slot: WardrobeSlot::Face,
+        },
+        PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::Neck,
+            item_id: Some("red-bowtie".to_string()),
+        },
+    ];
+
+    for expected in &expected_cmds {
+        let received = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, expected);
+    }
+
+    let cached = server.latest_snapshot();
+    assert_eq!(
+        cached.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+        Some("witch-hat")
+    );
+    assert_eq!(
+        cached.wardrobe.slot_color(WardrobeSlot::HeadTop),
+        Some("#3d7fd6")
+    );
+    assert_eq!(
+        cached.wardrobe.slot_accent(WardrobeSlot::HeadTop),
+        Some("#ffe066")
+    );
+    assert_eq!(
+        cached.wardrobe.slot_transform(WardrobeSlot::HeadTop),
+        WardrobeTransform::new(0.25, -0.15, 1.20)
+    );
+    assert_eq!(
+        cached.wardrobe.equipped_slot(WardrobeSlot::Face),
+        Some("round-glasses")
+    );
+    assert_eq!(cached.wardrobe.slot_color(WardrobeSlot::Face), None);
+    assert_eq!(
+        cached.wardrobe.slot_transform(WardrobeSlot::Face),
+        WardrobeTransform::default()
+    );
+    assert_eq!(
+        cached.wardrobe.equipped_slot(WardrobeSlot::Neck),
+        Some("red-bowtie")
+    );
+    assert!(cached.wardrobe.headset_enabled());
+
+    save_wardrobe_state(&profile_dir, &cached.wardrobe).expect("save wardrobe.json");
+    let reloaded = load_wardrobe_state(&profile_dir).expect("reload wardrobe.json");
+    assert_eq!(reloaded, cached.wardrobe);
+    assert_eq!(
+        reloaded.extra.get("futurePlazaFeature"),
+        Some(&json!({ "enabled": true, "season": "winter-2026" }))
+    );
+    assert_eq!(
+        reloaded.active_accessories.extra.get("customSticker"),
+        Some(&json!({ "id": "star-paw", "opacity": 0.9 }))
+    );
+
+    for &fname in UNTOUCHED_MINIGAME_FILES {
+        let raw = fs::read_to_string(profile_dir.join(fname)).expect("minigame file intact");
+        assert_eq!(raw, format!(r#"{{"minigame":"{fname}","score":42}}"#));
+    }
+
+    client.disconnect();
     server.shutdown();
 }

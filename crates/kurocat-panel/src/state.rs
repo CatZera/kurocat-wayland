@@ -16,6 +16,9 @@ use kurocat_core::profile::{
     MENU_WIDTH_MIN,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
+use kurocat_core::wardrobe::{
+    clamp_wardrobe_offset, clamp_wardrobe_scale, normalize_hex_color, WardrobeSlot,
+};
 
 use crate::ipc::{DoorPolicy, PanelToDaemon};
 
@@ -58,6 +61,9 @@ pub const PANEL_RENDER_MODES: [RenderMode; 2] = RenderMode::ALL;
 
 /// Selectable 3rd-hand tail-key participation modes shown in the Settings tab (`smart`, `edge`, `off`).
 pub const PANEL_TAIL_KEY_MODES: [TailKeyMode; 3] = TailKeyMode::PANEL_MODES;
+
+/// Selectable 3D **Wardrobe Loadout** slots shown in the Wardrobe tab (`headTop`, `face`, `neck`).
+pub const PANEL_WARDROBE_SLOTS: [WardrobeSlot; 3] = WardrobeSlot::ALL;
 
 /// Clamp raw logical `(width, height)` into `260..=720` x `360..=1100`.
 pub fn clamp_panel_size(width: f64, height: f64) -> (f64, f64) {
@@ -124,7 +130,12 @@ pub struct MonitorOption {
 pub enum PanelTab {
     #[default]
     Settings,
+    Wardrobe,
     Visit,
+}
+
+impl PanelTab {
+    pub const ALL: [Self; 3] = [Self::Settings, Self::Wardrobe, Self::Visit];
 }
 
 /// Active color scheme of the `Panel Process` UI.
@@ -259,6 +270,23 @@ pub enum PanelMessage {
     TogglePaused(bool),
     ResetPosition,
 
+    // Wardrobe tab controls
+    SelectWardrobeSlot(WardrobeSlot),
+    EquipWardrobeAccessory {
+        slot: WardrobeSlot,
+        item_id: Option<String>,
+    },
+    ToggleWardrobeHeadset(bool),
+    SelectWardrobeColor {
+        slot: WardrobeSlot,
+        color: String,
+        accent: Option<String>,
+    },
+    WardrobeOffsetXChanged(f32),
+    WardrobeOffsetYChanged(f32),
+    WardrobeScaleChanged(f32),
+    ResetWardrobeSlot(WardrobeSlot),
+
     // Visit tab controls
     ToggleVisitConnection,
     CopyOwnUid,
@@ -310,6 +338,7 @@ pub enum PanelMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelModel {
     pub active_tab: PanelTab,
+    pub active_wardrobe_slot: WardrobeSlot,
     pub theme_mode: PanelThemeMode,
     pub snapshot: DaemonSnapshot,
     pub door_policy: DoorPolicy,
@@ -338,6 +367,7 @@ impl PanelModel {
     /// Initialize a `PanelModel` from a [`DaemonSnapshot`] (focused=true by default for headless tests).
     pub fn from_snapshot(mut snapshot: DaemonSnapshot) -> Self {
         snapshot.settings.normalize();
+        snapshot.wardrobe.normalize();
         let size = initial_panel_size(&snapshot);
         let door_policy = DoorPolicy::from_settings(&snapshot.settings);
         let cat_name_tag_input = snapshot
@@ -348,6 +378,7 @@ impl PanelModel {
         let visit_nick_input = snapshot.visit.my_nick.clone();
         Self {
             active_tab: PanelTab::Settings,
+            active_wardrobe_slot: WardrobeSlot::HeadTop,
             theme_mode: PanelThemeMode::Dark,
             snapshot,
             door_policy,
@@ -399,6 +430,14 @@ impl PanelModel {
     pub fn has_active_visit(&self) -> bool {
         self.snapshot.visit.phase == VisitSessionPhase::Visiting
             || self.snapshot.visit.active_guest_uid.is_some()
+    }
+
+    /// Returns `true` when the pet is currently rendering in 2D mode (either by preference or
+    /// due to EGL 3D fallback), so the Wardrobe tab displays the informational note explaining
+    /// that 3D wardrobe accessories render in 3D mode.
+    pub fn should_show_wardrobe_2d_notice(&self) -> bool {
+        self.snapshot.active_render_mode == RenderMode::TwoD
+            || self.snapshot.settings.render_mode_enum() == RenderMode::TwoD
     }
 
     /// Project the live `Output Affinity` monitor selector choices (`Auto` + connected outputs
@@ -896,6 +935,146 @@ impl PanelModel {
                 self.emit_ipc(&mut effects, PanelToDaemon::ResetPosition);
             }
 
+            PanelMessage::SelectWardrobeSlot(slot) => {
+                self.active_wardrobe_slot = slot;
+            }
+
+            PanelMessage::EquipWardrobeAccessory { slot, item_id } => {
+                self.active_wardrobe_slot = slot;
+                let clean_item = item_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if self.snapshot.wardrobe.equip_slot(slot, clean_item.clone()) {
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::EquipWardrobeSlot {
+                            slot,
+                            item_id: clean_item,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::ToggleWardrobeHeadset(enabled) => {
+                if self.snapshot.wardrobe.set_headset_enabled(enabled) {
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetWardrobeHeadset { enabled }),
+                    );
+                }
+            }
+
+            PanelMessage::SelectWardrobeColor {
+                slot,
+                color,
+                accent,
+            } => {
+                self.active_wardrobe_slot = slot;
+                let clean_color = if color.trim().is_empty() {
+                    String::new()
+                } else {
+                    let Some(c) = normalize_hex_color(&color) else {
+                        return effects;
+                    };
+                    c
+                };
+                let clean_accent = if clean_color.is_empty() {
+                    None
+                } else {
+                    match accent {
+                        None => None,
+                        Some(a) if a.trim().is_empty() => None,
+                        Some(a) => {
+                            let Some(va) = normalize_hex_color(&a) else {
+                                return effects;
+                            };
+                            Some(va)
+                        }
+                    }
+                };
+                if self.snapshot.wardrobe.set_slot_color(
+                    slot,
+                    &clean_color,
+                    clean_accent.as_deref(),
+                ) {
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetWardrobeSlotColor {
+                            slot,
+                            color: clean_color,
+                            accent: clean_accent,
+                        }),
+                    );
+                }
+            }
+
+            PanelMessage::WardrobeOffsetXChanged(raw_x) => {
+                let slot = self.active_wardrobe_slot;
+                let rounded = clamp_wardrobe_offset((raw_x * 100.0).round() / 100.0);
+                let mut tf = self.snapshot.wardrobe.slot_transform(slot);
+                if (tf.x - rounded).abs() >= 0.005 {
+                    tf.x = rounded;
+                    if self.snapshot.wardrobe.set_slot_transform(slot, tf) {
+                        let applied = self.snapshot.wardrobe.slot_transform(slot);
+                        self.emit_ipc(
+                            &mut effects,
+                            PanelToDaemon::Command(PanelCommand::SetWardrobeTransform {
+                                slot,
+                                transform: applied,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            PanelMessage::WardrobeOffsetYChanged(raw_y) => {
+                let slot = self.active_wardrobe_slot;
+                let rounded = clamp_wardrobe_offset((raw_y * 100.0).round() / 100.0);
+                let mut tf = self.snapshot.wardrobe.slot_transform(slot);
+                if (tf.y - rounded).abs() >= 0.005 {
+                    tf.y = rounded;
+                    if self.snapshot.wardrobe.set_slot_transform(slot, tf) {
+                        let applied = self.snapshot.wardrobe.slot_transform(slot);
+                        self.emit_ipc(
+                            &mut effects,
+                            PanelToDaemon::Command(PanelCommand::SetWardrobeTransform {
+                                slot,
+                                transform: applied,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            PanelMessage::WardrobeScaleChanged(raw_scale) => {
+                let slot = self.active_wardrobe_slot;
+                let rounded = clamp_wardrobe_scale((raw_scale * 100.0).round() / 100.0);
+                let mut tf = self.snapshot.wardrobe.slot_transform(slot);
+                if (tf.scale - rounded).abs() >= 0.005 {
+                    tf.scale = rounded;
+                    if self.snapshot.wardrobe.set_slot_transform(slot, tf) {
+                        let applied = self.snapshot.wardrobe.slot_transform(slot);
+                        self.emit_ipc(
+                            &mut effects,
+                            PanelToDaemon::Command(PanelCommand::SetWardrobeTransform {
+                                slot,
+                                transform: applied,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            PanelMessage::ResetWardrobeSlot(slot) => {
+                self.active_wardrobe_slot = slot;
+                if self.snapshot.wardrobe.reset_slot(slot) {
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::ResetWardrobeSlot { slot }),
+                    );
+                }
+            }
+
             PanelMessage::ToggleHoverFadeMode(enabled) => {
                 if self.snapshot.settings.hover_fade_enabled() != enabled {
                     self.snapshot.settings.set_hover_fade_enabled(enabled);
@@ -1186,6 +1365,7 @@ impl PanelModel {
 
             PanelMessage::IpcSnapshotReceived(mut incoming) => {
                 incoming.settings.normalize();
+                incoming.wardrobe.normalize();
                 self.daemon_connected = true;
                 self.door_policy = DoorPolicy::from_settings(&incoming.settings);
                 let prev_saved_tag = self
@@ -2152,5 +2332,155 @@ mod tests {
         );
         assert_eq!(model.snapshot.settings.render_mode, "2d");
         assert_eq!(model.snapshot.render_fallback_notice, None);
+    }
+
+    #[test]
+    fn wardrobe_tab_controls_equip_headset_colors_transforms_reset_and_2d_notice() {
+        use kurocat_core::wardrobe::WardrobeTransform;
+
+        let mut model = PanelModel::default();
+        assert!(model.should_show_wardrobe_2d_notice());
+
+        // Switch to Wardrobe tab
+        assert!(model
+            .update(PanelMessage::SelectTab(PanelTab::Wardrobe))
+            .is_empty());
+        assert_eq!(model.active_tab, PanelTab::Wardrobe);
+        assert_eq!(model.active_wardrobe_slot, WardrobeSlot::HeadTop);
+
+        // Switching to 3D clears the 2D mode notice unless EGL falls back
+        let _ = model.update(PanelMessage::SelectRenderMode(RenderMode::ThreeD));
+        assert!(!model.should_show_wardrobe_2d_notice());
+        let mut fb = model.snapshot.clone();
+        fb.active_render_mode = RenderMode::TwoD;
+        fb.render_fallback_notice = Some("EGL unavailable".to_string());
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(fb)));
+        assert!(model.should_show_wardrobe_2d_notice());
+
+        // 1. Toggle Headset
+        assert_eq!(
+            model.update(PanelMessage::ToggleWardrobeHeadset(true)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetWardrobeHeadset { enabled: true }
+            ))]
+        );
+        assert!(model.snapshot.wardrobe.headset_enabled());
+        // Idempotent no-op when unchanged
+        assert!(model
+            .update(PanelMessage::ToggleWardrobeHeadset(true))
+            .is_empty());
+
+        // 2. Equip built-in hat on `headTop`
+        assert_eq!(
+            model.update(PanelMessage::EquipWardrobeAccessory {
+                slot: WardrobeSlot::HeadTop,
+                item_id: Some("witch-hat".to_string()),
+            }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::EquipWardrobeSlot {
+                    slot: WardrobeSlot::HeadTop,
+                    item_id: Some("witch-hat".to_string()),
+                }
+            ))]
+        );
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            Some("witch-hat")
+        );
+
+        // 3. Apply color preset swatch (and ignore invalid hex)
+        assert!(model
+            .update(PanelMessage::SelectWardrobeColor {
+                slot: WardrobeSlot::HeadTop,
+                color: "bad-hex".to_string(),
+                accent: None,
+            })
+            .is_empty());
+        assert_eq!(
+            model.update(PanelMessage::SelectWardrobeColor {
+                slot: WardrobeSlot::HeadTop,
+                color: "#E87EA1".to_string(),
+                accent: Some("#FFF0C2".to_string()),
+            }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetWardrobeSlotColor {
+                    slot: WardrobeSlot::HeadTop,
+                    color: "#e87ea1".to_string(),
+                    accent: Some("#fff0c2".to_string()),
+                }
+            ))]
+        );
+
+        // 4. Adjust X / Y / Scale sliders (clamped safely)
+        assert_eq!(
+            model.update(PanelMessage::WardrobeOffsetXChanged(0.25)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetWardrobeTransform {
+                    slot: WardrobeSlot::HeadTop,
+                    transform: WardrobeTransform::new(0.25, 0.0, 1.0),
+                }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::WardrobeOffsetYChanged(-0.15)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetWardrobeTransform {
+                    slot: WardrobeSlot::HeadTop,
+                    transform: WardrobeTransform::new(0.25, -0.15, 1.0),
+                }
+            ))]
+        );
+        assert_eq!(
+            model.update(PanelMessage::WardrobeScaleChanged(2.40)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetWardrobeTransform {
+                    slot: WardrobeSlot::HeadTop,
+                    transform: WardrobeTransform::new(0.25, -0.15, 1.8),
+                }
+            ))]
+        );
+
+        // 5. Reset slot restores default color & transform while keeping `witch-hat` equipped
+        assert_eq!(
+            model.update(PanelMessage::ResetWardrobeSlot(WardrobeSlot::HeadTop)),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::ResetWardrobeSlot {
+                    slot: WardrobeSlot::HeadTop
+                }
+            ))]
+        );
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            Some("witch-hat")
+        );
+        assert_eq!(
+            model
+                .snapshot
+                .wardrobe
+                .slot_transform(WardrobeSlot::HeadTop),
+            WardrobeTransform::default()
+        );
+        assert_eq!(
+            model.snapshot.wardrobe.slot_color(WardrobeSlot::HeadTop),
+            None
+        );
+
+        // 6. Unequip slot
+        assert_eq!(
+            model.update(PanelMessage::EquipWardrobeAccessory {
+                slot: WardrobeSlot::HeadTop,
+                item_id: None,
+            }),
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::EquipWardrobeSlot {
+                    slot: WardrobeSlot::HeadTop,
+                    item_id: None,
+                }
+            ))]
+        );
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            None
+        );
     }
 }

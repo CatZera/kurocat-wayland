@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::animation::PetExpression;
 use crate::profile::{KeyboardOrientation, ProfileSettings, RenderMode, TailKeyMode};
 use crate::state::{CompanionProp, GuestDockMode};
+use crate::wardrobe::{WardrobeSlot, WardrobeState, WardrobeTransform};
 
 /// Default Unix domain socket filename inside `$XDG_RUNTIME_DIR`.
 pub const IPC_SOCKET_FILE_NAME: &str = "kurocat-wayland.sock";
@@ -192,6 +193,9 @@ pub struct DaemonSnapshot {
     pub compositor_awareness_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_notice: Option<String>,
+    /// Active **Wardrobe Loadout** (`wardrobe.json`) synchronized between daemon and `Panel Process`.
+    #[serde(default)]
+    pub wardrobe: WardrobeState,
     pub visit: VisitStatusSummary,
 }
 
@@ -228,6 +232,7 @@ impl Default for DaemonSnapshot {
             active_output: None,
             compositor_awareness_active: false,
             status_notice: None,
+            wardrobe: WardrobeState::default(),
             visit: VisitStatusSummary::default(),
         }
     }
@@ -310,6 +315,27 @@ pub enum PanelCommand {
     SetExpression {
         expression: PetExpression,
     },
+    EquipWardrobeSlot {
+        slot: WardrobeSlot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+    },
+    SetWardrobeHeadset {
+        enabled: bool,
+    },
+    SetWardrobeSlotColor {
+        slot: WardrobeSlot,
+        color: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent: Option<String>,
+    },
+    SetWardrobeTransform {
+        slot: WardrobeSlot,
+        transform: WardrobeTransform,
+    },
+    ResetWardrobeSlot {
+        slot: WardrobeSlot,
+    },
     VisitConnect,
     VisitDisconnect,
     VisitUpdateNick {
@@ -390,6 +416,27 @@ mod tests {
             },
             PanelCommand::SetPetVisible { visible: false },
             PanelCommand::OpenInlineChat { guest: true },
+            PanelCommand::EquipWardrobeSlot {
+                slot: WardrobeSlot::HeadTop,
+                item_id: Some("witch-hat".to_string()),
+            },
+            PanelCommand::EquipWardrobeSlot {
+                slot: WardrobeSlot::Face,
+                item_id: None,
+            },
+            PanelCommand::SetWardrobeHeadset { enabled: true },
+            PanelCommand::SetWardrobeSlotColor {
+                slot: WardrobeSlot::Neck,
+                color: "#d93b48".to_string(),
+                accent: Some("#f5c842".to_string()),
+            },
+            PanelCommand::SetWardrobeTransform {
+                slot: WardrobeSlot::HeadTop,
+                transform: WardrobeTransform::new(0.15, -0.08, 1.2),
+            },
+            PanelCommand::ResetWardrobeSlot {
+                slot: WardrobeSlot::HeadTop,
+            },
             PanelCommand::SetMenuGeometry {
                 width: Some(460.0),
                 height: Some(680.0),

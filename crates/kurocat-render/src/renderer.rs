@@ -6,6 +6,7 @@
 
 use kurocat_core::{
     CollarColor, GuestPetState, KeyboardOrientation, NameTagMaterial, PetState, ProfileSettings,
+    WardrobeState,
 };
 use thiserror::Error;
 
@@ -367,6 +368,8 @@ pub struct MainPetScene {
     pub name_tag_material: NameTagMaterial,
     /// Optional active inline-chat composer bar (`zwp_text_input_v3`).
     pub inline_chat: Option<InlineChatCompose>,
+    /// Equipped 3D **Wardrobe Loadout** (`wardrobe.json`), rendered in 3D mode.
+    pub wardrobe: WardrobeState,
 }
 
 impl MainPetScene {
@@ -385,6 +388,7 @@ impl MainPetScene {
             name_tag: None,
             name_tag_material: NameTagMaterial::Silver,
             inline_chat: None,
+            wardrobe: WardrobeState::default(),
         }
     }
 
@@ -408,6 +412,7 @@ impl MainPetScene {
             name_tag,
             name_tag_material,
             inline_chat: None,
+            wardrobe: WardrobeState::default(),
         }
     }
 
@@ -468,6 +473,12 @@ impl MainPetScene {
     /// Display an active inline-chat compose bar (`zwp_text_input_v3` + IME preedit).
     pub fn with_inline_chat(mut self, compose: InlineChatCompose) -> Self {
         self.inline_chat = Some(compose);
+        self
+    }
+
+    /// Attach an equipped 3D **Wardrobe Loadout** (`WardrobeState`) to this scene.
+    pub fn with_wardrobe(mut self, wardrobe: WardrobeState) -> Self {
+        self.wardrobe = wardrobe;
         self
     }
 

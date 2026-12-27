@@ -11,6 +11,7 @@ pub mod keyboard;
 pub mod profile;
 pub mod rig;
 pub mod state;
+pub mod wardrobe;
 
 pub use animation::{ClickTarget, FloatingKeyBubble, PawSide, PetExpression, SpeechBubble};
 pub use breeds::{
@@ -50,3 +51,16 @@ pub use rig::{
     MOUSE_PAW_HOLD_SECS, PAW_RELEASE_LIFT_SECS, TAIL_KEY_HOLD_SECS,
 };
 pub use state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
+pub use wardrobe::{
+    accessory_sidecar_path_in, builtin_accessories_for_slot, builtin_accessory_meta,
+    clamp_wardrobe_offset, clamp_wardrobe_scale, is_builtin_3d_accessory_for_slot,
+    load_wardrobe_state, load_wardrobe_state_from_path, load_wardrobe_state_or_default,
+    normalize_hex_color, parse_hex_rgb_u8, sanitize_accessory_sidecar_id, save_wardrobe_state,
+    save_wardrobe_state_to_path, wardrobe_accessories_dir, wardrobe_path_in, AccessoryLoadout,
+    BuiltinAccessoryMeta, BuiltinHeadsetMeta, CommunitySlotMeta, WardrobeColorPreset,
+    WardrobeImportedAccessory, WardrobeSlot, WardrobeState, WardrobeTransform,
+    BUILTIN_3D_ACCESSORIES, BUILTIN_HEADSET_META, DEFAULT_PLAZA_BASE_URL, HEADSET_SLOT_KEY,
+    UNTOUCHED_MINIGAME_FILES, WARDROBE_ACCESSORIES_DIR_NAME, WARDROBE_COLOR_PRESETS,
+    WARDROBE_FILE_NAME, WARDROBE_OFFSET_DEFAULT, WARDROBE_OFFSET_MAX, WARDROBE_OFFSET_MIN,
+    WARDROBE_SCALE_DEFAULT, WARDROBE_SCALE_MAX, WARDROBE_SCALE_MIN,
+};

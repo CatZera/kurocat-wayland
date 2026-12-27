@@ -9,6 +9,7 @@ pub mod cat_mesh;
 pub mod dlopen;
 pub mod mesh;
 pub mod shaders;
+pub mod wardrobe_mesh;
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -18,6 +19,10 @@ use glow::HasContext;
 
 pub use cat_mesh::{cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d};
 pub use dlopen::{DynamicEglLibs, EglError, DEFAULT_EGL_SONAMES, DEFAULT_WAYLAND_EGL_SONAMES};
+pub use wardrobe_mesh::{
+    build_static_wardrobe_mesh_3d, evaluate_wardrobe_draws_3d, AccessoryMeshParts3d,
+    HeadsetMeshParts3d, StaticWardrobeMesh3d, WardrobeDrawCall3d,
+};
 
 use cat_mesh::{
     build_static_cat_mesh_3d, evaluate_cat_frame_3d, update_dynamic_cat_mesh_3d, DynamicCatMesh3d,
@@ -112,6 +117,12 @@ struct GlPipelineState {
     static_vbo: glow::Buffer,
     static_ibo: glow::Buffer,
     static_mesh: StaticCatMesh3d,
+
+    wardrobe_vao: glow::VertexArray,
+    wardrobe_vbo: glow::Buffer,
+    wardrobe_ibo: glow::Buffer,
+    wardrobe_mesh: StaticWardrobeMesh3d,
+    wardrobe_draws_scratch: Vec<WardrobeDrawCall3d>,
 
     dynamic_vao: glow::VertexArray,
     dynamic_vbo: glow::Buffer,
@@ -799,6 +810,7 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         };
 
     let static_mesh = build_static_cat_mesh_3d();
+    let wardrobe_mesh = build_static_wardrobe_mesh_3d();
     let dynamic_scratch = DynamicCatMesh3d::with_capacity();
     let init_dyn_vbo_bytes = 1_400 * CAT_VERTEX_FLOATS * core::mem::size_of::<f32>();
     let init_dyn_ibo_bytes = 8_400 * core::mem::size_of::<u16>();
@@ -809,6 +821,10 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             let static_vao = gl.create_vertex_array()?;
             let static_vbo = gl.create_buffer()?;
             let static_ibo = gl.create_buffer()?;
+
+            let wardrobe_vao = gl.create_vertex_array()?;
+            let wardrobe_vbo = gl.create_buffer()?;
+            let wardrobe_ibo = gl.create_buffer()?;
 
             let dynamic_vao = gl.create_vertex_array()?;
             let dynamic_vbo = gl.create_buffer()?;
@@ -832,6 +848,24 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 static_mesh.indices.len() * core::mem::size_of::<u16>(),
             );
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, idx_bytes, glow::STATIC_DRAW);
+            configure_cat_vertex_attribs(&gl);
+            gl.bind_vertex_array(None);
+
+            // Static Wardrobe 3D accessories VAO upload & matching vertex attribute layout
+            gl.bind_vertex_array(Some(wardrobe_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(wardrobe_vbo));
+            let w_vert_bytes = core::slice::from_raw_parts(
+                wardrobe_mesh.vertices.as_ptr().cast::<u8>(),
+                wardrobe_mesh.vertices.len() * core::mem::size_of::<f32>(),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, w_vert_bytes, glow::STATIC_DRAW);
+
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(wardrobe_ibo));
+            let w_idx_bytes = core::slice::from_raw_parts(
+                wardrobe_mesh.indices.as_ptr().cast::<u8>(),
+                wardrobe_mesh.indices.len() * core::mem::size_of::<u16>(),
+            );
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, w_idx_bytes, glow::STATIC_DRAW);
             configure_cat_vertex_attribs(&gl);
             gl.bind_vertex_array(None);
 
@@ -941,6 +975,11 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 static_vbo,
                 static_ibo,
                 static_mesh,
+                wardrobe_vao,
+                wardrobe_vbo,
+                wardrobe_ibo,
+                wardrobe_mesh,
+                wardrobe_draws_scratch: Vec::with_capacity(16),
                 dynamic_vao,
                 dynamic_vbo,
                 dynamic_ibo,
@@ -1023,6 +1062,35 @@ unsafe fn draw_solid_part(
     draw_mesh_range(gl, range);
 }
 
+unsafe fn draw_wardrobe_accessories(
+    gl: &glow::Context,
+    solid: &SolidProgramLocations,
+    wardrobe_vao: glow::VertexArray,
+    view: [f32; 16],
+    draws: &[WardrobeDrawCall3d],
+    translucent_pass: bool,
+) {
+    let has_matching = draws.iter().any(|d| (d.alpha < 0.999) == translucent_pass);
+    if !has_matching {
+        return;
+    }
+
+    gl.bind_vertex_array(Some(wardrobe_vao));
+    for call in draws {
+        if (call.alpha < 0.999) == translucent_pass {
+            draw_solid_part(
+                gl,
+                solid,
+                view,
+                call.model,
+                call.material,
+                call.alpha,
+                call.range,
+            );
+        }
+    }
+}
+
 fn draw_3d_scene_into_fbo(
     pipeline: &mut GlPipelineState,
     target_fbo: Option<glow::Framebuffer>,
@@ -1033,6 +1101,21 @@ fn draw_3d_scene_into_fbo(
 ) -> EvaluatedCatFrame3d {
     let frame = evaluate_cat_frame_3d(scene, aspect);
     update_dynamic_cat_mesh_3d(&frame, &mut pipeline.dynamic_scratch);
+    match scene {
+        RenderScene::Main(main) => {
+            let pose = main.pet.pose();
+            evaluate_wardrobe_draws_3d(
+                &pipeline.wardrobe_mesh,
+                &main.wardrobe,
+                &pose,
+                &frame.anchors,
+                &mut pipeline.wardrobe_draws_scratch,
+            );
+        }
+        RenderScene::Guest(_) => {
+            pipeline.wardrobe_draws_scratch.clear();
+        }
+    }
 
     let gl = &pipeline.gl;
 
@@ -1342,6 +1425,17 @@ fn draw_3d_scene_into_fbo(
         }
         gl.disable(glow::POLYGON_OFFSET_FILL);
 
+        // Opaque 3D Wardrobe accessories (`headTop`, `face`, `neck`, `headset`)
+        draw_wardrobe_accessories(
+            gl,
+            solid,
+            pipeline.wardrobe_vao,
+            frame.view,
+            &pipeline.wardrobe_draws_scratch,
+            false,
+        );
+        gl.bind_vertex_array(Some(pipeline.static_vao));
+
         // Semi-transparent dainty cheek whiskers (premultiplied alpha blend)
         gl.depth_mask(false);
         gl.enable(glow::BLEND);
@@ -1406,8 +1500,29 @@ fn draw_3d_scene_into_fbo(
         gl.uniform_4_f32_slice(eye.u_expr_a.as_ref(), &frame.eye_expr_a_right);
         draw_mesh_range(gl, pipeline.static_mesh.eye_right);
 
-        gl.bind_vertex_array(None);
         gl.disable(glow::POLYGON_OFFSET_FILL);
+
+        // Translucent 3D Wardrobe parts (e.g. `round-glasses` tinted lenses composited over eyes)
+        if pipeline
+            .wardrobe_draws_scratch
+            .iter()
+            .any(|d| d.alpha < 0.999)
+        {
+            gl.use_program(Some(solid.program));
+            gl.uniform_matrix_4_f32_slice(solid.u_proj.as_ref(), false, &frame.proj);
+            gl.uniform_1_f32(solid.u_opacity.as_ref(), frame.opacity);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            draw_wardrobe_accessories(
+                gl,
+                solid,
+                pipeline.wardrobe_vao,
+                frame.view,
+                &pipeline.wardrobe_draws_scratch,
+                true,
+            );
+        }
+
+        gl.bind_vertex_array(None);
         gl.disable(glow::BLEND);
         gl.depth_mask(true);
     }
@@ -1649,6 +1764,9 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
         gl.delete_buffer(pipeline.dynamic_ibo);
         gl.delete_buffer(pipeline.dynamic_vbo);
         gl.delete_vertex_array(pipeline.dynamic_vao);
+        gl.delete_buffer(pipeline.wardrobe_ibo);
+        gl.delete_buffer(pipeline.wardrobe_vbo);
+        gl.delete_vertex_array(pipeline.wardrobe_vao);
         gl.delete_buffer(pipeline.static_ibo);
         gl.delete_buffer(pipeline.static_vbo);
         gl.delete_vertex_array(pipeline.static_vao);
@@ -1967,6 +2085,40 @@ mod tests {
         assert_ne!(
             rest_px, tag_px,
             "3D collar + bell + fish pendulum name tag must visibly render on chest"
+        );
+
+        // 4. Verify all 10 built-in 3D Wardrobe accessories + `headset` render cleanly on Mesa GLES 3.0+
+        //    with transparent corners and premultiplied RGBA8 invariant!
+        for item in kurocat_core::BUILTIN_3D_ACCESSORIES {
+            let mut ws = kurocat_core::WardrobeState::default();
+            ws.equip_slot(item.slot, Some(item.id.to_string()));
+            let acc_scene =
+                RenderScene::Main(MainPetScene::new(PetState::new("ragdoll")).with_wardrobe(ws));
+            let (acc_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &acc_scene);
+            assert_ne!(
+                rest_px, acc_px,
+                "3D built-in accessory `{}` must visibly render onto the 3D cat",
+                item.id
+            );
+            assert_eq!(&acc_px[0..4], &[0, 0, 0, 0]);
+            for &[r, g, b, a] in acc_px.as_chunks::<4>().0 {
+                assert!(
+                    r <= a.saturating_add(1)
+                        && g <= a.saturating_add(1)
+                        && b <= a.saturating_add(1),
+                    "premultiplied RGBA8 violated with accessory `{}`: [{r}, {g}, {b}, {a}]",
+                    item.id
+                );
+            }
+        }
+        let mut hs_ws = kurocat_core::WardrobeState::default();
+        hs_ws.set_headset_enabled(true);
+        let hs_scene =
+            RenderScene::Main(MainPetScene::new(PetState::new("ragdoll")).with_wardrobe(hs_ws));
+        let (hs_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &hs_scene);
+        assert_ne!(
+            rest_px, hs_px,
+            "3D neon gaming headset must visibly render onto the 3D cat"
         );
 
         destroy_gl_pipeline(pipeline);

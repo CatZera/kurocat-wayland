@@ -298,6 +298,27 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         PanelToDaemon::Command(PanelCommand::SetExpression { expression }) => {
             snapshot.active_expression = *expression;
         }
+        PanelToDaemon::Command(PanelCommand::EquipWardrobeSlot { slot, item_id }) => {
+            snapshot.wardrobe.equip_slot(*slot, item_id.clone());
+        }
+        PanelToDaemon::Command(PanelCommand::SetWardrobeHeadset { enabled }) => {
+            snapshot.wardrobe.set_headset_enabled(*enabled);
+        }
+        PanelToDaemon::Command(PanelCommand::SetWardrobeSlotColor {
+            slot,
+            color,
+            accent,
+        }) => {
+            snapshot
+                .wardrobe
+                .set_slot_color(*slot, color, accent.as_deref());
+        }
+        PanelToDaemon::Command(PanelCommand::SetWardrobeTransform { slot, transform }) => {
+            snapshot.wardrobe.set_slot_transform(*slot, *transform);
+        }
+        PanelToDaemon::Command(PanelCommand::ResetWardrobeSlot { slot }) => {
+            snapshot.wardrobe.reset_slot(*slot);
+        }
         PanelToDaemon::Command(PanelCommand::SetSoundConfig {
             sound_enabled,
             typing_sound_enabled,

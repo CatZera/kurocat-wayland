@@ -15,8 +15,9 @@ pub use cat_draw::{
 };
 #[cfg(feature = "renderer-3d")]
 pub use egl3d::{
-    cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d, DynamicEglLibs, Egl3dRenderer,
-    EglError,
+    build_static_wardrobe_mesh_3d, cat_anchors_for_scene, cat_anchors_from_pose,
+    evaluate_wardrobe_draws_3d, AccessoryMeshParts3d, CatAnchors3d, DynamicEglLibs, Egl3dRenderer,
+    EglError, HeadsetMeshParts3d, StaticWardrobeMesh3d, WardrobeDrawCall3d,
 };
 pub use hit_mask::{
     compute_analytic_hit_mask, compute_analytic_hit_mask_tiled, DEFAULT_HIT_ALPHA_THRESHOLD,

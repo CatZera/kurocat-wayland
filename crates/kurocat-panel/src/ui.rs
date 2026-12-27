@@ -24,6 +24,11 @@ use kurocat_core::profile::{
     SOUND_VOLUME_MIN,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
+use kurocat_core::wardrobe::{
+    builtin_accessories_for_slot, builtin_accessory_meta, parse_hex_rgb_u8, BuiltinAccessoryMeta,
+    BUILTIN_HEADSET_META, WARDROBE_COLOR_PRESETS, WARDROBE_OFFSET_MAX, WARDROBE_OFFSET_MIN,
+    WARDROBE_SCALE_MAX, WARDROBE_SCALE_MIN,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -35,6 +40,7 @@ use crate::state::{
     format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
     PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
     PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_RENDER_MODES, PANEL_TAIL_KEY_MODES,
+    PANEL_WARDROBE_SLOTS,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -376,6 +382,7 @@ pub fn render_panel(model: &PanelModel) -> Element<'_, PanelMessage> {
     let header = render_header(model, pal, compact);
     let body_content = match model.active_tab {
         PanelTab::Settings => render_settings_tab(model, pal, compact),
+        PanelTab::Wardrobe => render_wardrobe_tab(model, pal, compact),
         PanelTab::Visit => render_visit_tab(model, pal, compact),
     };
 
@@ -459,12 +466,23 @@ fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'
     .width(Length::Fill);
 
     let settings_active = model.active_tab == PanelTab::Settings;
+    let wardrobe_active = model.active_tab == PanelTab::Wardrobe;
     let visit_active = model.active_tab == PanelTab::Visit;
 
     let settings_label = if compact {
         "⚙ 设置"
     } else {
         "⚙ 设置 · Settings"
+    };
+    let wardrobe_badge = if model.snapshot.wardrobe.has_any_equipped() {
+        " ●"
+    } else {
+        ""
+    };
+    let wardrobe_label = if compact {
+        format!("🎀 装扮{wardrobe_badge}")
+    } else {
+        format!("🎀 装扮 · Wardrobe{wardrobe_badge}")
     };
     let visit_badge = if model.snapshot.visit.incoming_knock_from.is_some()
         || model.snapshot.visit.phase == VisitSessionPhase::IncomingKnock
@@ -492,6 +510,16 @@ fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'
     .on_press(PanelMessage::SelectTab(PanelTab::Settings))
     .style(move |_theme, status| tab_button_style(pal, settings_active, status));
 
+    let tab_wardrobe = button(
+        container(text(wardrobe_label).size(13))
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+    )
+    .width(Length::FillPortion(1))
+    .padding([7, 8])
+    .on_press(PanelMessage::SelectTab(PanelTab::Wardrobe))
+    .style(move |_theme, status| tab_button_style(pal, wardrobe_active, status));
+
     let tab_visit = button(
         container(text(visit_label).size(13))
             .width(Length::Fill)
@@ -502,18 +530,22 @@ fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'
     .on_press(PanelMessage::SelectTab(PanelTab::Visit))
     .style(move |_theme, status| tab_button_style(pal, visit_active, status));
 
-    let tab_switcher = container(row![tab_settings, tab_visit].spacing(4).width(Length::Fill))
-        .padding(3)
-        .width(Length::Fill)
-        .style(move |_theme| container::Style {
-            background: Some(Background::Color(pal.bg_elevated)),
-            border: Border {
-                color: pal.border_subtle,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..container::Style::default()
-        });
+    let tab_switcher = container(
+        row![tab_settings, tab_wardrobe, tab_visit]
+            .spacing(4)
+            .width(Length::Fill),
+    )
+    .padding(3)
+    .width(Length::Fill)
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(pal.bg_elevated)),
+        border: Border {
+            color: pal.border_subtle,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    });
 
     card_box(
         pal,
@@ -825,6 +857,487 @@ fn render_settings_tab(
         .into(),
     );
     sections.push(audio_visit_card);
+
+    column(sections).spacing(10).width(Length::Fill).into()
+}
+
+fn hex_swatch_color(hex: &str, fallback: Color) -> Color {
+    match parse_hex_rgb_u8(hex) {
+        Some([r, g, b]) => Color::from_rgba8(r, g, b, 1.0),
+        None => fallback,
+    }
+}
+
+fn render_wardrobe_accessory_card<'a>(
+    item: &'static BuiltinAccessoryMeta,
+    equipped: bool,
+    swatch_hex: &str,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'a, PanelMessage> {
+    let swatch = hex_swatch_color(swatch_hex, pal.accent_bg);
+    let title = if compact {
+        format!("{} {}", item.emoji, item.name_zh)
+    } else {
+        format!("{} {} · {}", item.emoji, item.name_zh, item.name_en)
+    };
+    let status_label = if equipped {
+        if compact {
+            "✓ 已戴"
+        } else {
+            "✓ 已佩戴 · Equipped"
+        }
+    } else if compact {
+        "佩戴"
+    } else {
+        "点击佩戴 · Equip"
+    };
+
+    let next_id = if equipped {
+        None
+    } else {
+        Some(item.id.to_string())
+    };
+
+    let header_row = row![
+        text("●").size(13).color(swatch),
+        text(title)
+            .size(13)
+            .color(pal.text_primary)
+            .width(Length::Fill),
+        badge_pill(status_label.to_string(), pal),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let card_body = column![
+        header_row,
+        text(item.description_zh).size(11).color(pal.text_secondary),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+
+    button(card_body)
+        .width(Length::Fill)
+        .padding([8, 10])
+        .on_press(PanelMessage::EquipWardrobeAccessory {
+            slot: item.slot,
+            item_id: next_id,
+        })
+        .style(move |_theme, status| {
+            if equipped {
+                let border_col = match status {
+                    button::Status::Hovered | button::Status::Pressed => pal.accent_bg_hover,
+                    _ => pal.accent_border,
+                };
+                button::Style {
+                    background: Some(Background::Color(pal.accent_soft_bg)),
+                    text_color: pal.text_primary,
+                    border: Border {
+                        color: border_col,
+                        width: 1.4,
+                        radius: 10.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            } else {
+                secondary_button_style(pal, status)
+            }
+        })
+        .into()
+}
+
+fn render_wardrobe_tab(
+    model: &PanelModel,
+    pal: UiPalette,
+    compact: bool,
+) -> Element<'_, PanelMessage> {
+    let mut sections: Vec<Element<'_, PanelMessage>> = Vec::new();
+    let s = &model.snapshot.settings;
+    let w = &model.snapshot.wardrobe;
+    let active_slot = model.active_wardrobe_slot;
+
+    if !model.daemon_connected {
+        sections.push(
+            container(
+                column![
+                    text("守护进程已断开 · Daemon Disconnected")
+                        .size(13)
+                        .color(pal.danger_fg),
+                    text("与 kurocat-wayland 后台进程的连接已关闭，装扮变更将无法保存。")
+                        .size(11)
+                        .color(pal.danger_fg),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([9, 11])
+            .style(move |_theme| tinted_banner_style(pal.danger_bg, pal.danger_border))
+            .into(),
+        );
+    }
+
+    // 1. 2D / 3D Mode Switcher + EGL Fallback Warning + 2D Mode Informational Notice
+    let desired_render_mode = s.render_mode_enum();
+    let render_mode_chips: Vec<Element<'_, PanelMessage>> = PANEL_RENDER_MODES
+        .into_iter()
+        .map(|mode| {
+            let selected = desired_render_mode == mode;
+            let label = match mode {
+                RenderMode::TwoD => "2D (CPU)",
+                RenderMode::ThreeD => "3D (EGL)",
+            };
+            button(text(label).size(12))
+                .padding([5, 10])
+                .on_press(PanelMessage::SelectRenderMode(mode))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let active_render_badge = if model.snapshot.render_fallback_notice.is_some() {
+        "回退 2D · Fallback".to_string()
+    } else {
+        match model.snapshot.active_render_mode {
+            RenderMode::TwoD => "生效: 2D (CPU)".to_string(),
+            RenderMode::ThreeD => "生效: 3D (EGL)".to_string(),
+        }
+    };
+
+    let mut render_col = column![
+        row![
+            section_heading("3D 渲染模式 · Render Mode", pal),
+            space::horizontal(),
+            badge_pill(active_render_badge, pal),
+        ]
+        .align_y(Alignment::Center),
+        row(render_mode_chips).spacing(6).wrap(),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if let Some(fallback_msg) = model
+        .snapshot
+        .render_fallback_notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+    {
+        render_col = render_col.push(
+            container(text(fallback_msg).size(11).color(pal.warning_fg))
+                .width(Length::Fill)
+                .padding([7, 9])
+                .style(move |_theme| tinted_banner_style(pal.warning_bg, pal.warning_border)),
+        );
+    }
+
+    if model.should_show_wardrobe_2d_notice() {
+        render_col = render_col.push(
+            container(
+                column![
+                    text("💡 3D 装扮饰品需在 3D 模式下渲染 · 3D Accessories Render in 3D Mode")
+                        .size(12)
+                        .color(pal.info_fg),
+                    text(
+                        "当前处于 2D (CPU) 渲染模式：内置 3D 头饰、眼镜、领结与电竞耳机仅在 3D (EGL) 模式下显示。你在下方调整的搭配仍会实时保存至 wardrobe.json，切换至 3D 后立即生效。"
+                    )
+                    .size(11)
+                    .color(pal.info_fg),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(move |_theme| tinted_banner_style(pal.info_bg, pal.info_border)),
+        );
+    }
+
+    sections.push(card_box(pal, render_col.into()));
+
+    // 2. Built-in 3D Neon Gaming Headset Toggle Card
+    let headset_on = w.headset_enabled();
+    let headset_badge = if headset_on {
+        "已佩戴 · Equipped".to_string()
+    } else {
+        "未佩戴 · Off".to_string()
+    };
+    let headset_toggle_label = if compact {
+        "🎧 霓虹电竞耳机"
+    } else {
+        "🎧 霓虹电竞耳机 · Neon Gaming Headset"
+    };
+    sections.push(card_box(
+        pal,
+        column![
+            row![
+                section_heading("独立头戴配件 · Headset", pal),
+                space::horizontal(),
+                badge_pill(headset_badge, pal),
+            ]
+            .align_y(Alignment::Center),
+            setting_toggle_row(
+                headset_toggle_label,
+                headset_on,
+                PanelMessage::ToggleWardrobeHeadset,
+                pal,
+            ),
+            text(BUILTIN_HEADSET_META.description_zh)
+                .size(11)
+                .color(pal.text_secondary),
+        ]
+        .spacing(7)
+        .width(Length::Fill)
+        .into(),
+    ));
+
+    // 3. Slot Filter (`headTop`, `face`, `neck`) + Built-in 3D Accessory Cards + Unequip
+    let slot_chips: Vec<Element<'_, PanelMessage>> = PANEL_WARDROBE_SLOTS
+        .into_iter()
+        .map(|slot| {
+            let selected = active_slot == slot;
+            let dot = if w.equipped_slot(slot).is_some() {
+                " ●"
+            } else {
+                ""
+            };
+            let label = if compact {
+                format!("{} {}{}", slot.emoji(), slot.name_zh(), dot)
+            } else {
+                format!(
+                    "{} {} ({}){}",
+                    slot.emoji(),
+                    slot.name_zh(),
+                    slot.as_wire_str(),
+                    dot
+                )
+            };
+            button(text(label).size(12))
+                .padding([6, 10])
+                .on_press(PanelMessage::SelectWardrobeSlot(slot))
+                .style(move |_theme, status| pill_button_style(pal, selected, status))
+                .into()
+        })
+        .collect();
+
+    let equipped_id = w.equipped_slot(active_slot);
+    let equipped_meta = equipped_id.and_then(builtin_accessory_meta);
+    let equipped_summary = match (equipped_id, equipped_meta) {
+        (_, Some(meta)) => format!("当前: {} {}", meta.emoji, meta.name_zh),
+        (Some(custom_id), None) => format!("当前: {custom_id}"),
+        (None, None) => "当前: 未佩戴 · Empty".to_string(),
+    };
+
+    let unequip_label = if compact {
+        "✕ 不佩戴"
+    } else {
+        "✕ 不佩戴 · Unequip"
+    };
+    let unequip_btn = button(text(unequip_label).size(12))
+        .padding([5, 10])
+        .on_press(PanelMessage::EquipWardrobeAccessory {
+            slot: active_slot,
+            item_id: None,
+        })
+        .style(move |_theme, status| pill_button_style(pal, equipped_id.is_none(), status));
+
+    let slot_status_row: Element<'_, PanelMessage> = if compact {
+        column![
+            badge_pill(equipped_summary, pal),
+            unequip_btn.width(Length::Fill),
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        row![
+            badge_pill(equipped_summary, pal),
+            space::horizontal(),
+            unequip_btn,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let (eff_primary_hex, _eff_accent_hex) = w.effective_slot_colors(active_slot);
+    let slot_items = builtin_accessories_for_slot(active_slot);
+    let mut item_cards = column![].spacing(7).width(Length::Fill);
+    for item in slot_items {
+        let is_equipped = equipped_id == Some(item.id);
+        let swatch_hex = if is_equipped {
+            eff_primary_hex.as_str()
+        } else {
+            item.default_color
+        };
+        item_cards = item_cards.push(render_wardrobe_accessory_card(
+            item,
+            is_equipped,
+            swatch_hex,
+            pal,
+            compact,
+        ));
+    }
+
+    sections.push(card_box(
+        pal,
+        column![
+            section_heading("装扮槽位与内置 3D 饰品 · Built-in 3D Accessories", pal),
+            row(slot_chips).spacing(6).wrap(),
+            slot_status_row,
+            rule::horizontal(1),
+            item_cards,
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into(),
+    ));
+
+    // 4. Color Presets + X / Y / Scale Adjustment Sliders + Reset Slot Button
+    let custom_col = w.slot_color(active_slot);
+    let custom_acc = w.slot_accent(active_slot);
+
+    let default_color_selected = custom_col.is_none();
+    let default_color_label = if compact {
+        "默认色"
+    } else {
+        "默认配色 · Default"
+    };
+    let mut color_chips: Vec<Element<'_, PanelMessage>> =
+        Vec::with_capacity(WARDROBE_COLOR_PRESETS.len() + 1);
+    color_chips.push(
+        button(text(default_color_label).size(12))
+            .padding([5, 9])
+            .on_press(PanelMessage::SelectWardrobeColor {
+                slot: active_slot,
+                color: String::new(),
+                accent: None,
+            })
+            .style(move |_theme, status| pill_button_style(pal, default_color_selected, status))
+            .into(),
+    );
+
+    for preset in WARDROBE_COLOR_PRESETS {
+        let preset_selected = custom_col.is_some_and(|c| c.eq_ignore_ascii_case(preset.color))
+            && custom_acc
+                .map(|a| a.eq_ignore_ascii_case(preset.accent))
+                .unwrap_or(true);
+        let p_col = hex_swatch_color(preset.color, pal.accent_bg);
+        let p_acc = hex_swatch_color(preset.accent, pal.pin_active_fg);
+        let label = if compact {
+            preset.name_zh.to_string()
+        } else {
+            format!("{} · {}", preset.name_zh, preset.name_en)
+        };
+        color_chips.push(
+            button(
+                row![
+                    text("●").size(12).color(p_col),
+                    text("●").size(10).color(p_acc),
+                    text(label).size(12),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .on_press(PanelMessage::SelectWardrobeColor {
+                slot: active_slot,
+                color: preset.color.to_string(),
+                accent: Some(preset.accent.to_string()),
+            })
+            .style(move |_theme, status| pill_button_style(pal, preset_selected, status))
+            .into(),
+        );
+    }
+
+    let tf = w.slot_transform(active_slot);
+    let x_row = column![
+        row![
+            text("水平偏移 · Offset X").size(13).color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(format!("{:+.2}", tf.x), pal),
+        ]
+        .align_y(Alignment::Center),
+        slider(
+            WARDROBE_OFFSET_MIN..=WARDROBE_OFFSET_MAX,
+            tf.x,
+            PanelMessage::WardrobeOffsetXChanged,
+        )
+        .step(0.01_f32),
+    ]
+    .spacing(4);
+
+    let y_row = column![
+        row![
+            text("垂直偏移 · Offset Y").size(13).color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(format!("{:+.2}", tf.y), pal),
+        ]
+        .align_y(Alignment::Center),
+        slider(
+            WARDROBE_OFFSET_MIN..=WARDROBE_OFFSET_MAX,
+            tf.y,
+            PanelMessage::WardrobeOffsetYChanged,
+        )
+        .step(0.01_f32),
+    ]
+    .spacing(4);
+
+    let scale_row = column![
+        row![
+            text("饰品缩放 · Scale").size(13).color(pal.text_primary),
+            space::horizontal(),
+            badge_pill(format!("{:.2}x", tf.scale), pal),
+        ]
+        .align_y(Alignment::Center),
+        slider(
+            WARDROBE_SCALE_MIN..=WARDROBE_SCALE_MAX,
+            tf.scale,
+            PanelMessage::WardrobeScaleChanged,
+        )
+        .step(0.01_f32),
+    ]
+    .spacing(4);
+
+    let reset_slot_label = if compact {
+        "↺ 重置当前槽位配色与位置"
+    } else {
+        "↺ 重置当前槽位配色与位置 · Reset Slot Style & Transform"
+    };
+    let reset_slot_btn = button(text(reset_slot_label).size(12))
+        .padding([6, 11])
+        .on_press(PanelMessage::ResetWardrobeSlot(active_slot))
+        .style(move |_theme, status| secondary_button_style(pal, status));
+
+    let style_heading = if compact {
+        format!("配色与位置微调 ({})", active_slot.name_zh())
+    } else {
+        format!(
+            "配色与位置微调 ({}) · Color & Transform",
+            active_slot.name_zh()
+        )
+    };
+
+    sections.push(card_box(
+        pal,
+        column![
+            section_heading(&style_heading, pal),
+            text("预设配色 · Color Presets")
+                .size(12)
+                .color(pal.text_secondary),
+            row(color_chips).spacing(6).wrap(),
+            rule::horizontal(1),
+            x_row,
+            y_row,
+            scale_row,
+            rule::horizontal(1),
+            reset_slot_btn,
+        ]
+        .spacing(9)
+        .width(Length::Fill)
+        .into(),
+    ));
 
     column(sections).spacing(10).width(Length::Fill).into()
 }

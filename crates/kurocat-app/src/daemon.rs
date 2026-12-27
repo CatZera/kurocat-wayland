@@ -24,6 +24,7 @@ use kurocat_core::profile::{
     EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
+use kurocat_core::wardrobe::{load_wardrobe_state_or_default, save_wardrobe_state, WardrobeState};
 use kurocat_core::{
     breed_palette, next_breed_id, CollarColor, FpsPacingTier, PawSide, PetExpression,
 };
@@ -118,6 +119,7 @@ pub enum DaemonEffect {
     SetExpressionHotkeys(bool),
     SetRenderMode(RenderMode),
     SaveSettings,
+    SaveWardrobe,
     SaveClientUid(String),
     BroadcastSnapshot,
     OpenPanel,
@@ -286,6 +288,7 @@ fn resolve_initial_visit_nick(settings: &ProfileSettings, pet: &PetState) -> Str
 #[derive(Debug, Clone)]
 pub struct DaemonCore {
     pub settings: ProfileSettings,
+    pub wardrobe: WardrobeState,
     pub pet: PetState,
     pub guest: Option<GuestPetState>,
     pub pet_visible: bool,
@@ -361,6 +364,7 @@ impl DaemonCore {
 
         Self {
             settings,
+            wardrobe: WardrobeState::default(),
             pet,
             guest: None,
             pet_visible: true,
@@ -387,6 +391,13 @@ impl DaemonCore {
             guest_hover_opacity_factor: 1.0,
             purr_doze_cooldown_secs: 0.0,
         }
+    }
+
+    /// Attach a preloaded [`WardrobeState`] (`wardrobe.json`) onto this [`DaemonCore`].
+    pub fn with_wardrobe(mut self, mut wardrobe: WardrobeState) -> Self {
+        wardrobe.normalize();
+        self.wardrobe = wardrobe;
+        self
     }
 
     #[inline]
@@ -460,6 +471,7 @@ impl DaemonCore {
     pub fn snapshot(&self) -> DaemonSnapshot {
         DaemonSnapshot {
             settings: self.settings.clone(),
+            wardrobe: self.wardrobe.clone(),
             paused: self.pet.paused,
             pet_visible: self.pet_visible,
             active_expression: self.pet.expression,
@@ -480,7 +492,9 @@ impl DaemonCore {
     pub fn build_main_scene(&self) -> RenderScene {
         let mut pet = self.pet.clone();
         pet.opacity = self.effective_main_opacity();
-        RenderScene::main_with_profile(pet, &self.settings)
+        RenderScene::Main(
+            MainPetScene::from_profile(pet, &self.settings).with_wardrobe(self.wardrobe.clone()),
+        )
     }
 
     /// Build the [`RenderScene`] for `SurfaceId::VisitGuest`.
@@ -1986,6 +2000,58 @@ impl DaemonCore {
                 }
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
+            PanelCommand::EquipWardrobeSlot { slot, item_id } => {
+                if self.wardrobe.equip_slot(slot, item_id) {
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveWardrobe);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetWardrobeHeadset { enabled } => {
+                if self.wardrobe.set_headset_enabled(enabled) {
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveWardrobe);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetWardrobeSlotColor {
+                slot,
+                color,
+                accent,
+            } => {
+                if self
+                    .wardrobe
+                    .set_slot_color(slot, &color, accent.as_deref())
+                {
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveWardrobe);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetWardrobeTransform { slot, transform } => {
+                if self.wardrobe.set_slot_transform(slot, transform) {
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveWardrobe);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::ResetWardrobeSlot { slot } => {
+                if self.wardrobe.reset_slot(slot) {
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                    }
+                    effects.push(DaemonEffect::SaveWardrobe);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
             PanelCommand::VisitConnect => {
                 effects.push(DaemonEffect::visit(VisitCommand::Connect));
             }
@@ -2910,6 +2976,15 @@ fn persist_settings_safely(profile_dir: &Path, settings: &ProfileSettings) {
     }
 }
 
+fn persist_wardrobe_safely(profile_dir: &Path, wardrobe: &WardrobeState) {
+    if let Err(err) = save_wardrobe_state(profile_dir, wardrobe) {
+        tracing::warn!(
+            "failed saving Drop-In Profile wardrobe.json to {}: {err}",
+            profile_dir.display()
+        );
+    }
+}
+
 fn persist_client_uid_safely(profile_dir: &Path, uid: &str) {
     let path = client_uid_path_in(profile_dir);
     if let Err(err) = atomic_write_bytes(&path, uid.as_bytes()) {
@@ -3070,6 +3145,7 @@ fn spawn_signal_watcher(
 pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError> {
     let profile_dir = default_profile_dir();
     let settings = load_settings_or_default_in(&profile_dir);
+    let wardrobe = load_wardrobe_state_or_default(&profile_dir);
     let client_uid = match load_or_create_client_uid_in(&profile_dir) {
         Ok(uid) => uid,
         Err(err) => {
@@ -3096,7 +3172,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
     //    `renderer` is declared BEFORE `shell` so even stack-drop ordering outlives `WlSurface`.
     let mut renderer = HybridPetRenderer::new(settings.render_mode_enum());
     let boot_pet = PetState::from_profile(&settings);
-    let initial_main_scene = RenderScene::main_with_profile(boot_pet, &settings);
+    let initial_main_scene = RenderScene::Main(
+        MainPetScene::from_profile(boot_pet, &settings).with_wardrobe(wardrobe.clone()),
+    );
     let shell_cfg = WaylandShellConfig::from_profile(&settings, initial_main_scene);
     let mut shell = WaylandShell::connect(shell_cfg)?;
     let shell_waker = shell.waker();
@@ -3117,7 +3195,8 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
         });
 
     // 3. Initialize pure daemon state machine + Unix domain socket IPC server
-    let mut core = DaemonCore::new(settings, client_uid, initial_input_status);
+    let mut core =
+        DaemonCore::new(settings, client_uid, initial_input_status).with_wardrobe(wardrobe);
     let _ = core.sync_renderer_state(
         renderer.active_mode(),
         renderer.fallback_notice().map(ToString::to_string),
@@ -3219,6 +3298,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                             panel_mgr: &mut PanelProcessManager,
                             shutdown_requested: &AtomicBool| {
         let mut need_save = false;
+        let mut need_save_wardrobe = false;
         let mut need_broadcast = false;
 
         for effect in effects {
@@ -3256,6 +3336,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 DaemonEffect::SaveSettings => {
                     need_save = true;
                 }
+                DaemonEffect::SaveWardrobe => {
+                    need_save_wardrobe = true;
+                }
                 DaemonEffect::SaveClientUid(uid) => {
                     persist_client_uid_safely(&profile_dir, &uid);
                 }
@@ -3276,6 +3359,9 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
         if need_save {
             persist_settings_safely(&profile_dir, &core.settings);
+        }
+        if need_save_wardrobe {
+            persist_wardrobe_safely(&profile_dir, &core.wardrobe);
         }
         if need_broadcast {
             let snap = core.snapshot();
@@ -5540,5 +5626,192 @@ mod tests {
         );
         assert_eq!(core.snapshot().active_render_mode, RenderMode::TwoD);
         assert_eq!(core.snapshot().render_fallback_notice, None);
+    }
+
+    #[test]
+    fn daemon_core_loads_and_applies_wardrobe_commands_attaches_to_main_scene_and_persists_losslessly(
+    ) {
+        use kurocat_core::{
+            load_wardrobe_state, wardrobe_path_in, WardrobeSlot, WardrobeTransform,
+            UNTOUCHED_MINIGAME_FILES,
+        };
+        use std::fs;
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("temp profile dir");
+        let profile_dir = dir.path();
+
+        // Seed untouched mini-game files and an existing settings.json + official wardrobe.json fixture
+        for &fname in UNTOUCHED_MINIGAME_FILES {
+            fs::write(
+                profile_dir.join(fname),
+                format!(r#"{{"game":"{fname}","coins":88}}"#),
+            )
+            .expect("seed minigame file");
+        }
+        let initial_settings_raw = r#"{"catBreed":"black","renderMode":"3d"}"#;
+        fs::write(profile_dir.join("settings.json"), initial_settings_raw)
+            .expect("seed settings.json");
+
+        let fixture_json = r##"{
+  "plazaBaseUrl": "https://kurocat.org/skins",
+  "activeAccessories": {
+    "headTop": "sprout",
+    "headset": false,
+    "customSticker": { "id": "moon-star", "alpha": 0.85 }
+  },
+  "importedSkins": [{ "id": "skin-nebula", "title": "星云" }],
+  "importedAccessories": [],
+  "futureUpstreamField": { "preserve": true, "version": 7 }
+}"##;
+        fs::write(wardrobe_path_in(profile_dir), fixture_json).expect("seed wardrobe.json");
+
+        let loaded_wardrobe = load_wardrobe_state_or_default(profile_dir);
+        let mut core = sample_core_with_extra().with_wardrobe(loaded_wardrobe);
+        assert_eq!(
+            core.snapshot()
+                .wardrobe
+                .equipped_slot(WardrobeSlot::HeadTop),
+            Some("sprout")
+        );
+
+        // 1. Equip witch-hat on headTop -> updates MainPetScene, emits SaveWardrobe & BroadcastSnapshot (never SaveSettings)
+        let equip_fx = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::HeadTop,
+            item_id: Some("witch-hat".to_string()),
+        });
+        assert!(equip_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert!(equip_fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert!(!equip_fx.contains(&DaemonEffect::SaveSettings));
+        let main_scene_matches = equip_fx.iter().find_map(|fx| match fx {
+            DaemonEffect::Shell(cmd) => match cmd.as_ref() {
+                ShellCommand::UpdateScene {
+                    surface: SurfaceId::Main,
+                    scene,
+                } => match scene.as_ref() {
+                    RenderScene::Main(main) => Some(main.wardrobe.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(
+            main_scene_matches
+                .as_ref()
+                .and_then(|w| w.equipped_slot(WardrobeSlot::HeadTop)),
+            Some("witch-hat")
+        );
+
+        // Duplicate equip is a clean no-op
+        assert!(core
+            .on_panel_command(PanelCommand::EquipWardrobeSlot {
+                slot: WardrobeSlot::HeadTop,
+                item_id: Some("witch-hat".to_string()),
+            })
+            .is_empty());
+
+        // 2. Headset toggle, slot color preset, clamped transform, face & neck equip, and slot reset
+        let hs_fx = core.on_panel_command(PanelCommand::SetWardrobeHeadset { enabled: true });
+        assert!(hs_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert!(core.wardrobe.headset_enabled());
+
+        let col_fx = core.on_panel_command(PanelCommand::SetWardrobeSlotColor {
+            slot: WardrobeSlot::HeadTop,
+            color: "#3D7FD6".to_string(),
+            accent: Some("#FFE066".to_string()),
+        });
+        assert!(col_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert_eq!(
+            core.wardrobe.slot_color(WardrobeSlot::HeadTop),
+            Some("#3d7fd6")
+        );
+        assert_eq!(
+            core.wardrobe.slot_accent(WardrobeSlot::HeadTop),
+            Some("#ffe066")
+        );
+
+        let tf_fx = core.on_panel_command(PanelCommand::SetWardrobeTransform {
+            slot: WardrobeSlot::HeadTop,
+            transform: WardrobeTransform {
+                x: 4.5,     // clamped -> 1.0
+                y: -0.25,   // kept
+                scale: 0.1, // clamped -> 0.5
+            },
+        });
+        assert!(tf_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert_eq!(
+            core.wardrobe.slot_transform(WardrobeSlot::HeadTop),
+            WardrobeTransform::new(1.0, -0.25, 0.5)
+        );
+
+        let _ = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::Face,
+            item_id: Some("round-glasses".to_string()),
+        });
+        let _ = core.on_panel_command(PanelCommand::SetWardrobeTransform {
+            slot: WardrobeSlot::Face,
+            transform: WardrobeTransform::new(0.1, 0.15, 1.25),
+        });
+        let reset_fx = core.on_panel_command(PanelCommand::ResetWardrobeSlot {
+            slot: WardrobeSlot::Face,
+        });
+        assert!(reset_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert_eq!(
+            core.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("round-glasses"),
+            "ResetWardrobeSlot resets overrides while keeping equipped item"
+        );
+        assert_eq!(
+            core.wardrobe.slot_transform(WardrobeSlot::Face),
+            WardrobeTransform::default()
+        );
+
+        // 3. While pet is hidden, Wardrobe commands still persist & broadcast without emitting UpdateScene
+        let _ = core.on_panel_command(PanelCommand::SetPetVisible { visible: false });
+        let hidden_fx = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::Neck,
+            item_id: Some("red-bowtie".to_string()),
+        });
+        assert_eq!(
+            hidden_fx,
+            vec![DaemonEffect::SaveWardrobe, DaemonEffect::BroadcastSnapshot]
+        );
+        let _ = core.on_panel_command(PanelCommand::SetPetVisible { visible: true });
+
+        // Verify build_main_scene carries full updated WardrobeState
+        match core.build_main_scene() {
+            RenderScene::Main(main) => {
+                assert_eq!(main.wardrobe, core.wardrobe);
+                assert_eq!(
+                    main.wardrobe.equipped_slot(WardrobeSlot::Neck),
+                    Some("red-bowtie")
+                );
+            }
+            other => panic!("expected RenderScene::Main, got {other:?}"),
+        }
+
+        // 4. Persist via persist_wardrobe_safely -> round-trip preserves unknown fields & never touches settings.json or mini-games
+        persist_wardrobe_safely(profile_dir, &core.wardrobe);
+        let reloaded = load_wardrobe_state(profile_dir).expect("reload saved wardrobe.json");
+        assert_eq!(reloaded, core.wardrobe);
+        assert_eq!(
+            reloaded.extra.get("futureUpstreamField"),
+            Some(&json!({ "preserve": true, "version": 7 }))
+        );
+        assert_eq!(
+            reloaded.active_accessories.extra.get("customSticker"),
+            Some(&json!({ "id": "moon-star", "alpha": 0.85 }))
+        );
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("settings.json")).expect("settings.json intact"),
+            initial_settings_raw
+        );
+        for &fname in UNTOUCHED_MINIGAME_FILES {
+            assert_eq!(
+                fs::read_to_string(profile_dir.join(fname)).expect("minigame intact"),
+                format!(r#"{{"game":"{fname}","coins":88}}"#)
+            );
+        }
     }
 }
