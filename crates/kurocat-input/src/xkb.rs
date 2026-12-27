@@ -355,7 +355,7 @@ pub fn classify_keysym(keysym: xkb::Keysym) -> Option<ClassifiedKey> {
     // Top-row ASCII digits 0..9
     if (0x0030..=0x0039).contains(&raw) {
         let ch = (raw as u8) as char;
-        let is_left_hand = matches!(ch, '1' | '2' | '3' | '4' | '5');
+        let is_left_hand = matches!(ch, '1'..='5');
         return Some(ClassifiedKey {
             key_id: ch.to_string(),
             is_left_hand,
