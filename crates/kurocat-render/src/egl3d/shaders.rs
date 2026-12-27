@@ -861,6 +861,86 @@ void main() {
 }
 "#;
 
+/// Batched vertex-colored 3D desk peripherals & visiting `CompanionProp` vertex shader (`#version 300 es`).
+///
+/// Consumes world-space `a_pos`, world-space unit `a_normal`, linear/sRGB `a_color` (`rgba`),
+/// and `a_mat` (`x = spec_strength`, `y = emissive_glow`).
+pub const PROP_VERT_SRC: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in vec2 a_mat;
+
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform mat3 u_normal_mat;
+
+out vec3 v_normal_view;
+out vec3 v_view_dir;
+out vec4 v_color;
+out vec2 v_mat;
+
+void main() {
+    vec4 mv = u_view * vec4(a_pos, 1.0);
+    v_normal_view = normalize(u_normal_mat * a_normal);
+    v_view_dir = normalize(-mv.xyz);
+    v_color = a_color;
+    v_mat = a_mat;
+    gl_Position = u_proj * mv;
+}
+"#;
+
+/// Batched vertex-colored 3D desk peripherals & visiting `CompanionProp` fragment shader (`#version 300 es`).
+///
+/// Combines analytical studio key/fill wrap-diffuse shading, satin/anodized specular highlights,
+/// subtle Fresnel edge sheen, live pressed-key / click `emissive_glow`, and premultiplied RGBA8 output.
+pub const PROP_FRAG_SRC: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+
+in vec3 v_normal_view;
+in vec3 v_view_dir;
+in vec4 v_color;
+in vec2 v_mat;
+
+uniform float u_opacity;
+
+out vec4 frag_color;
+
+void main() {
+    vec3 n = normalize(v_normal_view);
+    vec3 v = normalize(v_view_dir);
+    vec3 key_dir = normalize(vec3(-0.30, 0.76, 0.57));
+    vec3 fill_dir = normalize(vec3(0.72, 0.34, 0.60));
+
+    float ndl = dot(n, key_dir);
+    float fill = max(dot(n, fill_dir), 0.0) * 0.14;
+    float wrap = clamp(ndl * 0.46 + 0.62 + fill, 0.30, 1.14);
+    vec3 lit = v_color.rgb * mix(0.68, 1.12, wrap);
+
+    float spec_strength = max(v_mat.x, 0.0);
+    if (spec_strength > 0.001) {
+        vec3 h = normalize(key_dir + v);
+        float spec = pow(max(dot(n, h), 0.0), 28.0) * spec_strength;
+        float fres = pow(1.0 - max(dot(n, v), 0.0), 2.5) * (spec_strength * 0.45);
+        lit += vec3(spec) + mix(v_color.rgb, vec3(1.0), 0.55) * fres;
+    }
+
+    float glow = clamp(v_mat.y, 0.0, 1.0);
+    if (glow > 0.001) {
+        vec3 emissive = min(v_color.rgb * 1.16 + vec3(0.10, 0.08, 0.03), vec3(1.0));
+        lit = mix(lit, emissive, glow * 0.85);
+    }
+
+    vec3 col = clamp(lit, 0.0, 1.0);
+    float eff_a = clamp(v_color.a * u_opacity, 0.0, 1.0);
+    frag_color = vec4(col * eff_a, eff_a);
+}
+"#;
+
 /// Full-screen triangle vertex shader for the on-demand premultiplied **Overlay Quad** (ADR 0010).
 pub const OVERLAY_VERT_SRC: &str = r#"#version 300 es
 precision highp float;

@@ -15,8 +15,8 @@ pub use cat_draw::{
 };
 #[cfg(feature = "renderer-3d")]
 pub use egl3d::{
-    cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d, DynamicEglLibs, Egl3dRenderer,
-    EglError,
+    cat_anchors_for_scene, cat_anchors_from_pose, keycap_world_target_3d, pointer_world_target_3d,
+    CatAnchors3d, DynamicEglLibs, Egl3dRenderer, EglError,
 };
 pub use hit_mask::{
     compute_analytic_hit_mask, compute_analytic_hit_mask_tiled, DEFAULT_HIT_ALPHA_THRESHOLD,

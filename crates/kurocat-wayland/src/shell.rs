@@ -4371,4 +4371,308 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn three_d_visit_guest_create_resize_hide_and_detach_releases_only_guest_without_disturbing_main(
+    ) {
+        use kurocat_core::CompanionProp;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+        struct MultiSurface3dMockRenderer {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl PetRenderer for MultiSurface3dMockRenderer {
+            fn render_frame(
+                &mut self,
+                scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> kurocat_render::RenderedFrame {
+                let (lw, lh) =
+                    kurocat_render::logical_size_from_physical(physical_w, physical_h, scale);
+                kurocat_render::RenderedFrame {
+                    surface: kurocat_render::RenderSurface::new(physical_w, physical_h),
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                    hit_mask: self.hit_mask(scene, lw, lh),
+                }
+            }
+
+            fn present_frame(
+                &mut self,
+                _scene: &RenderScene,
+                geometry: PresentGeometry,
+                presenter: &mut dyn SurfacePresenter,
+            ) -> Result<(), PresentError> {
+                presenter.present_wayland_egl(
+                    geometry.physical_width,
+                    geometry.physical_height,
+                    &mut |handles| {
+                        assert!(!handles.wl_display.is_null());
+                        assert!(!handles.wl_surface.is_null());
+                        self.log.borrow_mut().push(format!(
+                            "egl_present:{}:{}x{}",
+                            handles.surface_id.0, geometry.physical_width, geometry.physical_height
+                        ));
+                        Ok(())
+                    },
+                )
+            }
+
+            fn release_surface(&mut self, surface_id: PresentSurfaceId) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("release_surface:{}", surface_id.0));
+            }
+        }
+
+        struct FakeLiveSurface {
+            tracking: PresentTrackingState,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for FakeLiveSurface {
+            fn drop(&mut self) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("drop_wl_surface:{}", self.tracking.present_id.0));
+            }
+        }
+
+        let mut renderer = MultiSurface3dMockRenderer {
+            log: Rc::clone(&log),
+        };
+        let mut main_target = MockWaylandPresentTarget::default();
+        let mut guest_target = MockWaylandPresentTarget::default();
+
+        let mut main_tracking = PresentTrackingState::new(PresentSurfaceId(1));
+        main_tracking.configured = true;
+        let mut main_entry = SurfaceEntry {
+            scene: RenderScene::main(PetState::new("ragdoll")),
+            logical_width: DEFAULT_LOGICAL_WIDTH,
+            logical_height: DEFAULT_LOGICAL_HEIGHT,
+            desired_position: (1200, 650),
+            position: (1200, 650),
+            needs_origin_recovery: false,
+            awaiting_first_enter_recovery: false,
+            needs_remap: false,
+            layer: SurfaceLayer::Overlay,
+            visible: true,
+            last_hit_mask: Vec::new(),
+            mapped: Some(FakeLiveSurface {
+                tracking: main_tracking,
+                log: Rc::clone(&log),
+            }),
+        };
+        let mut guest_entry: Option<SurfaceEntry<FakeLiveSurface>> = None;
+        let mut unmapped: Vec<FakeLiveSurface> = Vec::new();
+        let mut hovered = Some(SurfaceId::VisitGuest);
+        let mut active_drag = None;
+        let mut events = VecDeque::new();
+
+        // 1. Present Main 3D Overlay Surface (`PresentSurfaceId(1)`)
+        assert!(coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &main_entry.scene,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 120,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            &mut main_entry.mapped.as_mut().unwrap().tracking,
+            &mut main_entry.last_hit_mask,
+            &mut renderer,
+            &mut main_target,
+        )
+        .expect("Main initial 3D present"));
+        assert!(!main_entry.last_hit_mask.is_empty());
+
+        // 2. Create & map VisitGuest 3D Overlay Surface (`PresentSurfaceId(2)`)
+        let mut guest_pet = GuestPetState::new("KC-7K9M3P2", "糯米团子", "calico", true);
+        guest_pet.set_prop(CompanionProp::Cafe);
+        let attach_outcome = upsert_guest_entry(
+            &mut guest_entry,
+            RenderScene::guest(guest_pet.clone()),
+            (315, 330),
+            (870, 650),
+            SurfaceLayer::Overlay,
+            true,
+        );
+        assert_eq!(attach_outcome.map_action, GuestMapAction::Map);
+        let mut guest_tracking = PresentTrackingState::new(PresentSurfaceId(2));
+        guest_tracking.configured = true;
+        guest_entry.as_mut().unwrap().mapped = Some(FakeLiveSurface {
+            tracking: guest_tracking,
+            log: Rc::clone(&log),
+        });
+
+        {
+            let g = guest_entry.as_mut().unwrap();
+            assert!(coordinate_surface_present(
+                SurfacePresentContext {
+                    scene: &g.scene,
+                    visible: g.visible,
+                    logical_width: g.logical_width,
+                    logical_height: g.logical_height,
+                    scale_120: 120,
+                    is_dragging: false,
+                    inline_chat_active: false,
+                    click_through_locked: false,
+                },
+                &mut g.mapped.as_mut().unwrap().tracking,
+                &mut g.last_hit_mask,
+                &mut renderer,
+                &mut guest_target,
+            )
+            .expect("VisitGuest 3D present"));
+        }
+
+        // 3. Resize VisitGuest independently (`315x330` -> `340x350` at 2.0x = `680x700`)
+        guest_pet.set_prop(CompanionProp::Keyboard);
+        let resize_outcome = upsert_guest_entry(
+            &mut guest_entry,
+            RenderScene::guest(guest_pet.clone()),
+            (340, 350),
+            (860, 640),
+            SurfaceLayer::Overlay,
+            true,
+        );
+        assert_eq!(resize_outcome.resize_to, Some((340, 350)));
+        assert_eq!(resize_outcome.map_action, GuestMapAction::Map);
+        {
+            let g = guest_entry.as_mut().unwrap();
+            g.logical_width = 340;
+            g.logical_height = 350;
+            let tracking = &mut g.mapped.as_mut().unwrap().tracking;
+            tracking.needs_redraw = true;
+            tracking.force_immediate_present = true;
+            assert!(coordinate_surface_present(
+                SurfacePresentContext {
+                    scene: &g.scene,
+                    visible: g.visible,
+                    logical_width: g.logical_width,
+                    logical_height: g.logical_height,
+                    scale_120: 240,
+                    is_dragging: false,
+                    inline_chat_active: false,
+                    click_through_locked: false,
+                },
+                tracking,
+                &mut g.last_hit_mask,
+                &mut renderer,
+                &mut guest_target,
+            )
+            .expect("VisitGuest resized 3D present"));
+        }
+
+        // 4. Hide VisitGuest (`visible = false`): unmaps & releases ONLY VisitGuest (`id=2`)
+        //    strictly before `drop_wl_surface:2`, leaving Main (`id=1`) completely undisturbed!
+        log.borrow_mut().clear();
+        let hide_outcome = upsert_guest_entry(
+            &mut guest_entry,
+            RenderScene::guest(guest_pet.clone()),
+            (340, 350),
+            (860, 640),
+            SurfaceLayer::Overlay,
+            false,
+        );
+        assert_eq!(hide_outcome.map_action, GuestMapAction::Unmap);
+        unmap_surface_slot(
+            SurfaceId::VisitGuest,
+            &mut main_entry,
+            &mut guest_entry,
+            &mut unmapped,
+            &mut hovered,
+            &mut active_drag,
+            &mut events,
+        );
+        reap_unmapped_surfaces(&mut unmapped, &mut renderer, |m| m.tracking.present_id);
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "release_surface:2".to_string(),
+                "drop_wl_surface:2".to_string(),
+            ],
+            "hiding VisitGuest must release & drop ONLY VisitGuest in strict ADR 0007 order"
+        );
+        assert!(
+            main_entry.mapped.is_some(),
+            "Main WlSurface must remain mapped and untouched"
+        );
+        assert_eq!(
+            hovered, None,
+            "hover on hidden VisitGuest must clear cleanly"
+        );
+
+        // 5. Re-map VisitGuest (`PresentSurfaceId(3)`), then detach (`guest_entry = None`)
+        //    and verify Main continues presenting 3D EGL frames without interruption!
+        log.borrow_mut().clear();
+        let remap_outcome = upsert_guest_entry(
+            &mut guest_entry,
+            RenderScene::guest(guest_pet),
+            (315, 330),
+            (870, 650),
+            SurfaceLayer::Overlay,
+            true,
+        );
+        assert_eq!(remap_outcome.map_action, GuestMapAction::Map);
+        let mut guest_tracking_3 = PresentTrackingState::new(PresentSurfaceId(3));
+        guest_tracking_3.configured = true;
+        guest_entry.as_mut().unwrap().mapped = Some(FakeLiveSurface {
+            tracking: guest_tracking_3,
+            log: Rc::clone(&log),
+        });
+
+        unmap_surface_slot(
+            SurfaceId::VisitGuest,
+            &mut main_entry,
+            &mut guest_entry,
+            &mut unmapped,
+            &mut hovered,
+            &mut active_drag,
+            &mut events,
+        );
+        guest_entry = None;
+        reap_unmapped_surfaces(&mut unmapped, &mut renderer, |m| m.tracking.present_id);
+        assert!(guest_entry.is_none());
+
+        let main_tracking_ref = &mut main_entry.mapped.as_mut().unwrap().tracking;
+        main_tracking_ref.needs_redraw = true;
+        main_tracking_ref.force_immediate_present = true;
+        assert!(coordinate_surface_present(
+            SurfacePresentContext {
+                scene: &main_entry.scene,
+                visible: true,
+                logical_width: 315,
+                logical_height: 330,
+                scale_120: 120,
+                is_dragging: false,
+                inline_chat_active: false,
+                click_through_locked: false,
+            },
+            main_tracking_ref,
+            &mut main_entry.last_hit_mask,
+            &mut renderer,
+            &mut main_target,
+        )
+        .expect("Main continues 3D presentation after VisitGuest detach"));
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "release_surface:3".to_string(),
+                "drop_wl_surface:3".to_string(),
+                "egl_present:1:315x330".to_string(),
+            ]
+        );
+    }
 }

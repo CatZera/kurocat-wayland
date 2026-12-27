@@ -488,7 +488,8 @@ impl DaemonCore {
         RenderScene::Guest(
             GuestPetScene::new(guest.clone())
                 .with_opacity(self.effective_guest_opacity())
-                .with_white_keyboard(self.settings.white_keyboard),
+                .with_white_keyboard(self.settings.white_keyboard)
+                .with_keyboard_orientation(self.settings.keyboard_orientation_mode()),
         )
     }
 
@@ -1902,6 +1903,9 @@ impl DaemonCore {
                     self.pet.apply_profile(&self.settings);
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
+                        if let Some(fx) = self.update_guest_scene_effect() {
+                            effects.push(fx);
+                        }
                     }
                     effects.push(DaemonEffect::SaveSettings);
                     effects.push(DaemonEffect::BroadcastSnapshot);

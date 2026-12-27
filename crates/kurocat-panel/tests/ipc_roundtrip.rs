@@ -662,3 +662,123 @@ async fn bind_at_with_waker_wakes_sleeping_daemon_immediately_with_message_queue
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn keyboard_orientation_and_tail_key_mode_cycle_and_persist_losslessly_in_drop_in_profile() {
+    use kurocat_core::profile::{
+        load_settings_from_path, save_settings_in, settings_path_in, KeyboardOrientation,
+        TailKeyMode,
+    };
+    use kurocat_panel::PanelEffect;
+    use serde_json::json;
+
+    let dir = tempdir().expect("create temp dir");
+    let sock_path = dir.path().join("kurocat-desk3d.sock");
+    let profile_dir = dir.path().join("profile");
+
+    let mut initial = DaemonSnapshot::default();
+    initial.settings.set_tail_key_ids(vec![
+        "enter".to_string(),
+        "space".to_string(),
+        "bslash".to_string(),
+    ]);
+    initial.settings.extra.insert(
+        "upstreamExtraFlag".to_string(),
+        json!({ "desk3d": true, "version": 2 }),
+    );
+    assert_eq!(
+        initial.settings.keyboard_orientation_mode(),
+        KeyboardOrientation::Cat
+    );
+    assert_eq!(initial.settings.tail_key_mode(), TailKeyMode::Smart);
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial).expect("bind IPC server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+    let PanelIpcEvent::Snapshot(welcome) =
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected welcome snapshot");
+    };
+    let mut model = PanelModel::from_snapshot(*welcome);
+
+    for (orientation, tail_mode, expected_orient_str, expected_tail_str) in [
+        (
+            KeyboardOrientation::Viewer,
+            TailKeyMode::Edge,
+            "viewer",
+            "edge",
+        ),
+        (KeyboardOrientation::Cat, TailKeyMode::Off, "cat", "off"),
+        (
+            KeyboardOrientation::Viewer,
+            TailKeyMode::Custom,
+            "viewer",
+            "custom",
+        ),
+        (KeyboardOrientation::Cat, TailKeyMode::Smart, "cat", "smart"),
+    ] {
+        let mut effects = Vec::new();
+        effects.extend(model.update(PanelMessage::SelectKeyboardOrientation(orientation)));
+        effects.extend(model.update(PanelMessage::SelectTailKeyMode(tail_mode)));
+
+        // Re-selecting the already-active values must be an idempotent no-op (zero redundant IPC)
+        assert!(model
+            .update(PanelMessage::SelectKeyboardOrientation(orientation))
+            .is_empty());
+        assert!(model
+            .update(PanelMessage::SelectTailKeyMode(tail_mode))
+            .is_empty());
+
+        for fx in effects {
+            if let PanelEffect::SendIpc(msg) = fx {
+                client.send(msg).expect("send panel IPC command");
+            }
+        }
+
+        let cmd_orient = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cmd_orient,
+            PanelCommand::SetKeyboardOrientation { orientation }
+        );
+
+        let cmd_tail = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd_tail, PanelCommand::SetTailKeyMode { mode: tail_mode });
+
+        let snap = server.latest_snapshot();
+        save_settings_in(&profile_dir, &snap.settings).expect("persist settings.json");
+        let reloaded =
+            load_settings_from_path(&settings_path_in(&profile_dir)).expect("reload settings.json");
+
+        assert_eq!(reloaded.keyboard_orientation, expected_orient_str);
+        assert_eq!(reloaded.keyboard_orientation_mode(), orientation);
+        assert_eq!(reloaded.tail_key_mode(), tail_mode);
+        assert_eq!(
+            reloaded.extra.get("tailKeyMode"),
+            Some(&json!(expected_tail_str))
+        );
+        assert_eq!(
+            reloaded.tail_key_ids(),
+            vec!["enter", "space", "bslash"],
+            "custom tailKeyIds must survive tailKeyMode & keyboardOrientation transitions losslessly"
+        );
+        assert_eq!(
+            reloaded.extra.get("upstreamExtraFlag"),
+            Some(&json!({ "desk3d": true, "version": 2 })),
+            "unknown Drop-In Profile fields must round-trip untouched"
+        );
+    }
+
+    client.disconnect();
+    server.shutdown();
+}

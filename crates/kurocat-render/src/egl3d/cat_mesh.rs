@@ -6,7 +6,7 @@
 
 use core::f32::consts::{PI, TAU};
 
-use kurocat_core::keyboard::{resolve_65_key_spec, screen_oriented_key_uv};
+use kurocat_core::keyboard::resolve_65_key_spec;
 use kurocat_core::{
     breed_palette, canonical_breed_id, CatPose, CollarColor, CompanionProp, NameTagMaterial,
     PawSide, PetExpression,
@@ -19,6 +19,10 @@ use super::mesh::{
     add3, build_camera_view_proj, cross3, dot3, hex_rgb, length3, lerp, lerp3, mat3_mul_vec3,
     mat3_rotation_yxz, mat4_mul, mat4_transform_point3, mat4_translation, mat4_trs_yxz, normalize3,
     rgba_to_rgb_f32, scale3, smoothstep, sub3,
+};
+use super::props_mesh::{
+    guest_prop_paw_targets_3d, keyboard_uv_world_target_3d, keyboard_uv_world_target_3d_at,
+    keycap_world_target_3d, pointer_world_target_3d, GUEST_KEYBOARD_CENTER_X,
 };
 
 /// Interleaved `f32` count per 3D vertex (`pos.xyz`, `normal.xyz`, `rest.xyz`, `along`, `part_id`).
@@ -132,8 +136,7 @@ pub struct StaticCatMesh3d {
     pub fish_plaque: MeshRange,
     pub fish_ring: MeshRange,
     pub fish_detail: MeshRange,
-    pub desk_slab: MeshRange,
-    /// Total static vertex count belonging to the cat itself (including 2x instanced paws, excluding desk).
+    /// Total static vertex count belonging to the cat itself (including 2x instanced paws).
     pub logical_cat_static_vertices: usize,
 }
 
@@ -288,8 +291,6 @@ pub struct EvaluatedCatFrame3d {
     pub fish_tag_mat: StudioMaterial3d,
 
     pub show_desk: bool,
-    pub desk_model: [f32; 16],
-    pub desk_mat: StudioMaterial3d,
 }
 
 /// Resolve the 3D fur & analytical eye palette for any KuroCat `breed_id`.
@@ -962,30 +963,39 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         pose,
         base_x,
         show_desk,
-        white_kb,
-        kb_orientation,
         collar_color,
         has_fish_tag,
         name_tag_mat,
-        left_key_uv,
-        right_key_uv,
-        cursor_pos,
+        left_kb_world_base,
+        right_kb_world_base,
+        pointer_world_base,
+        tail_kb_world_base,
         mouse_held,
         guest_pure_tap,
+        guest_paw_override,
     ) = match scene {
         RenderScene::Main(main) => {
             let p = main.pet.pose();
             let orient = main.keyboard_orientation;
-            let l_uv = main
+            let l_kb = main
                 .pet
                 .active_key_for_paw(PawSide::Left)
-                .map(|k| screen_oriented_key_uv(resolve_65_key_spec(k), orient, false))
-                .unwrap_or((0.28, 0.48));
-            let r_uv = main
+                .map(|k| keycap_world_target_3d(resolve_65_key_spec(k), orient, false))
+                .unwrap_or_else(|| keyboard_uv_world_target_3d(0.28, 0.48));
+            let r_kb = main
                 .pet
                 .active_key_for_paw(PawSide::Right)
-                .map(|k| screen_oriented_key_uv(resolve_65_key_spec(k), orient, false))
-                .unwrap_or((0.72, 0.48));
+                .map(|k| keycap_world_target_3d(resolve_65_key_spec(k), orient, false))
+                .unwrap_or_else(|| keyboard_uv_world_target_3d(0.72, 0.48));
+            let ptr_w =
+                pointer_world_target_3d(main.trackpad_enabled, orient, main.pet.cursor_position);
+            let tail_kb = main
+                .pet
+                .active_tail_key()
+                .map(|k| keycap_world_target_3d(resolve_65_key_spec(k), orient, true))
+                .unwrap_or_else(|| {
+                    keyboard_uv_world_target_3d(p.tail_key_target_u, p.tail_key_target_v)
+                });
             let has_tag = main
                 .name_tag
                 .as_deref()
@@ -995,15 +1005,15 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
                 p,
                 MAIN_CAT_WORLD_X,
                 !main.desk_peripherals_hidden,
-                main.white_keyboard,
-                orient,
                 main.collar_color,
                 has_tag,
                 main.name_tag_material,
-                l_uv,
-                r_uv,
-                main.pet.cursor_position,
+                l_kb,
+                r_kb,
+                ptr_w,
+                tail_kb,
                 main.pet.rig.is_mouse_button_held(),
+                None,
                 None,
             )
         }
@@ -1016,25 +1026,29 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
             } else {
                 None
             };
+            let g_paws = guest_prop_paw_targets_3d(g, orient);
             (
                 g.breed.as_str(),
                 p,
                 GUEST_CAT_WORLD_X,
                 g.prop == CompanionProp::Keyboard,
-                guest_scene.white_keyboard,
-                orient,
                 g.collar_color,
                 false,
                 NameTagMaterial::Silver,
-                (0.30, 0.48),
-                (0.70, 0.48),
-                [0.5, 0.5],
+                keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.30, 0.48),
+                keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.70, 0.48),
+                [GUEST_CAT_WORLD_X - 1.16, 0.10, 1.06],
+                keyboard_uv_world_target_3d_at(
+                    GUEST_KEYBOARD_CENTER_X,
+                    p.tail_key_target_u,
+                    p.tail_key_target_v,
+                ),
                 false,
                 pure_tap,
+                g_paws,
             )
         }
     };
-    let _ = kb_orientation;
 
     let breed_style = resolve_breed_3d_style(breed_id);
     let (collar_model, u_bend, u_head_rot, u_torso_extra, anchors) =
@@ -1069,13 +1083,6 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
     let ear_right_model = build_ear_model(1.0, pose.ear_twitch_right);
 
     // 2. Forelimbs, BongoCat 3-phase vertical strike, mouse tracking, loaf tuck & scruff dangle
-    let kb_uv_to_world = |u: f32, v: f32| -> [f32; 3] {
-        let x = base_x - MAIN_CAT_WORLD_X + (-0.54 + u.clamp(0.0, 1.0) * 1.44);
-        let z = 0.84 + v.clamp(0.0, 1.0) * 0.44;
-        let y = 0.115 - (v.clamp(0.0, 1.0) - 0.5) * 0.026;
-        [x, y, z]
-    };
-
     let dangle = pose.paws_dangling.clamp(0.0, 1.0);
     let swing = pose.scruff_swing.clamp(-2.2, 2.2);
 
@@ -1103,7 +1110,9 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         } else {
             0.0
         };
-        let active_reach = kb_reach.max(mouse_reach) * (1.0 - dangle) * (1.0 - sleep);
+        let guest_prop_reach = guest_paw_override.map_or(0.0, |(_, _, r)| r);
+        let active_reach =
+            kb_reach.max(mouse_reach).max(guest_prop_reach) * (1.0 - dangle) * (1.0 - sleep);
 
         // Ribcage shoulder slides slightly outward & forward when reaching across keyboard/mouse
         let shoulder_body = deform_body_point_local(
@@ -1152,25 +1161,31 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
             deform_body_point_local(tuck_body, u_bend, u_head_rot, u_torso_extra),
         );
 
-        // Keyboard target + BongoCat 3-phase vertical `lift` / `contact` strike arc
-        let (ku, kv) = if is_left { left_key_uv } else { right_key_uv };
+        // Exact 3D keycap world target + BongoCat 3-phase vertical `lift` / `contact` strike arc
         let (lift, contact) = if is_left {
             (pose.left_paw_lift, pose.left_paw_contact)
         } else {
             (pose.right_paw_lift, pose.right_paw_contact)
         };
-        let mut kb_target = kb_uv_to_world(ku, kv);
-        kb_target[1] += lift * 0.215 - contact * 0.032;
+        let mut kb_target = if is_left {
+            left_kb_world_base
+        } else {
+            right_kb_world_base
+        };
+        kb_target[1] += lift * 0.215 - contact * 0.028;
 
-        // Viewer-left mouse / trackpad target
-        let click_press = pose.mouse_click_impulse * 0.045 + if mouse_held { 0.022 } else { 0.0 };
-        let mouse_target = [
-            base_x - MAIN_CAT_WORLD_X + (-1.08 + cursor_pos[0].clamp(0.0, 1.0) * 0.28),
-            0.115 - click_press,
-            0.88 + cursor_pos[1].clamp(0.0, 1.0) * 0.34,
-        ];
+        // Exact viewer-left 3D Magic Trackpad / wireless mouse target
+        let click_press = pose.mouse_click_impulse * 0.038 + if mouse_held { 0.018 } else { 0.0 };
+        let mut mouse_target = pointer_world_base;
+        mouse_target[1] -= click_press;
 
-        let active_target = if is_left && (kb_reach + mouse_reach) > 1e-4 {
+        let active_target = if let Some((gl_world, gr_world, _)) = guest_paw_override {
+            if is_left {
+                gl_world
+            } else {
+                gr_world
+            }
+        } else if is_left && (kb_reach + mouse_reach) > 1e-4 {
             let m_w = if mouse_reach >= kb_reach {
                 mouse_reach
             } else {
@@ -1321,8 +1336,8 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
     if tail_reach > 0.005 {
         let smooth_r = tail_reach * tail_reach * (3.0 - 2.0 * tail_reach);
         let hover_lift = (pose.tail_key_pat_impulse.clamp(0.0, 1.0) * PI).sin() * 0.14;
-        let mut kb_tip = kb_uv_to_world(pose.tail_key_target_u, pose.tail_key_target_v);
-        kb_tip[1] += 0.03 + hover_lift;
+        let mut kb_tip = tail_kb_world_base;
+        kb_tip[1] += 0.018 + hover_lift;
 
         let root = tail_ctrl_world[0];
         let cross_left = pose.tail_key_cross_left.clamp(0.0, 1.0);
@@ -1535,25 +1550,6 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
     );
     let fish_tag_mat = resolve_name_tag_material_3d(name_tag_mat);
 
-    // 8. Placeholder angled desk surface (ready for Ticket #32 3D 65% keyboard & trackpad)
-    let desk_base_rgb = if white_kb {
-        hex_rgb(0xE6EAF0)
-    } else {
-        hex_rgb(0x282C36)
-    };
-    let desk_mat = StudioMaterial3d {
-        base_rgb: desk_base_rgb,
-        rim_rgb: lerp3(desk_base_rgb, [1.0, 1.0, 1.0], 0.30),
-        params: [0.22, 24.0, 0.16],
-    };
-    let desk_model = mat4_trs_yxz(
-        [base_x - MAIN_CAT_WORLD_X - 0.06, 0.025, 1.06],
-        0.06,
-        -0.035,
-        0.0,
-        [1.0, 1.0, 1.0],
-    );
-
     EvaluatedCatFrame3d {
         view,
         proj,
@@ -1595,8 +1591,6 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         fish_tag_model,
         fish_tag_mat,
         show_desk,
-        desk_model,
-        desk_mat,
     }
 }
 
@@ -1816,16 +1810,6 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
         + forepaw_toes.vertex_count
         + hindpaw_unit.vertex_count;
 
-    // 10. Placeholder desk slab (replaced by full 65% keyboard & Magic Trackpad in Ticket #32)
-    let s = begin_range(&vertices, &indices);
-    append_beveled_slab(
-        &mut vertices,
-        &mut indices,
-        [0.0, 0.0, 0.0],
-        [1.16, 0.038, 0.28],
-    );
-    let desk_slab = end_range(s, &vertices, &indices);
-
     StaticCatMesh3d {
         vertices,
         indices,
@@ -1850,7 +1834,6 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
         fish_plaque,
         fish_ring,
         fish_detail,
-        desk_slab,
         logical_cat_static_vertices,
     }
 }
@@ -2612,83 +2595,6 @@ fn append_fish_pendulum_tag(
     (fish_plaque, fish_ring, fish_detail)
 }
 
-fn append_beveled_slab(
-    vertices: &mut Vec<f32>,
-    indices: &mut Vec<u16>,
-    center: [f32; 3],
-    half: [f32; 3],
-) {
-    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        (
-            [0.0, 1.0, 0.0],
-            [
-                [-1.0, 1.0, -1.0],
-                [-1.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0],
-                [1.0, 1.0, -1.0],
-            ],
-        ),
-        (
-            [0.0, -1.0, 0.0],
-            [
-                [-1.0, -1.0, -1.0],
-                [1.0, -1.0, -1.0],
-                [1.0, -1.0, 1.0],
-                [-1.0, -1.0, 1.0],
-            ],
-        ),
-        (
-            [0.0, 0.0, 1.0],
-            [
-                [-1.0, -1.0, 1.0],
-                [1.0, -1.0, 1.0],
-                [1.0, 1.0, 1.0],
-                [-1.0, 1.0, 1.0],
-            ],
-        ),
-        (
-            [0.0, 0.0, -1.0],
-            [
-                [1.0, -1.0, -1.0],
-                [-1.0, -1.0, -1.0],
-                [-1.0, 1.0, -1.0],
-                [1.0, 1.0, -1.0],
-            ],
-        ),
-        (
-            [1.0, 0.0, 0.0],
-            [
-                [1.0, -1.0, 1.0],
-                [1.0, -1.0, -1.0],
-                [1.0, 1.0, -1.0],
-                [1.0, 1.0, 1.0],
-            ],
-        ),
-        (
-            [-1.0, 0.0, 0.0],
-            [
-                [-1.0, -1.0, -1.0],
-                [-1.0, -1.0, 1.0],
-                [-1.0, 1.0, 1.0],
-                [-1.0, 1.0, -1.0],
-            ],
-        ),
-    ];
-
-    for (normal, quad) in faces {
-        let base = (vertices.len() / CAT_VERTEX_FLOATS) as u16;
-        for corner in quad {
-            let p = [
-                center[0] + corner[0] * half[0],
-                center[1] + corner[1] * half[1],
-                center[2] + corner[2] * half[2],
-            ];
-            push_cat_vertex(vertices, p, normal, p, 0.0, PART_SOLID_OR_DECAL);
-        }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-}
-
 /// Rotation-minimizing Bishop-frame tapered 3D tube generator with optional hemispherical end cap.
 ///
 /// Twist-free across all 3D angles (including upright startled tail bristle and high swan-neck arcs).
@@ -2887,7 +2793,6 @@ mod tests {
             ("fish_plaque", static_mesh.fish_plaque),
             ("fish_ring", static_mesh.fish_ring),
             ("fish_detail", static_mesh.fish_detail),
-            ("desk_slab", static_mesh.desk_slab),
         ];
         assert_mesh_buffer_topology_valid(
             "static_cat_mesh",

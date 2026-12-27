@@ -35,7 +35,10 @@ pub const EGL_DEPTH_SIZE: EGLint = 0x3025;
 pub const EGL_SURFACE_TYPE: EGLint = 0x3033;
 pub const EGL_NONE: EGLint = 0x3038;
 pub const EGL_RENDERABLE_TYPE: EGLint = 0x3040;
+pub const EGL_PBUFFER_BIT: EGLint = 0x0001;
 pub const EGL_WINDOW_BIT: EGLint = 0x0004;
+pub const EGL_HEIGHT: EGLint = 0x3056;
+pub const EGL_WIDTH: EGLint = 0x3057;
 pub const EGL_OPENGL_ES_API: EGLenum = 0x30A0;
 pub const EGL_CONTEXT_CLIENT_VERSION: EGLint = 0x3098;
 pub const EGL_OPENGL_ES3_BIT: EGLint = 0x0000_0040;
@@ -107,6 +110,12 @@ type FnEglCreateWindowSurface = unsafe extern "C" fn(
     win: EGLNativeWindowType,
     attrib_list: *const EGLint,
 ) -> EGLSurface;
+#[cfg(test)]
+pub(crate) type FnEglCreatePbufferSurface = unsafe extern "C" fn(
+    dpy: EGLDisplay,
+    config: EGLConfig,
+    attrib_list: *const EGLint,
+) -> EGLSurface;
 type FnEglDestroySurface = unsafe extern "C" fn(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
 type FnEglMakeCurrent = unsafe extern "C" fn(
     dpy: EGLDisplay,
@@ -129,7 +138,7 @@ type FnWlEglWindowResize = unsafe extern "C" fn(
     dy: c_int,
 );
 
-struct DlLibrary {
+pub(crate) struct DlLibrary {
     handle: NonNull<c_void>,
     loaded_name: String,
 }
@@ -263,16 +272,18 @@ pub struct DynamicEglLibs {
     pub(crate) wl_egl_window_create: FnWlEglWindowCreate,
     pub(crate) wl_egl_window_destroy: FnWlEglWindowDestroy,
     pub(crate) wl_egl_window_resize: FnWlEglWindowResize,
+    #[cfg(test)]
+    pub(crate) egl_create_pbuffer_surface: Option<FnEglCreatePbufferSurface>,
 
-    _wl_egl_lib: DlLibrary,
-    _egl_lib: DlLibrary,
+    pub(crate) _wl_egl_lib: Option<DlLibrary>,
+    pub(crate) _egl_lib: Option<DlLibrary>,
 }
 
 impl core::fmt::Debug for DynamicEglLibs {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DynamicEglLibs")
-            .field("egl_lib", &self._egl_lib.loaded_name)
-            .field("wl_egl_lib", &self._wl_egl_lib.loaded_name)
+            .field("egl_lib", &self.loaded_egl_name())
+            .field("wl_egl_lib", &self.loaded_wayland_egl_name())
             .field(
                 "has_platform_display_1_5",
                 &self.egl_get_platform_display.is_some(),
@@ -415,6 +426,13 @@ impl DynamicEglLibs {
             FnWlEglWindowResize
         );
 
+        #[cfg(test)]
+        let egl_create_pbuffer_surface = egl_lib
+            .try_load_symbol_ptr(c"eglCreatePbufferSurface")
+            .map(|ptr| unsafe {
+                core::mem::transmute::<*mut c_void, FnEglCreatePbufferSurface>(ptr)
+            });
+
         Ok(Self {
             egl_get_error,
             egl_get_platform_display,
@@ -435,19 +453,25 @@ impl DynamicEglLibs {
             wl_egl_window_create,
             wl_egl_window_destroy,
             wl_egl_window_resize,
-            _wl_egl_lib: wl_egl_lib,
-            _egl_lib: egl_lib,
+            #[cfg(test)]
+            egl_create_pbuffer_surface,
+            _wl_egl_lib: Some(wl_egl_lib),
+            _egl_lib: Some(egl_lib),
         })
     }
 
     /// SONAME that satisfied `libEGL`.
     pub fn loaded_egl_name(&self) -> &str {
-        &self._egl_lib.loaded_name
+        self._egl_lib
+            .as_ref()
+            .map_or("<mock-egl>", |lib| lib.loaded_name.as_str())
     }
 
     /// SONAME that satisfied `libwayland-egl`.
     pub fn loaded_wayland_egl_name(&self) -> &str {
-        &self._wl_egl_lib.loaded_name
+        self._wl_egl_lib
+            .as_ref()
+            .map_or("<mock-wayland-egl>", |lib| lib.loaded_name.as_str())
     }
 
     /// Read the thread-local `eglGetError()` code.
@@ -487,7 +511,8 @@ impl DynamicEglLibs {
             return proc_ptr;
         }
         self._egl_lib
-            .try_load_symbol_ptr(name)
+            .as_ref()
+            .and_then(|lib| lib.try_load_symbol_ptr(name))
             .map_or(core::ptr::null(), |p| p.cast_const())
     }
 }
