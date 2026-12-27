@@ -1147,11 +1147,11 @@ mod tests {
         let base_pet = PetState::new("ragdoll");
         let rest_frame = renderer.render_frame(&RenderScene::main(base_pet.clone()), 315, 330, 1.0);
 
-        // 1. Keystroke ("KeyD" on viewer-right of cat-facing keyboard) reaches right paw onto keycaps,
-        // lingers ~0.55s after release, then tucks cleanly back to low desk-edge rest!
+        // 1. Keystroke ("KeyD" on viewer-right of cat-facing keyboard, human left-hand XKB hint)
+        // reaches viewer-right paw onto keycaps without crossing arms, lingers ~0.55s, then tucks back!
         let mut typing_pet = base_pet.clone();
         typing_pet.set_show_key_bubbles(false);
-        typing_pet.on_key_down("KeyD", Some(PawSide::Right));
+        typing_pet.on_key_down("KeyD", Some(PawSide::Left));
         typing_pet.tick(0.08);
         let strike_frame =
             renderer.render_frame(&RenderScene::main(typing_pet.clone()), 315, 330, 1.0);
@@ -1520,6 +1520,88 @@ mod tests {
                 assert!(
                     recall >= 0.985,
                     "expected Analytic Hit-Mask recall >= 98.5% at scale {scale}, got {recall:.4}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_tap_cycle_distinguishes_raise_press_lift_frames_and_maintains_hit_mask_parity() {
+        let mut renderer = TinySkia2dRenderer::new();
+
+        for pure_mode in [false, true] {
+            let mut settings = ProfileSettings {
+                cat_breed: "ragdoll".to_string(),
+                show_key_bubbles: false,
+                ..Default::default()
+            };
+            settings.set_desk_peripherals_hidden(pure_mode);
+
+            let mut pet = PetState::from_profile(&settings);
+            // Ultra-fast <30ms tap: released before first rendered 30Hz tick
+            pet.on_key_down("KeyG", Some(PawSide::Left));
+            pet.on_key_up("KeyG");
+            assert!(pet.pressed_keys.is_empty());
+
+            // Phase 1 (t = 0.02s): 举手 raise wind-up
+            pet.tick(0.02);
+            let f_raise = renderer.render_frame(
+                &RenderScene::main_with_profile(pet.clone(), &settings),
+                315,
+                330,
+                1.0,
+            );
+
+            // Phase 2 (t = 0.08s): 按键 firm keycap press + impact keycap highlight
+            pet.tick(0.06);
+            let f_press = renderer.render_frame(
+                &RenderScene::main_with_profile(pet.clone(), &settings),
+                315,
+                330,
+                1.0,
+            );
+
+            // Phase 3 (t = 0.17s): 抬手 rebound lift
+            pet.tick(0.09);
+            let f_lift = renderer.render_frame(
+                &RenderScene::main_with_profile(pet.clone(), &settings),
+                315,
+                330,
+                1.0,
+            );
+
+            assert_ne!(
+                f_raise.surface.pixels, f_press.surface.pixels,
+                "expected 举手 (t=0.02s) and 按键 (t=0.08s) to render distinct paw/keycap pixels (pure={pure_mode})"
+            );
+            assert_ne!(
+                f_press.surface.pixels, f_lift.surface.pixels,
+                "expected 按键 (t=0.08s) and 抬手 (t=0.17s) to render distinct paw/keycap pixels (pure={pure_mode})"
+            );
+
+            for (phase, frame) in [("raise", &f_raise), ("press", &f_press), ("lift", &f_lift)] {
+                assert_transparent_corners_and_premultiplied(&frame.surface);
+                assert_compact_valid_hit_mask(frame);
+                let mut vis = 0_usize;
+                let mut cov = 0_usize;
+                for py in 0..330 {
+                    for px in 0..315 {
+                        if frame.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                            vis += 1;
+                            if frame
+                                .hit_mask
+                                .iter()
+                                .any(|r| r.contains(px as i32, py as i32))
+                            {
+                                cov += 1;
+                            }
+                        }
+                    }
+                }
+                let recall = (cov as f64) / (vis.max(1) as f64);
+                assert!(
+                    recall >= 0.985,
+                    "expected hit-mask recall >= 98.5% at phase {phase} (pure={pure_mode}), got {recall:.4}"
                 );
             }
         }

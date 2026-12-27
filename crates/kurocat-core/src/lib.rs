@@ -24,8 +24,8 @@ pub use ipc::{
 };
 pub use keyboard::{
     is_protected_wasd_key, is_right_edge_tail_key, resolve_65_key_spec, screen_oriented_key_bounds,
-    screen_oriented_key_uv, Key65Spec, KeyAccent, KEYBOARD_KEYS_65, KEY_GRID_65_ROWS,
-    KEY_GRID_65_UNITS,
+    screen_oriented_key_uv, screen_paw_for_key, Key65Spec, KeyAccent, KEYBOARD_KEYS_65,
+    KEY_GRID_65_ROWS, KEY_GRID_65_UNITS,
 };
 pub use profile::{
     atomic_write_bytes, autostart_desktop_path_in, canonical_tail_key_id, client_uid_path_in,
@@ -45,8 +45,8 @@ pub use profile::{
     MAX_CAT_NAME_TAG_CHARS,
 };
 pub use rig::{
-    CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D, BODY_SLICES,
-    CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y, KEYBOARD_PAW_HOLD_SECS, MOUSE_PAW_HOLD_SECS,
-    TAIL_KEY_HOLD_SECS,
+    paw_tap_envelope, CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D,
+    BODY_SLICES, CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y, KEYBOARD_PAW_HOLD_SECS,
+    MOUSE_PAW_HOLD_SECS, PAW_RELEASE_LIFT_SECS, TAIL_KEY_HOLD_SECS,
 };
 pub use state::{CompanionProp, GuestDockMode, GuestPetState, PetState};

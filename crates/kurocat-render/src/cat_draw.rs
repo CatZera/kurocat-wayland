@@ -1047,11 +1047,11 @@ fn point_in_main_forelimbs(main: &MainPetScene, layout: &SceneLayout, dx: f32, d
                 layout.keyboard_orientation,
                 main.pet.cursor_position,
             );
-            let (l_pt, _, r_pt, _) = compute_main_forepaw_targets(layout, kb_quad, ptr, &main.pet);
-            (l_pt, r_pt)
+            let (l_paw, r_paw) = compute_main_forepaw_targets(layout, kb_quad, ptr, &main.pet);
+            (l_paw.paw_pos, r_paw.paw_pos)
         } else {
-            let (l_pt, _, r_pt, _) = compute_pure_main_forepaws(layout);
-            (l_pt, r_pt)
+            let (l_paw, r_paw) = compute_pure_main_forepaws(layout);
+            (l_paw.paw_pos, r_paw.paw_pos)
         };
 
     dist_sq_to_segment((dx, dy), layout.left_shoulder, left_paw) <= 11.2 * 11.2
@@ -1379,38 +1379,25 @@ pub(crate) fn for_each_scene_analytic_primitive(
     match scene {
         RenderScene::Main(main) => {
             let pet = &main.pet;
-            let (left_target, left_impulse, right_target, right_impulse) =
-                if let (Some(kb_quad), Some(mp_quad)) =
-                    (layout.keyboard_quad, layout.mouse_pad_quad)
-                {
-                    kb_quad.emit_analytic(&mut emit);
-                    mp_quad.emit_analytic(&mut emit);
+            let (left_paw, right_paw) = if let (Some(kb_quad), Some(mp_quad)) =
+                (layout.keyboard_quad, layout.mouse_pad_quad)
+            {
+                kb_quad.emit_analytic(&mut emit);
+                mp_quad.emit_analytic(&mut emit);
 
-                    let pointer_anchor = compute_pointer_anchor(
-                        mp_quad,
-                        main.trackpad_enabled,
-                        layout.keyboard_orientation,
-                        pet.cursor_position,
-                    );
-                    compute_main_forepaw_targets(&layout, kb_quad, pointer_anchor, pet)
-                } else {
-                    compute_pure_main_forepaws(&layout)
-                };
+                let pointer_anchor = compute_pointer_anchor(
+                    mp_quad,
+                    main.trackpad_enabled,
+                    layout.keyboard_orientation,
+                    pet.cursor_position,
+                );
+                compute_main_forepaw_targets(&layout, kb_quad, pointer_anchor, pet)
+            } else {
+                compute_pure_main_forepaws(&layout)
+            };
 
-            emit_arm_and_paw_analytic(
-                &mut emit,
-                layout.left_shoulder,
-                left_target,
-                left_impulse,
-                -1.0,
-            );
-            emit_arm_and_paw_analytic(
-                &mut emit,
-                layout.right_shoulder,
-                right_target,
-                right_impulse,
-                1.0,
-            );
+            emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, left_paw, -1.0);
+            emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, right_paw, 1.0);
 
             if main.show_key_bubbles && !pet.key_bubbles.is_empty() {
                 emit_floating_key_bubbles_analytic(&mut emit, &pet.key_bubbles);
@@ -1477,8 +1464,18 @@ pub(crate) fn for_each_scene_analytic_primitive(
                 }
             }
             let (l_pt, l_pulse, r_pt, r_pulse) = compute_guest_forepaws(&layout, guest);
-            emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, l_pt, l_pulse, -1.0);
-            emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, r_pt, r_pulse, 1.0);
+            emit_arm_and_paw_analytic(
+                &mut emit,
+                layout.left_shoulder,
+                ForepawTarget::grounded(l_pt, l_pulse),
+                -1.0,
+            );
+            emit_arm_and_paw_analytic(
+                &mut emit,
+                layout.right_shoulder,
+                ForepawTarget::grounded(r_pt, r_pulse),
+                1.0,
+            );
 
             if guest.show_guest_typing && guest.typing_badge_alpha() > 0.004 {
                 emit_inflated_pill(&mut emit, TYPING_BADGE_DESIGN_RECT, 0.8, 12.7);
@@ -1502,20 +1499,63 @@ pub(crate) fn for_each_scene_analytic_primitive(
     }
 }
 
-fn compute_pure_main_forepaws(layout: &SceneLayout) -> ((f32, f32), f32, (f32, f32), f32) {
+#[derive(Debug, Clone, Copy)]
+struct ForepawTarget {
+    paw_pos: (f32, f32),
+    shadow_pos: (f32, f32),
+    lift_frac: f32,
+    contact_impulse: f32,
+}
+
+impl ForepawTarget {
+    #[inline]
+    fn grounded(paw_pos: (f32, f32), contact_impulse: f32) -> Self {
+        Self {
+            paw_pos,
+            shadow_pos: (paw_pos.0, paw_pos.1 + 1.2),
+            lift_frac: 0.0,
+            contact_impulse,
+        }
+    }
+}
+
+/// Minimum reach floor during an active `PAW_STRIKE_DURATION_SECS` tap impulse so the paw
+/// swiftly advances over the target keycap during `举手` (`p < 0.34`) and lands at `1.0`
+/// right on impact (`按键`, `p >= 0.34`).
+#[inline]
+fn active_strike_reach(strike_remaining: f32) -> f32 {
+    if strike_remaining > 0.0 {
+        let p = (1.0 - strike_remaining).clamp(0.0, 1.0);
+        let u = (p / 0.34).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        0.68 + 0.32 * smooth
+    } else {
+        0.0
+    }
+}
+
+fn compute_pure_main_forepaws(layout: &SceneLayout) -> (ForepawTarget, ForepawTarget) {
+    const PURE_PAW_LIFT_PX: f32 = 10.5;
+    const PURE_PAW_PRESS_SINK_PX: f32 = 3.8;
+
     let pose = &layout.pose;
     let left_reach = pose
         .left_paw_reach
         .clamp(0.0, 1.0)
-        .max(pose.left_paw_strike * 0.68);
+        .max(active_strike_reach(pose.left_paw_strike))
+        .max(pose.left_paw_contact.clamp(0.0, 1.0));
     let right_reach = pose
         .right_paw_reach
         .clamp(0.0, 1.0)
-        .max(pose.right_paw_strike * 0.68);
+        .max(active_strike_reach(pose.right_paw_strike))
+        .max(pose.right_paw_contact.clamp(0.0, 1.0));
     let mouse_reach = pose
         .mouse_paw_reach
         .clamp(0.0, 1.0)
         .max(pose.mouse_click_impulse * 0.72);
+    let pose_ground_blend = ((1.0 - pose.sleep_amount.clamp(0.0, 1.0))
+        * (1.0 - pose.paws_dangling.clamp(0.0, 1.0)))
+    .clamp(0.0, 1.0);
 
     let ext_left = left_reach.max(mouse_reach);
     let kb_weight = if left_reach <= 0.001 {
@@ -1526,40 +1566,71 @@ fn compute_pure_main_forepaws(layout: &SceneLayout) -> ((f32, f32), f32, (f32, f
         (left_reach / (left_reach + mouse_reach * (1.0 - left_reach))).clamp(0.0, 1.0)
     };
     let tucked_left = layout.tuck_home_paw(-1.0, false);
+    let tucked_left_shadow = (tucked_left.0, tucked_left.1 + 1.2);
     let pure_mouse_pt = (
         tucked_left.0 - 4.0,
         tucked_left.1 + 6.0 + pose.mouse_click_impulse * 3.8,
     );
+    let pure_mouse_shadow = (pure_mouse_pt.0, pure_mouse_pt.1 + 1.2);
+    let pure_left_base = (tucked_left.0 - 1.5, tucked_left.1 + 6.2);
     let pure_left_key_pt = (
-        tucked_left.0 - 1.5,
-        tucked_left.1 + 6.2 + pose.left_paw_strike * 3.5,
+        pure_left_base.0,
+        pure_left_base.1 - pose.left_paw_lift * PURE_PAW_LIFT_PX
+            + pose.left_paw_contact * PURE_PAW_PRESS_SINK_PX,
     );
-    let active_left = (
-        pure_mouse_pt.0 + (pure_left_key_pt.0 - pure_mouse_pt.0) * kb_weight,
-        pure_mouse_pt.1 + (pure_left_key_pt.1 - pure_mouse_pt.1) * kb_weight,
+    let pure_left_key_shadow = (pure_left_base.0, pure_left_base.1 + 1.5);
+    let active_left = lerp_pt2(pure_mouse_pt, pure_left_key_pt, kb_weight);
+    let active_left_shadow = lerp_pt2(pure_mouse_shadow, pure_left_key_shadow, kb_weight);
+    let raw_left = lerp_pt2(tucked_left, active_left, ext_left);
+    let raw_left_shadow = lerp_pt2(tucked_left_shadow, active_left_shadow, ext_left);
+    let paw_left = layout.adjust_paw_for_pose(raw_left, -1.0);
+    let shadow_left = lerp_pt2(
+        (paw_left.0, paw_left.1 + 1.2),
+        raw_left_shadow,
+        pose_ground_blend,
     );
-    let raw_left = (
-        tucked_left.0 + (active_left.0 - tucked_left.0) * ext_left,
-        tucked_left.1 + (active_left.1 - tucked_left.1) * ext_left,
-    );
+    let left_lift_frac =
+        (pose.left_paw_lift.clamp(0.0, 1.0) * kb_weight * ext_left * pose_ground_blend)
+            .clamp(0.0, 1.0);
+    let left_contact = (pose.left_paw_contact.clamp(0.0, 1.0) * kb_weight)
+        .max(pose.mouse_click_impulse.clamp(0.0, 1.0) * (1.0 - kb_weight * 0.5))
+        * ext_left
+        * pose_ground_blend;
 
     let tucked_right = layout.tuck_home_paw(1.0, false);
+    let tucked_right_shadow = (tucked_right.0, tucked_right.1 + 1.2);
+    let pure_right_base = (tucked_right.0 + 1.5, tucked_right.1 + 6.2);
     let pure_right_key_pt = (
-        tucked_right.0 + 1.5,
-        tucked_right.1 + 6.2 + pose.right_paw_strike * 3.5,
+        pure_right_base.0,
+        pure_right_base.1 - pose.right_paw_lift * PURE_PAW_LIFT_PX
+            + pose.right_paw_contact * PURE_PAW_PRESS_SINK_PX,
     );
-    let raw_right = (
-        tucked_right.0 + (pure_right_key_pt.0 - tucked_right.0) * right_reach,
-        tucked_right.1 + (pure_right_key_pt.1 - tucked_right.1) * right_reach,
+    let pure_right_key_shadow = (pure_right_base.0, pure_right_base.1 + 1.5);
+    let raw_right = lerp_pt2(tucked_right, pure_right_key_pt, right_reach);
+    let raw_right_shadow = lerp_pt2(tucked_right_shadow, pure_right_key_shadow, right_reach);
+    let paw_right = layout.adjust_paw_for_pose(raw_right, 1.0);
+    let shadow_right = lerp_pt2(
+        (paw_right.0, paw_right.1 + 1.2),
+        raw_right_shadow,
+        pose_ground_blend,
     );
+    let right_lift_frac =
+        (pose.right_paw_lift.clamp(0.0, 1.0) * right_reach * pose_ground_blend).clamp(0.0, 1.0);
+    let right_contact = pose.right_paw_contact.clamp(0.0, 1.0) * right_reach * pose_ground_blend;
 
-    let left_impulse = pose.left_paw_strike.max(pose.mouse_click_impulse);
-    let right_impulse = pose.right_paw_strike;
     (
-        layout.adjust_paw_for_pose(raw_left, -1.0),
-        left_impulse,
-        layout.adjust_paw_for_pose(raw_right, 1.0),
-        right_impulse,
+        ForepawTarget {
+            paw_pos: paw_left,
+            shadow_pos: shadow_left,
+            lift_frac: left_lift_frac,
+            contact_impulse: left_contact,
+        },
+        ForepawTarget {
+            paw_pos: paw_right,
+            shadow_pos: shadow_right,
+            lift_frac: right_lift_frac,
+            contact_impulse: right_contact,
+        },
     )
 }
 
@@ -1603,64 +1674,57 @@ fn compute_main_forepaw_targets(
     kb_quad: PerspectiveQuad,
     pointer_anchor: (f32, f32),
     pet: &PetState,
-) -> ((f32, f32), f32, (f32, f32), f32) {
+) -> (ForepawTarget, ForepawTarget) {
+    const MAX_PAW_LIFT_PX: f32 = 17.5;
+    const PAW_PRESS_SINK_PX: f32 = 2.2;
+
     let pose = &layout.pose;
     let orientation = layout.keyboard_orientation;
-    let left_strike_u = pose.left_paw_strike;
-    let right_strike_u = pose.right_paw_strike;
     let left_reach = pose
         .left_paw_reach
         .clamp(0.0, 1.0)
-        .max(left_strike_u * 0.68);
+        .max(active_strike_reach(pose.left_paw_strike))
+        .max(pose.left_paw_contact.clamp(0.0, 1.0));
     let right_reach = pose
         .right_paw_reach
         .clamp(0.0, 1.0)
-        .max(right_strike_u * 0.68);
+        .max(active_strike_reach(pose.right_paw_strike))
+        .max(pose.right_paw_contact.clamp(0.0, 1.0));
     let mouse_reach = pose
         .mouse_paw_reach
         .clamp(0.0, 1.0)
         .max(pose.mouse_click_impulse * 0.72);
+    let pose_ground_blend = ((1.0 - pose.sleep_amount.clamp(0.0, 1.0))
+        * (1.0 - pose.paws_dangling.clamp(0.0, 1.0)))
+    .clamp(0.0, 1.0);
 
-    let active_left_key = pet
-        .active_key_for_paw(PawSide::Left)
-        .or_else(|| pet.pressed_keys.iter().next().map(String::as_str));
+    let active_left_key = pet.active_key_for_paw(PawSide::Left);
     let left_base_key = active_left_key
         .map(|k| resolve_paw_key_center(kb_quad, orientation, k))
         .unwrap_or_else(|| kb_quad.eval_inner_uv(0.32, 0.45));
-    let left_pressing =
-        left_strike_u > 0.02 || active_left_key.is_some_and(|k| pet.pressed_keys.contains(k));
     let left_key_pt = (
         left_base_key.0,
-        left_base_key.1
-            + if left_pressing {
-                left_strike_u * 1.4
-            } else {
-                -1.8
-            },
+        left_base_key.1 - pose.left_paw_lift * MAX_PAW_LIFT_PX
+            + pose.left_paw_contact * PAW_PRESS_SINK_PX,
     );
+    let left_key_shadow = (left_base_key.0, left_base_key.1 + 1.5);
 
-    let active_right_key = pet
-        .active_key_for_paw(PawSide::Right)
-        .or_else(|| pet.pressed_keys.iter().next_back().map(String::as_str));
+    let active_right_key = pet.active_key_for_paw(PawSide::Right);
     let right_base_key = active_right_key
         .map(|k| resolve_paw_key_center(kb_quad, orientation, k))
         .unwrap_or_else(|| kb_quad.eval_inner_uv(0.68, 0.45));
-    let right_pressing =
-        right_strike_u > 0.02 || active_right_key.is_some_and(|k| pet.pressed_keys.contains(k));
     let right_key_pt = (
         right_base_key.0,
-        right_base_key.1
-            + if right_pressing {
-                right_strike_u * 1.4
-            } else {
-                -1.8
-            },
+        right_base_key.1 - pose.right_paw_lift * MAX_PAW_LIFT_PX
+            + pose.right_paw_contact * PAW_PRESS_SINK_PX,
     );
+    let right_key_shadow = (right_base_key.0, right_base_key.1 + 1.5);
 
     let mouse_pt = (
         pointer_anchor.0,
         pointer_anchor.1 + pose.mouse_click_impulse * 3.8,
     );
+    let mouse_shadow = (mouse_pt.0, mouse_pt.1 + 1.2);
 
     let ext_left = left_reach.max(mouse_reach);
     let kb_weight = if left_reach <= 0.001 {
@@ -1670,40 +1734,72 @@ fn compute_main_forepaw_targets(
     } else {
         (left_reach / (left_reach + mouse_reach * (1.0 - left_reach))).clamp(0.0, 1.0)
     };
-    let active_left = (
-        mouse_pt.0 + (left_key_pt.0 - mouse_pt.0) * kb_weight,
-        mouse_pt.1 + (left_key_pt.1 - mouse_pt.1) * kb_weight,
-    );
+    let active_left = lerp_pt2(mouse_pt, left_key_pt, kb_weight);
+    let active_left_shadow = lerp_pt2(mouse_shadow, left_key_shadow, kb_weight);
     let tucked_left = layout.tuck_home_paw(-1.0, true);
+    let tucked_left_shadow = (tucked_left.0, tucked_left.1 + 1.2);
     let raw_left = (
         tucked_left.0 + (active_left.0 - tucked_left.0) * ext_left,
         tucked_left.1 + (active_left.1 - tucked_left.1) * ext_left
             - 3.4 * ext_left * (1.0 - ext_left),
     );
+    let raw_left_shadow = lerp_pt2(tucked_left_shadow, active_left_shadow, ext_left);
+    let paw_left = layout.adjust_paw_for_pose(raw_left, -1.0);
+    let shadow_left = lerp_pt2(
+        (paw_left.0, paw_left.1 + 1.2),
+        raw_left_shadow,
+        pose_ground_blend,
+    );
+    let left_lift_frac =
+        (pose.left_paw_lift.clamp(0.0, 1.0) * kb_weight * ext_left * pose_ground_blend)
+            .clamp(0.0, 1.0);
+    let left_contact = (pose.left_paw_contact.clamp(0.0, 1.0) * kb_weight)
+        .max(pose.mouse_click_impulse.clamp(0.0, 1.0) * (1.0 - kb_weight * 0.5))
+        * ext_left
+        * pose_ground_blend;
 
     let ext_right = right_reach;
     let tucked_right = layout.tuck_home_paw(1.0, true);
+    let tucked_right_shadow = (tucked_right.0, tucked_right.1 + 1.2);
     let raw_right = (
         tucked_right.0 + (right_key_pt.0 - tucked_right.0) * ext_right,
         tucked_right.1 + (right_key_pt.1 - tucked_right.1) * ext_right
             - 3.4 * ext_right * (1.0 - ext_right),
     );
+    let raw_right_shadow = lerp_pt2(tucked_right_shadow, right_key_shadow, ext_right);
+    let paw_right = layout.adjust_paw_for_pose(raw_right, 1.0);
+    let shadow_right = lerp_pt2(
+        (paw_right.0, paw_right.1 + 1.2),
+        raw_right_shadow,
+        pose_ground_blend,
+    );
+    let right_lift_frac =
+        (pose.right_paw_lift.clamp(0.0, 1.0) * ext_right * pose_ground_blend).clamp(0.0, 1.0);
+    let right_contact = pose.right_paw_contact.clamp(0.0, 1.0) * ext_right * pose_ground_blend;
 
     (
-        layout.adjust_paw_for_pose(raw_left, -1.0),
-        left_strike_u.max(pose.mouse_click_impulse),
-        layout.adjust_paw_for_pose(raw_right, 1.0),
-        right_strike_u,
+        ForepawTarget {
+            paw_pos: paw_left,
+            shadow_pos: shadow_left,
+            lift_frac: left_lift_frac,
+            contact_impulse: left_contact,
+        },
+        ForepawTarget {
+            paw_pos: paw_right,
+            shadow_pos: shadow_right,
+            lift_frac: right_lift_frac,
+            contact_impulse: right_contact,
+        },
     )
 }
 
 fn emit_arm_and_paw_analytic(
     emit: &mut impl FnMut(AnalyticPrimitive),
     shoulder: (f32, f32),
-    paw_pos: (f32, f32),
-    _strike_impulse: f32,
+    paw: ForepawTarget,
     side_sign: f32,
 ) {
+    let paw_pos = paw.paw_pos;
     let dx = paw_pos.0 - shoulder.0;
     let dy = paw_pos.1 - shoulder.1;
     let len = dx.hypot(dy).max(1.0);
@@ -1713,6 +1809,7 @@ fn emit_arm_and_paw_analytic(
         (shoulder.0 + paw_pos.0) * 0.5 + side_sign * bow,
         (shoulder.1 + paw_pos.1) * 0.5 - (1.6 - tuck_u * 0.6),
     );
+    let squash = 1.0 + paw.contact_impulse.clamp(0.0, 1.0) * 0.18;
     emit(AnalyticPrimitive::Capsule {
         a: shoulder,
         b: mid,
@@ -1726,7 +1823,7 @@ fn emit_arm_and_paw_analytic(
     emit(AnalyticPrimitive::Ellipse {
         cx: paw_pos.0,
         cy: paw_pos.1,
-        rx: 12.2,
+        rx: 12.2 * squash,
         ry: 11.8,
     });
 }
@@ -1917,6 +2014,20 @@ fn draw_main_scene(
 
     // 4. Perspective trapezoid 65% keyboard + Magic Trackpad / mouse (or resting paws in pure mode)
     if let (Some(kb_quad), Some(mp_quad)) = (layout.keyboard_quad, layout.mouse_pad_quad) {
+        let mut impact_keys: [&str; 2] = [""; 2];
+        let mut impact_len = 0_usize;
+        if layout.pose.left_paw_contact > 0.35 {
+            if let Some(k) = pet.active_key_for_paw(PawSide::Left) {
+                impact_keys[impact_len] = k;
+                impact_len += 1;
+            }
+        }
+        if layout.pose.right_paw_contact > 0.35 {
+            if let Some(k) = pet.active_key_for_paw(PawSide::Right) {
+                impact_keys[impact_len] = k;
+                impact_len += 1;
+            }
+        }
         draw_compact_65_keyboard(
             pixmap,
             palette,
@@ -1924,6 +2035,7 @@ fn draw_main_scene(
             main.keyboard_orientation,
             main.white_keyboard,
             &pet.pressed_keys,
+            &impact_keys[..impact_len],
             false,
             xf,
         );
@@ -1971,26 +2083,9 @@ fn draw_main_scene(
         // 5. Tapered plush forelimbs resting low behind keyboard top bezel or striking keycaps/mouse
         draw_main_forepaws(pixmap, layout, kb_quad, pointer_anchor, pet, xf);
     } else {
-        let (left_target, left_impulse, right_target, right_impulse) =
-            compute_pure_main_forepaws(layout);
-        draw_tapered_plush_arm(
-            pixmap,
-            palette,
-            layout.left_shoulder,
-            left_target,
-            left_impulse,
-            -1.0,
-            xf,
-        );
-        draw_tapered_plush_arm(
-            pixmap,
-            palette,
-            layout.right_shoulder,
-            right_target,
-            right_impulse,
-            1.0,
-            xf,
-        );
+        let (left_paw, right_paw) = compute_pure_main_forepaws(layout);
+        draw_tapered_plush_arm(pixmap, palette, layout.left_shoulder, left_paw, -1.0, xf);
+        draw_tapered_plush_arm(pixmap, palette, layout.right_shoulder, right_paw, 1.0, xf);
     }
 
     // 5a. Slim collar, tiny bell, and damped pendulum fish-shaped name tag (`catNameTags`)
@@ -3966,6 +4061,7 @@ fn draw_compact_65_keyboard(
     orientation: KeyboardOrientation,
     white_keyboard: bool,
     pressed_keys: &BTreeSet<String>,
+    impact_keys: &[&str],
     guest_ambient_glow: bool,
     xf: Transform,
 ) {
@@ -4066,9 +4162,12 @@ fn draw_compact_65_keyboard(
         fill_path(pixmap, &well_path, plate_well, xf, None);
     }
 
-    // Resolve currently pressed 65% key IDs
+    // Resolve currently pressed 65% key IDs (held keys + active paw-impact keycaps)
     let mut active_ids: BTreeSet<&'static str> = BTreeSet::new();
     for raw_key in pressed_keys {
+        active_ids.insert(resolve_65_key_spec(raw_key).id);
+    }
+    for raw_key in impact_keys {
         active_ids.insert(resolve_65_key_spec(raw_key).id);
     }
     if guest_ambient_glow && active_ids.is_empty() {
@@ -4656,15 +4755,13 @@ fn draw_main_forepaws(
     pet: &PetState,
     xf: Transform,
 ) {
-    let (left_target, left_impulse, right_target, right_impulse) =
-        compute_main_forepaw_targets(layout, kb_quad, pointer_anchor, pet);
+    let (left_paw, right_paw) = compute_main_forepaw_targets(layout, kb_quad, pointer_anchor, pet);
 
     draw_tapered_plush_arm(
         pixmap,
         &layout.palette,
         layout.left_shoulder,
-        left_target,
-        left_impulse,
+        left_paw,
         -1.0,
         xf,
     );
@@ -4672,8 +4769,7 @@ fn draw_main_forepaws(
         pixmap,
         &layout.palette,
         layout.right_shoulder,
-        right_target,
-        right_impulse,
+        right_paw,
         1.0,
         xf,
     );
@@ -4818,11 +4914,13 @@ fn draw_tapered_plush_arm(
     pixmap: &mut Pixmap,
     palette: &BreedPalette,
     shoulder: (f32, f32),
-    paw_pos: (f32, f32),
-    strike_impulse: f32,
+    paw: ForepawTarget,
     side_sign: f32,
     xf: Transform,
 ) {
+    let paw_pos = paw.paw_pos;
+    let lift = paw.lift_frac.clamp(0.0, 1.0);
+    let contact = paw.contact_impulse.clamp(0.0, 1.0);
     let dx = paw_pos.0 - shoulder.0;
     let dy = paw_pos.1 - shoulder.1;
     let len = dx.hypot(dy).max(1.0);
@@ -4850,14 +4948,18 @@ fn draw_tapered_plush_arm(
     let w_pos = (wx + nx * r_wrist, wy + ny * r_wrist);
     let w_neg = (wx - nx * r_wrist, wy - ny * r_wrist);
 
-    // Subtle soft contact shadow directly under the mitten paw (replaces flashy expanding ripple ring!)
-    let shadow_a = (22.0 + strike_impulse * 40.0).round().clamp(0.0, 72.0) as u8;
+    // Grounded contact shadow anchored on the keycap/desk surface below the mitten paw:
+    // higher lift softens & slightly narrows the shadow; firm contact darkens & widens it.
+    let shadow_scale = (1.0 - lift * 0.24 + contact * 0.12).clamp(0.68, 1.18);
+    let shadow_a = (22.0 * (1.0 - lift * 0.45) + contact * 48.0)
+        .round()
+        .clamp(0.0, 74.0) as u8;
     fill_ellipse(
         pixmap,
-        paw_pos.0,
-        paw_pos.1 + 1.2,
-        9.8,
-        4.5,
+        paw.shadow_pos.0,
+        paw.shadow_pos.1,
+        9.8 * shadow_scale,
+        4.5 * shadow_scale,
         [0x08, 0x0B, 0x12, shadow_a],
         xf,
     );
@@ -4984,7 +5086,7 @@ fn draw_tapered_plush_arm(
     };
 
     // 2. Rounded plush mitten paw oriented along the limb direction
-    let squash = 1.0 + strike_impulse * 0.12;
+    let squash = 1.0 + contact * 0.18;
     let paw_along = (8.4 + tuck_u * 0.6) / squash.sqrt();
     let paw_across = (10.0 + tuck_u * 0.45) * squash;
     fill_circle(pixmap, wx, wy, r_wrist * 0.96, paw_color, xf);
@@ -5130,6 +5232,7 @@ fn draw_guest_foreground_prop_and_paws(
                 keyboard_orientation,
                 white_keyboard,
                 &empty,
+                &[],
                 typing_active,
                 xf,
             );
@@ -5168,8 +5271,7 @@ fn draw_guest_foreground_prop_and_paws(
         pixmap,
         palette,
         layout.left_shoulder,
-        l_pt,
-        l_pulse,
+        ForepawTarget::grounded(l_pt, l_pulse),
         -1.0,
         xf,
     );
@@ -5177,8 +5279,7 @@ fn draw_guest_foreground_prop_and_paws(
         pixmap,
         palette,
         layout.right_shoulder,
-        r_pt,
-        r_pulse,
+        ForepawTarget::grounded(r_pt, r_pulse),
         1.0,
         xf,
     );
@@ -6082,6 +6183,179 @@ mod tests {
         assert!(
             cat_ptr.0 > view_ptr.0 + 15.0 && cat_ptr.1 > view_ptr.1 + 12.0,
             "expected cat-facing Magic Trackpad touch direction to mirror 180 deg"
+        );
+    }
+
+    fn eval_main_forepaws_for_pet(
+        pet: &PetState,
+        settings: &kurocat_core::ProfileSettings,
+    ) -> (PerspectiveQuad, ForepawTarget, ForepawTarget) {
+        let main_scene = MainPetScene::from_profile(pet.clone(), settings);
+        let layout = SceneLayout::from_main(&main_scene);
+        let kb_quad = layout.keyboard_quad.expect("desk keyboard quad");
+        let mp_quad = layout.mouse_pad_quad.expect("desk mouse pad quad");
+        let ptr = compute_pointer_anchor(
+            mp_quad,
+            main_scene.trackpad_enabled,
+            layout.keyboard_orientation,
+            main_scene.pet.cursor_position,
+        );
+        let (left_paw, right_paw) =
+            compute_main_forepaw_targets(&layout, kb_quad, ptr, &main_scene.pet);
+        (kb_quad, left_paw, right_paw)
+    }
+
+    #[test]
+    fn screen_oriented_forepaws_never_cross_on_f_and_j_in_cat_or_viewer_mode() {
+        use kurocat_core::ProfileSettings;
+
+        // 1. Default KeyboardOrientation::Cat:
+        //    "KeyJ" is on viewer-left (struck by viewer-left arm); "KeyF" is on viewer-right (struck by viewer-right arm).
+        let mut cat_settings = ProfileSettings::default();
+        cat_settings.set_keyboard_orientation_mode(KeyboardOrientation::Cat);
+        let mut cat_pet = PetState::from_profile(&cat_settings);
+        cat_pet.on_key_down("KeyF", Some(PawSide::Left));
+        cat_pet.on_key_down("KeyJ", Some(PawSide::Right));
+        cat_pet.tick(0.08);
+
+        let (kb_cat, cat_left, cat_right) = eval_main_forepaws_for_pet(&cat_pet, &cat_settings);
+        let cat_j_center = resolve_paw_key_center(kb_cat, KeyboardOrientation::Cat, "KeyJ");
+        let cat_f_center = resolve_paw_key_center(kb_cat, KeyboardOrientation::Cat, "KeyF");
+        assert!(
+            cat_left.paw_pos.0 < cat_right.paw_pos.0 - 14.0,
+            "Cat mode arms must not cross: viewer-left X={} vs viewer-right X={}",
+            cat_left.paw_pos.0,
+            cat_right.paw_pos.0
+        );
+        assert!((cat_left.paw_pos.0 - cat_j_center.0).abs() < 2.0);
+        assert!((cat_right.paw_pos.0 - cat_f_center.0).abs() < 2.0);
+
+        // 2. KeyboardOrientation::Viewer:
+        //    "KeyF" is on viewer-left (struck by viewer-left arm); "KeyJ" is on viewer-right (struck by viewer-right arm).
+        let mut viewer_settings = ProfileSettings::default();
+        viewer_settings.set_keyboard_orientation_mode(KeyboardOrientation::Viewer);
+        let mut viewer_pet = PetState::from_profile(&viewer_settings);
+        viewer_pet.on_key_down("KeyF", Some(PawSide::Left));
+        viewer_pet.on_key_down("KeyJ", Some(PawSide::Right));
+        viewer_pet.tick(0.08);
+
+        let (kb_view, view_left, view_right) =
+            eval_main_forepaws_for_pet(&viewer_pet, &viewer_settings);
+        let view_f_center = resolve_paw_key_center(kb_view, KeyboardOrientation::Viewer, "KeyF");
+        let view_j_center = resolve_paw_key_center(kb_view, KeyboardOrientation::Viewer, "KeyJ");
+        assert!(
+            view_left.paw_pos.0 < view_right.paw_pos.0 - 14.0,
+            "Viewer mode arms must not cross: viewer-left X={} vs viewer-right X={}",
+            view_left.paw_pos.0,
+            view_right.paw_pos.0
+        );
+        assert!((view_left.paw_pos.0 - view_f_center.0).abs() < 2.0);
+        assert!((view_right.paw_pos.0 - view_j_center.0).abs() < 2.0);
+
+        // 3. Simultaneous mouse + WASD in Cat mode keeps viewer-left arm on mouse pad and viewer-right arm on WASD
+        let mut gaming_pet = PetState::from_profile(&cat_settings);
+        gaming_pet.on_mouse_move(0.5, 0.5);
+        gaming_pet.on_mouse_click();
+        gaming_pet.on_key_down("KeyW", Some(PawSide::Left));
+        gaming_pet.tick(0.08);
+        let (_kb_game, game_left, game_right) =
+            eval_main_forepaws_for_pet(&gaming_pet, &cat_settings);
+        assert!(
+            game_left.paw_pos.0 < 85.0 && game_right.paw_pos.0 > 180.0,
+            "expected viewer-left arm on mouse pad ({:?}) and viewer-right arm on Cat-oriented KeyW ({:?})",
+            game_left.paw_pos,
+            game_right.paw_pos
+        );
+    }
+
+    #[test]
+    fn forepaw_tap_cycle_exhibits_crisp_raise_press_and_rebound_lift_vertical_travel() {
+        use kurocat_core::ProfileSettings;
+
+        let settings = ProfileSettings::default();
+        let mut pet = PetState::from_profile(&settings);
+
+        // Simulate a fast <30ms tap (key down + immediate key up before first 30Hz sample)
+        pet.on_key_down("KeyF", Some(PawSide::Left));
+        pet.on_key_up("KeyF");
+
+        // t = 0.02s: 举手 raise wind-up above keycap while shadow stays grounded on keycap
+        pet.tick(0.02);
+        let (_kb, _left_02, right_raise) = eval_main_forepaws_for_pet(&pet, &settings);
+        let y_raise = right_raise.paw_pos.1;
+        assert!(
+            right_raise.lift_frac > 0.65 && right_raise.contact_impulse == 0.0,
+            "expected raised airborne paw at t=0.02s, got {right_raise:?}"
+        );
+        assert!(
+            right_raise.shadow_pos.1 - y_raise >= 12.0,
+            "expected keycap shadow ({}) to stay grounded >= 12px below raised paw ({y_raise})",
+            right_raise.shadow_pos.1
+        );
+
+        // t = 0.08s: 按键 firm keycap press contact
+        pet.tick(0.06);
+        let (_kb, _left_08, right_press) = eval_main_forepaws_for_pet(&pet, &settings);
+        let y_press = right_press.paw_pos.1;
+        assert!(
+            right_press.contact_impulse > 0.95 && right_press.lift_frac == 0.0,
+            "expected firm keycap contact at t=0.08s, got {right_press:?}"
+        );
+
+        // t = 0.17s: 抬手 rebound lift back above keycap
+        pet.tick(0.09);
+        let (_kb, _left_17, right_lift) = eval_main_forepaws_for_pet(&pet, &settings);
+        let y_lift = right_lift.paw_pos.1;
+        assert!(
+            right_lift.lift_frac > 0.55 && right_lift.contact_impulse == 0.0,
+            "expected rebound lift at t=0.17s, got {right_lift:?}"
+        );
+
+        assert!(
+            y_press - y_raise >= 12.0,
+            "expected >= 12px downstroke travel from 举手 ({y_raise}) to 按键 ({y_press}), got {}",
+            y_press - y_raise
+        );
+        assert!(
+            y_press - y_lift >= 9.0,
+            "expected >= 9px rebound lift travel from 按键 ({y_press}) to 抬手 ({y_lift}), got {}",
+            y_press - y_lift
+        );
+
+        // Pure mode also exhibits crisp 举手 -> 按键 -> 抬手 vertical tap travel
+        let mut pure_settings = ProfileSettings::default();
+        pure_settings.set_desk_peripherals_hidden(true);
+        let mut pure_pet = PetState::from_profile(&pure_settings);
+        pure_pet.on_key_down("KeyJ", Some(PawSide::Right));
+        pure_pet.on_key_up("KeyJ");
+
+        pure_pet.tick(0.02);
+        let pure_raise = compute_pure_main_forepaws(&SceneLayout::from_main(
+            &MainPetScene::from_profile(pure_pet.clone(), &pure_settings),
+        ))
+        .0
+        .paw_pos
+        .1;
+
+        pure_pet.tick(0.06);
+        let pure_press = compute_pure_main_forepaws(&SceneLayout::from_main(
+            &MainPetScene::from_profile(pure_pet.clone(), &pure_settings),
+        ))
+        .0
+        .paw_pos
+        .1;
+
+        pure_pet.tick(0.09);
+        let pure_lift = compute_pure_main_forepaws(&SceneLayout::from_main(
+            &MainPetScene::from_profile(pure_pet.clone(), &pure_settings),
+        ))
+        .0
+        .paw_pos
+        .1;
+
+        assert!(
+            pure_press - pure_raise >= 9.0 && pure_press - pure_lift >= 8.0,
+            "expected crisp pure-mode tap travel: raise={pure_raise}, press={pure_press}, lift={pure_lift}"
         );
     }
 }

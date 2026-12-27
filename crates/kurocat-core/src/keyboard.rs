@@ -1,6 +1,7 @@
 //! Pure 65% mechanical keyboard geometry & orientation helpers shared across `CatRig`,
 //! `PetState`, and 2D/3D `PetRenderer` backends.
 
+use crate::animation::PawSide;
 use crate::profile::{canonical_tail_key_id, KeyboardOrientation};
 
 /// Total horizontal 1U key units across the 65% compact keyboard matrix.
@@ -242,6 +243,32 @@ pub fn screen_oriented_key_uv(
     )
 }
 
+/// Choose the viewer-side forepaw (`PawSide::Left` = viewer-left arm,
+/// `PawSide::Right` = viewer-right arm) that strikes `spec` without
+/// crossing arms in `orientation`.
+#[inline]
+pub fn screen_paw_for_key(
+    spec: &Key65Spec,
+    orientation: KeyboardOrientation,
+    human_paw: Option<PawSide>,
+) -> PawSide {
+    let (su, _) = screen_oriented_key_uv(spec, orientation, false);
+    if su < 0.48 {
+        PawSide::Left
+    } else if su > 0.52 {
+        PawSide::Right
+    } else if let Some(p) = human_paw {
+        match orientation {
+            KeyboardOrientation::Cat => p.opposite(),
+            KeyboardOrientation::Viewer => p,
+        }
+    } else if su < 0.5 {
+        PawSide::Left
+    } else {
+        PawSide::Right
+    }
+}
+
 /// Returns `true` for gamer movement keys (`W`, `A`, `S`, `D`) protected from edge-mode tail capture.
 #[inline]
 pub fn is_protected_wasd_key(spec_id: &str) -> bool {
@@ -305,5 +332,47 @@ mod tests {
         assert_eq!(view_esc_row, 0);
         assert!((view_space_u - 3.75).abs() < 1e-3);
         assert_eq!(view_esc_u, 0.0);
+    }
+
+    #[test]
+    fn screen_paw_for_key_maps_viewer_sides_without_crossing_in_cat_and_viewer_orientations() {
+        for left_human_key in ["KeyW", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG"] {
+            let spec = resolve_65_key_spec(left_human_key);
+            assert_eq!(
+                screen_paw_for_key(spec, KeyboardOrientation::Cat, Some(PawSide::Left)),
+                PawSide::Right,
+                "{left_human_key} sits on viewer-right in Cat orientation"
+            );
+            assert_eq!(
+                screen_paw_for_key(spec, KeyboardOrientation::Viewer, Some(PawSide::Left)),
+                PawSide::Left,
+                "{left_human_key} sits on viewer-left in Viewer orientation"
+            );
+        }
+
+        for right_human_key in ["KeyJ", "KeyK", "KeyL", "Semicolon", "Enter"] {
+            let spec = resolve_65_key_spec(right_human_key);
+            assert_eq!(
+                screen_paw_for_key(spec, KeyboardOrientation::Cat, Some(PawSide::Right)),
+                PawSide::Left,
+                "{right_human_key} sits on viewer-left in Cat orientation"
+            );
+            assert_eq!(
+                screen_paw_for_key(spec, KeyboardOrientation::Viewer, Some(PawSide::Right)),
+                PawSide::Right,
+                "{right_human_key} sits on viewer-right in Viewer orientation"
+            );
+        }
+
+        // Center-column tie-breaker keys (su within 0.48..=0.52) mirror human_paw in Cat mode
+        let key_7 = resolve_65_key_spec("Digit7");
+        assert_eq!(
+            screen_paw_for_key(key_7, KeyboardOrientation::Cat, Some(PawSide::Right)),
+            PawSide::Left
+        );
+        assert_eq!(
+            screen_paw_for_key(key_7, KeyboardOrientation::Viewer, Some(PawSide::Right)),
+            PawSide::Right
+        );
     }
 }

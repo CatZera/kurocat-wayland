@@ -37,6 +37,9 @@ pub const MOUSE_CLICK_PULSE_SECS: f32 = 0.14;
 /// Activity linger (seconds) before smoothly tucking a typing paw back to desk rest (~0.55s linger).
 pub const KEYBOARD_PAW_HOLD_SECS: f32 = 0.55;
 
+/// Smooth rebound lift duration (seconds) after releasing a long-held keycap (`0.08s`).
+pub const PAW_RELEASE_LIFT_SECS: f32 = 0.08;
+
 /// Activity linger (seconds) before smoothly tucking the mouse paw back to desk rest (~1.35s linger).
 pub const MOUSE_PAW_HOLD_SECS: f32 = 1.35;
 
@@ -319,6 +322,14 @@ pub struct CatPose {
     pub left_paw_strike: f32,
     pub right_paw_strike: f32,
     #[serde(default)]
+    pub left_paw_lift: f32,
+    #[serde(default)]
+    pub right_paw_lift: f32,
+    #[serde(default)]
+    pub left_paw_contact: f32,
+    #[serde(default)]
+    pub right_paw_contact: f32,
+    #[serde(default)]
     pub left_paw_reach: f32,
     #[serde(default)]
     pub right_paw_reach: f32,
@@ -381,6 +392,10 @@ impl Default for CatPose {
             expression: PetExpression::Neutral,
             left_paw_strike: 0.0,
             right_paw_strike: 0.0,
+            left_paw_lift: 0.0,
+            right_paw_lift: 0.0,
+            left_paw_contact: 0.0,
+            right_paw_contact: 0.0,
             left_paw_reach: 0.0,
             right_paw_reach: 0.0,
             mouse_paw_reach: 0.0,
@@ -691,6 +706,52 @@ fn step_paw_reach_spring(spring: &mut Spring1D, active: bool, is_dragging: bool,
     }
 }
 
+/// Evaluate the 3-phase BongoCat `举手 → 按键 → 抬手` vertical tap envelope `(lift, contact)`
+/// from normalized `strike_remaining` (`1.0 -> 0.0`), `key_held`, and normalized
+/// `release_remaining` (`1.0 -> 0.0`).
+#[inline]
+pub fn paw_tap_envelope(
+    strike_remaining: f32,
+    key_held: bool,
+    release_remaining: f32,
+) -> (f32, f32) {
+    let s = if strike_remaining.is_finite() {
+        strike_remaining.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if s > 0.0 {
+        let p = 1.0 - s;
+        if p < 0.24 {
+            let u = p / 0.24;
+            let lift = 0.84 + 0.16 * (u * PI * 0.5).sin();
+            (lift, 0.0)
+        } else if p < 0.34 {
+            let u = (p - 0.24) / 0.10;
+            let t = u * u * (3.0 - 2.0 * u);
+            (1.0 - t, t)
+        } else if p < 0.62 {
+            (0.0, 1.0)
+        } else if key_held {
+            (0.0, 0.88)
+        } else {
+            let u = ((p - 0.62) / 0.38).clamp(0.0, 1.0);
+            let inv = 1.0 - u;
+            let t = 1.0 - inv * inv;
+            (0.70 * t, (1.0 - u * 2.5).max(0.0))
+        }
+    } else if key_held {
+        (0.0, 0.80)
+    } else if release_remaining.is_finite() && release_remaining > 0.0 {
+        let u = 1.0 - release_remaining.clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        let t = 1.0 - inv * inv;
+        (0.68 * t, (1.0 - u * 2.5).max(0.0))
+    } else {
+        (0.68, 0.0)
+    }
+}
+
 /// Pure, deterministic, zero-wall-clock animation solver producing [`CatPose`] (ADR 0008).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatRig {
@@ -726,6 +787,10 @@ pub struct CatRig {
     pub tag_swing: Spring1D,
     pub left_paw_timer_secs: f32,
     pub right_paw_timer_secs: f32,
+    #[serde(default)]
+    pub left_paw_release_secs: f32,
+    #[serde(default)]
+    pub right_paw_release_secs: f32,
     pub mouse_click_timer_secs: f32,
     #[serde(default = "default_paw_reach_spring")]
     pub left_paw_reach: Spring1D,
@@ -835,6 +900,8 @@ impl CatRig {
             tag_swing: default_tag_swing_spring(),
             left_paw_timer_secs: 0.0,
             right_paw_timer_secs: 0.0,
+            left_paw_release_secs: 0.0,
+            right_paw_release_secs: 0.0,
             mouse_click_timer_secs: 0.0,
             left_paw_reach: default_paw_reach_spring(),
             right_paw_reach: default_paw_reach_spring(),
@@ -956,6 +1023,8 @@ impl CatRig {
             self.right_key_held = false;
             self.mouse_button_held = false;
             self.tail_key_held = false;
+            self.left_paw_release_secs = 0.0;
+            self.right_paw_release_secs = 0.0;
             self.left_paw_hold_secs = 0.0;
             self.right_paw_hold_secs = 0.0;
             self.mouse_paw_hold_secs = 0.0;
@@ -987,17 +1056,35 @@ impl CatRig {
     pub fn set_key_held(&mut self, paw: PawSide, held: bool) {
         match paw {
             PawSide::Left => {
+                let was_held = self.left_key_held;
                 self.left_key_held = held;
                 if held && !self.paused && !self.is_dragging {
                     self.wake_from_idle();
+                    self.left_paw_release_secs = 0.0;
                     self.left_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+                } else if !held
+                    && was_held
+                    && self.left_paw_timer_secs <= 0.0
+                    && !self.paused
+                    && !self.is_dragging
+                {
+                    self.left_paw_release_secs = PAW_RELEASE_LIFT_SECS;
                 }
             }
             PawSide::Right => {
+                let was_held = self.right_key_held;
                 self.right_key_held = held;
                 if held && !self.paused && !self.is_dragging {
                     self.wake_from_idle();
+                    self.right_paw_release_secs = 0.0;
                     self.right_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
+                } else if !held
+                    && was_held
+                    && self.right_paw_timer_secs <= 0.0
+                    && !self.paused
+                    && !self.is_dragging
+                {
+                    self.right_paw_release_secs = PAW_RELEASE_LIFT_SECS;
                 }
             }
         }
@@ -1042,6 +1129,8 @@ impl CatRig {
         let has_transient = self.is_dragging
             || self.left_paw_timer_secs > 0.0
             || self.right_paw_timer_secs > 0.0
+            || self.left_paw_release_secs > 0.0
+            || self.right_paw_release_secs > 0.0
             || self.mouse_click_timer_secs > 0.0
             || self.tail_pat_timer_secs > 0.0
             || self.left_paw_hold_secs > 0.0
@@ -1081,6 +1170,7 @@ impl CatRig {
         let side_sign = match paw {
             PawSide::Left => {
                 self.left_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                self.left_paw_release_secs = 0.0;
                 if !self.is_dragging {
                     self.left_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
                     self.left_paw_reach.v = self.left_paw_reach.v.max(8.5);
@@ -1092,6 +1182,7 @@ impl CatRig {
             }
             PawSide::Right => {
                 self.right_paw_timer_secs = PAW_STRIKE_DURATION_SECS;
+                self.right_paw_release_secs = 0.0;
                 if !self.is_dragging {
                     self.right_paw_hold_secs = KEYBOARD_PAW_HOLD_SECS;
                     self.right_paw_reach.v = self.right_paw_reach.v.max(8.5);
@@ -1283,6 +1374,8 @@ impl CatRig {
         self.wake_from_idle();
         self.sleep_amount = 0.0;
         self.tail_yowl_timer_secs = 0.0;
+        self.left_paw_release_secs = 0.0;
+        self.right_paw_release_secs = 0.0;
         self.left_paw_hold_secs = 0.0;
         self.right_paw_hold_secs = 0.0;
         self.mouse_paw_hold_secs = 0.0;
@@ -1365,6 +1458,8 @@ impl CatRig {
         // Decay short impulse timers
         decay_timer(&mut self.left_paw_timer_secs, dt);
         decay_timer(&mut self.right_paw_timer_secs, dt);
+        decay_timer(&mut self.left_paw_release_secs, dt);
+        decay_timer(&mut self.right_paw_release_secs, dt);
         decay_timer(&mut self.mouse_click_timer_secs, dt);
         decay_timer(&mut self.tail_pat_timer_secs, dt);
         decay_timer(&mut self.boop_timer_secs, dt);
@@ -1374,6 +1469,8 @@ impl CatRig {
         decay_timer(&mut self.dizzy_timer_secs, dt);
 
         if paused || self.is_dragging {
+            self.left_paw_release_secs = 0.0;
+            self.right_paw_release_secs = 0.0;
             self.left_paw_hold_secs = 0.0;
             self.right_paw_hold_secs = 0.0;
             self.mouse_paw_hold_secs = 0.0;
@@ -1756,6 +1853,13 @@ impl CatRig {
         let left_paw_strike = (self.left_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
         let right_paw_strike =
             (self.right_paw_timer_secs / PAW_STRIKE_DURATION_SECS).clamp(0.0, 1.0);
+        let left_release_rem = (self.left_paw_release_secs / PAW_RELEASE_LIFT_SECS).clamp(0.0, 1.0);
+        let right_release_rem =
+            (self.right_paw_release_secs / PAW_RELEASE_LIFT_SECS).clamp(0.0, 1.0);
+        let (left_paw_lift, left_paw_contact) =
+            paw_tap_envelope(left_paw_strike, self.left_key_held, left_release_rem);
+        let (right_paw_lift, right_paw_contact) =
+            paw_tap_envelope(right_paw_strike, self.right_key_held, right_release_rem);
         let mouse_click_impulse =
             (self.mouse_click_timer_secs / MOUSE_CLICK_PULSE_SECS).clamp(0.0, 1.0);
 
@@ -1799,6 +1903,10 @@ impl CatRig {
             expression: base_expression,
             left_paw_strike,
             right_paw_strike,
+            left_paw_lift,
+            right_paw_lift,
+            left_paw_contact,
+            right_paw_contact,
             left_paw_reach: self.left_paw_reach.x.clamp(0.0, 1.0),
             right_paw_reach: self.right_paw_reach.x.clamp(0.0, 1.0),
             mouse_paw_reach: self.mouse_paw_reach.x.clamp(0.0, 1.0),
@@ -2369,5 +2477,77 @@ mod tests {
             settled_drop.paws_dangling,
             settled_drop.scruff_amount
         );
+    }
+
+    #[test]
+    fn cat_rig_paw_tap_envelope_executes_raise_press_lift_and_held_release_lift() {
+        // 1. Single quick tap: 举手 (raise) -> 按键 (firm press) -> 抬手 (rebound lift) -> ready hover
+        let mut rig = CatRig::new();
+        rig.on_key_down(PawSide::Right);
+
+        // t = 0.02s: 举手 raise wind-up (p ~ 0.111 < 0.24)
+        rig.tick(0.02, false, PetExpression::Neutral);
+        let raise_pose = rig.pose(PetExpression::Neutral);
+        assert!(
+            raise_pose.right_paw_lift > 0.90 && raise_pose.right_paw_contact == 0.0,
+            "expected high 举手 wind-up at t=0.02s, got lift={}, contact={}",
+            raise_pose.right_paw_lift,
+            raise_pose.right_paw_contact
+        );
+
+        // t = 0.08s: 按键 firm keycap press (p ~ 0.444 in 0.34..0.62)
+        rig.tick(0.06, false, PetExpression::Neutral);
+        let press_pose = rig.pose(PetExpression::Neutral);
+        assert_eq!(press_pose.right_paw_lift, 0.0);
+        assert_eq!(press_pose.right_paw_contact, 1.0);
+
+        // t = 0.17s: 抬手 rebound lift (p ~ 0.944 >= 0.62, key not held)
+        rig.tick(0.09, false, PetExpression::Neutral);
+        let lift_pose = rig.pose(PetExpression::Neutral);
+        assert!(
+            lift_pose.right_paw_lift > 0.60 && lift_pose.right_paw_contact == 0.0,
+            "expected 抬手 rebound lift at t=0.17s, got lift={}, contact={}",
+            lift_pose.right_paw_lift,
+            lift_pose.right_paw_contact
+        );
+
+        // t = 0.22s: post-strike poised hover (0.68, 0.0) while reach lingers
+        rig.tick(0.05, false, PetExpression::Neutral);
+        let hover_pose = rig.pose(PetExpression::Neutral);
+        assert!((hover_pose.right_paw_lift - 0.68).abs() < 1e-5);
+        assert_eq!(hover_pose.right_paw_contact, 0.0);
+
+        // 2. Long-held key stays pressed down on keycap, then smoothly lifts over PAW_RELEASE_LIFT_SECS
+        let mut hold_rig = CatRig::new();
+        hold_rig.set_key_held(PawSide::Left, true);
+        hold_rig.on_key_down(PawSide::Left);
+        hold_rig.tick(0.30, false, PetExpression::Neutral);
+        let held_pose = hold_rig.pose(PetExpression::Neutral);
+        assert_eq!(held_pose.left_paw_lift, 0.0);
+        assert!((held_pose.left_paw_contact - 0.80).abs() < 1e-5);
+
+        // Release key after strike timer expired -> triggers 0.08s release lift transition
+        hold_rig.set_key_held(PawSide::Left, false);
+        assert!((hold_rig.left_paw_release_secs - PAW_RELEASE_LIFT_SECS).abs() < 1e-6);
+        assert_eq!(hold_rig.pacing_tier(), FpsPacingTier::Active);
+
+        // Immediately at release t = 0: lift starts continuously from 0.0
+        let release_start = hold_rig.pose(PetExpression::Neutral);
+        assert!(release_start.left_paw_lift < 0.02);
+
+        // Mid-release (0.04s into 0.08s): smooth intermediate lift
+        hold_rig.tick(0.04, false, PetExpression::Neutral);
+        let mid_release = hold_rig.pose(PetExpression::Neutral);
+        assert!(
+            mid_release.left_paw_lift > 0.35 && mid_release.left_paw_lift < 0.65,
+            "expected smooth mid-release lift, got {}",
+            mid_release.left_paw_lift
+        );
+
+        // Completed release (0.08s+): settles at 0.68 ready hover
+        hold_rig.tick(0.05, false, PetExpression::Neutral);
+        let post_release = hold_rig.pose(PetExpression::Neutral);
+        assert!((post_release.left_paw_lift - 0.68).abs() < 1e-5);
+        assert_eq!(post_release.left_paw_contact, 0.0);
     }
 }

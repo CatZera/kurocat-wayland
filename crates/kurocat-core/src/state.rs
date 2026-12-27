@@ -14,7 +14,8 @@ use crate::animation::{
 };
 use crate::breeds::{breed_palette, BreedPalette, CollarColor, DEFAULT_BREED_ID};
 use crate::keyboard::{
-    is_right_edge_tail_key, resolve_65_key_spec, screen_oriented_key_uv, Key65Spec,
+    is_right_edge_tail_key, resolve_65_key_spec, screen_oriented_key_uv, screen_paw_for_key,
+    Key65Spec,
 };
 use crate::profile::{
     canonical_tail_key_id, normalize_opacity, normalize_scale, KeyboardOrientation,
@@ -168,7 +169,25 @@ impl PetState {
         self.scale = normalize_scale(settings.scale) as f32;
         self.opacity = normalize_opacity(settings.opacity) as f32;
         self.set_show_key_bubbles(settings.show_key_bubbles);
-        self.keyboard_orientation = settings.keyboard_orientation_mode();
+        let next_orientation = settings.keyboard_orientation_mode();
+        if self.keyboard_orientation != next_orientation {
+            let prev_orientation = self.keyboard_orientation;
+            self.keyboard_orientation = next_orientation;
+            self.last_left_key_id = None;
+            self.last_right_key_id = None;
+            for (k, paw) in &mut self.held_key_paws {
+                let human_paw = match prev_orientation {
+                    KeyboardOrientation::Cat => paw.opposite(),
+                    KeyboardOrientation::Viewer => *paw,
+                };
+                *paw = screen_paw_for_key(
+                    resolve_65_key_spec(k),
+                    self.keyboard_orientation,
+                    Some(human_paw),
+                );
+            }
+            self.sync_held_key_paws();
+        }
         self.tail_key_mode = settings.tail_key_mode();
         self.tail_key_ids = settings.tail_key_ids();
         if self.tail_key_mode == TailKeyMode::Off {
@@ -347,7 +366,7 @@ impl PetState {
             return;
         }
 
-        let paw = preferred_paw.unwrap_or_else(|| self.last_strike_paw.opposite());
+        let paw = screen_paw_for_key(spec, self.keyboard_orientation, preferred_paw);
         self.last_strike_paw = paw;
         self.held_key_paws.insert(key.clone(), paw);
         match paw {
@@ -936,20 +955,20 @@ mod tests {
 
         pet.on_key_down("KeyA", None);
         assert!(pet.pressed_keys.contains("KeyA"));
-        assert_eq!(pet.last_strike_paw, PawSide::Left);
-        assert_eq!(pet.left_paw_timer_secs, PAW_STRIKE_DURATION_SECS);
-        assert_eq!(pet.right_paw_timer_secs, 0.0);
+        assert_eq!(pet.last_strike_paw, PawSide::Right);
+        assert_eq!(pet.right_paw_timer_secs, PAW_STRIKE_DURATION_SECS);
+        assert_eq!(pet.left_paw_timer_secs, 0.0);
 
         // Key repeat while held must not re-trigger strike
         pet.tick(0.06);
-        let left_after_tick = pet.left_paw_timer_secs;
+        let right_after_tick = pet.right_paw_timer_secs;
         pet.on_key_down("KeyA", None);
-        assert_eq!(pet.left_paw_timer_secs, left_after_tick);
+        assert_eq!(pet.right_paw_timer_secs, right_after_tick);
 
-        // Second distinct key alternates to right paw
+        // Viewer-left key in Cat orientation maps to viewer-left paw without crossing arms
         pet.on_key_down("KeyL", None);
-        assert_eq!(pet.last_strike_paw, PawSide::Right);
-        assert_eq!(pet.right_paw_timer_secs, PAW_STRIKE_DURATION_SECS);
+        assert_eq!(pet.last_strike_paw, PawSide::Left);
+        assert_eq!(pet.left_paw_timer_secs, PAW_STRIKE_DURATION_SECS);
 
         pet.on_key_up("KeyA");
         assert!(!pet.pressed_keys.contains("KeyA"));
@@ -1263,23 +1282,24 @@ mod tests {
         assert_eq!(rest.right_paw_reach, 0.0);
         assert_eq!(rest.mouse_paw_reach, 0.0);
 
-        // 1. Holding a left-hand key keeps left_paw_reach extended well past 0.55s until released
-        pet.on_key_down("KeyF", Some(PawSide::Left));
+        // 1. Holding a viewer-left key ("KeyJ" in default Cat orientation) keeps left_paw_reach
+        // extended well past 0.55s until released
+        pet.on_key_down("KeyJ", Some(PawSide::Right));
         for _ in 0..30 {
             pet.tick(1.0 / 30.0); // 1.0s held
         }
         let held_pose = pet.pose();
         assert!(
             held_pose.left_paw_reach > 0.92,
-            "held left key must keep left_paw_reach extended, got {}",
+            "held viewer-left key must keep left_paw_reach extended, got {}",
             held_pose.left_paw_reach
         );
         assert_eq!(held_pose.right_paw_reach, 0.0);
         assert_eq!(held_pose.mouse_paw_reach, 0.0);
-        assert_eq!(pet.last_left_key_id.as_deref(), Some("KeyF"));
+        assert_eq!(pet.last_left_key_id.as_deref(), Some("KeyJ"));
 
         // Release key -> lingers ~0.55s then smoothly tucks back around ~1.0s
-        pet.on_key_up("KeyF");
+        pet.on_key_up("KeyJ");
         pet.tick(0.48);
         assert!(
             pet.pose().left_paw_reach > 0.85,
@@ -1363,7 +1383,7 @@ mod tests {
 
         smart_pet.on_key_down("KeyK", Some(PawSide::Right));
         smart_pet.tick(0.08);
-        assert!(smart_pet.pose().right_paw_reach > 0.70);
+        assert!(smart_pet.pose().left_paw_reach > 0.70);
         assert_eq!(smart_pet.pose().tail_key_reach, 0.0);
         smart_pet.on_key_up("KeyK");
         for _ in 0..40 {
@@ -1442,5 +1462,86 @@ mod tests {
         off_pet.on_key_down("Escape", Some(PawSide::Right));
         off_pet.tick(0.10);
         assert_eq!(off_pet.pose().tail_key_reach, 0.0);
+    }
+
+    #[test]
+    fn pet_state_screen_oriented_paws_respect_cat_and_viewer_modes_remap_on_switch_and_preserve_mouse_with_wasd(
+    ) {
+        // 1. Default KeyboardOrientation::Cat: WASD/F map to viewer-right arm; JKL map to viewer-left arm
+        let mut pet = PetState::new("black");
+        assert_eq!(pet.keyboard_orientation, KeyboardOrientation::Cat);
+
+        pet.on_key_down("KeyF", Some(PawSide::Left));
+        assert_eq!(pet.active_key_for_paw(PawSide::Right), Some("KeyF"));
+        assert_eq!(pet.active_key_for_paw(PawSide::Left), None);
+        pet.on_key_up("KeyF");
+
+        pet.on_key_down("KeyJ", Some(PawSide::Right));
+        assert_eq!(pet.active_key_for_paw(PawSide::Left), Some("KeyJ"));
+        pet.on_key_up("KeyJ");
+
+        // Settle timers & reach before gaming mouse + WASD check
+        for _ in 0..40 {
+            pet.tick(1.0 / 30.0);
+        }
+
+        // 2. Simultaneous mousing + pressing W/A/S/D in Cat mode keeps mouse_paw_hold_secs > 0.0
+        // on viewer-left arm while viewer-right arm strikes WASD!
+        pet.on_mouse_move(0.76, 0.34);
+        pet.on_mouse_click();
+        assert!(pet.rig.mouse_paw_hold_secs > 0.0);
+
+        for wasd_key in ["KeyW", "KeyA", "KeyS", "KeyD"] {
+            pet.on_key_down(wasd_key, Some(PawSide::Left));
+            assert!(
+                pet.rig.mouse_paw_hold_secs > 0.0,
+                "pressing {wasd_key} in Cat mode must NOT cancel viewer-left mouse_paw_hold_secs"
+            );
+            assert_eq!(pet.active_key_for_paw(PawSide::Right), Some(wasd_key));
+            pet.tick(0.08);
+            let pose = pet.pose();
+            assert!(
+                pose.mouse_paw_reach > 0.70 && pose.right_paw_reach > 0.70,
+                "expected simultaneous mouse_paw_reach ({}) and right_paw_reach ({}) on {wasd_key}",
+                pose.mouse_paw_reach,
+                pose.right_paw_reach
+            );
+            assert_eq!(pose.left_paw_reach, 0.0);
+            pet.on_key_up(wasd_key);
+            // Step past PAW_STRIKE_DURATION_SECS (0.18s) so next WASD tap uses viewer-right forepaw
+            pet.tick(0.20);
+            pet.on_mouse_move(0.74, 0.36);
+        }
+
+        // 3. Runtime orientation switch (Cat -> Viewer) clears last_*_key_id and remaps held keys
+        let mut switch_pet = PetState::new("ragdoll");
+        switch_pet.on_key_down("KeyL", Some(PawSide::Right));
+        switch_pet.on_key_up("KeyL");
+        assert_eq!(switch_pet.last_left_key_id.as_deref(), Some("KeyL"));
+
+        // Hold "KeyF" while in Cat mode -> held on viewer-right paw
+        switch_pet.on_key_down("KeyF", Some(PawSide::Left));
+        assert_eq!(switch_pet.active_key_for_paw(PawSide::Right), Some("KeyF"));
+
+        let mut viewer_settings = ProfileSettings::default();
+        viewer_settings.set_keyboard_orientation_mode(KeyboardOrientation::Viewer);
+        switch_pet.apply_profile(&viewer_settings);
+
+        assert_eq!(switch_pet.keyboard_orientation, KeyboardOrientation::Viewer);
+        assert_eq!(switch_pet.last_left_key_id, None);
+        assert_eq!(switch_pet.last_right_key_id, None);
+        assert_eq!(switch_pet.active_key_for_paw(PawSide::Left), Some("KeyF"));
+        assert_eq!(switch_pet.active_key_for_paw(PawSide::Right), None);
+        assert!(switch_pet.rig.left_paw_hold_secs > 0.0);
+        switch_pet.on_key_up("KeyF");
+
+        // 4. Viewer mode routes left-hand keys to viewer-left and right-hand keys to viewer-right
+        switch_pet.on_key_down("KeyA", Some(PawSide::Left));
+        assert_eq!(switch_pet.active_key_for_paw(PawSide::Left), Some("KeyA"));
+        switch_pet.on_key_up("KeyA");
+
+        switch_pet.on_key_down("KeyK", Some(PawSide::Right));
+        assert_eq!(switch_pet.active_key_for_paw(PawSide::Right), Some("KeyK"));
+        switch_pet.on_key_up("KeyK");
     }
 }

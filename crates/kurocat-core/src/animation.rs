@@ -8,7 +8,7 @@ use std::f32::consts::TAU;
 use serde::{Deserialize, Serialize};
 
 /// Duration of a single left/right paw typing strike impulse.
-pub const PAW_STRIKE_DURATION_SECS: f32 = 0.16;
+pub const PAW_STRIKE_DURATION_SECS: f32 = 0.18;
 
 /// Full natural blink cycle period in seconds.
 pub const BLINK_PERIOD_SECS: f32 = 3.8;
