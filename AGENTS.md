@@ -2,9 +2,10 @@
 
 This repository is a pure-Rust, Wayland-native Linux reimplementation of KuroCat that stays 100% wire-compatible with the official `qianyiai/KuroCat` multiplayer server and `~/.config/kuro-cat-pet/` profile.
 
-## Coding Delegation (`pi`)
+## Coding Delegation (`pi` & Quota Fallback)
 
 - When `/usr/bin/pi` is available on the host and the current agent is **not** `pi` itself (never nest `pi`), all repository code writing, refactoring, bug fixes, and batch code edits **must** be delegated to `pi -p "<task>" --no-session` (passing spec files via separate `@path` arguments). Upper orchestrating agents own design, task decomposition, diagnostics, code review, and verification; only pure docs, single-line config edits, and read-only diagnostics may be done directly.
+- **Quota Exhaustion Fallback**: When `pi` exhausts its provider quota / monthly allowance (e.g. HTTP `429`), Antigravity should dispatch coding subagents directly using `Gemini Carbon (High)` (`invoke_subagent` with `Model: "Gemini Carbon (High)"`) to execute repository code changes, refactoring, bug fixes, and verification.
 - External community contributors without `/usr/bin/pi` are exempt from this delegation rule.
 
 ## Reference Docs
