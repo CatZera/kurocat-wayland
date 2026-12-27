@@ -8,6 +8,7 @@
 pub mod cat_mesh;
 pub mod dlopen;
 pub mod mesh;
+pub mod props_mesh;
 pub mod shaders;
 pub mod wardrobe_mesh;
 
@@ -19,6 +20,7 @@ use glow::HasContext;
 
 pub use cat_mesh::{cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d};
 pub use dlopen::{DynamicEglLibs, EglError, DEFAULT_EGL_SONAMES, DEFAULT_WAYLAND_EGL_SONAMES};
+pub use props_mesh::{keycap_world_target_3d, pointer_world_target_3d};
 pub use wardrobe_mesh::{
     build_static_wardrobe_mesh_3d, evaluate_wardrobe_draws_3d, AccessoryMeshParts3d,
     HeadsetMeshParts3d, StaticWardrobeMesh3d, WardrobeDrawCall3d,
@@ -35,9 +37,10 @@ use dlopen::{
     EGL_RED_SIZE, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
 };
 use mesh::{hex_rgb, mat4_identity, mat4_mul, msaa_sample_candidates, normal_mat3_from_mat4};
+use props_mesh::{build_scene_props_mesh_3d, PropsMeshBuffer3d, PROP_VERTEX_FLOATS};
 use shaders::{
     EYE_FRAG_SRC, EYE_VERT_SRC, FUR_FRAG_SRC, FUR_VERT_SRC, OVERLAY_FRAG_SRC, OVERLAY_VERT_SRC,
-    SOLID_FRAG_SRC, SOLID_VERT_SRC,
+    PROP_FRAG_SRC, PROP_VERT_SRC, SOLID_FRAG_SRC, SOLID_VERT_SRC,
 };
 
 use crate::renderer::{PresentGeometry, PresentSurfaceId, RenderScene, WaylandEglHandles};
@@ -107,11 +110,20 @@ struct SolidProgramLocations {
     u_alpha: Option<glow::UniformLocation>,
 }
 
+struct PropProgramLocations {
+    program: glow::Program,
+    u_view: Option<glow::UniformLocation>,
+    u_proj: Option<glow::UniformLocation>,
+    u_normal_mat: Option<glow::UniformLocation>,
+    u_opacity: Option<glow::UniformLocation>,
+}
+
 struct GlPipelineState {
     gl: glow::Context,
     fur: FurProgramLocations,
     eye: EyeProgramLocations,
     solid: SolidProgramLocations,
+    prop: PropProgramLocations,
 
     static_vao: glow::VertexArray,
     static_vbo: glow::Buffer,
@@ -131,11 +143,16 @@ struct GlPipelineState {
     dynamic_ibo_cap_bytes: usize,
     dynamic_scratch: DynamicCatMesh3d,
 
+    props_vao: glow::VertexArray,
+    props_vbo: glow::Buffer,
+    props_ibo: glow::Buffer,
+    props_vbo_cap_bytes: usize,
+    props_ibo_cap_bytes: usize,
+    props_scratch: PropsMeshBuffer3d,
+
     overlay_program: glow::Program,
     u_overlay_tex: Option<glow::UniformLocation>,
     overlay_vao: glow::VertexArray,
-    overlay_tex: glow::Texture,
-    overlay_tex_size: (i32, i32),
 }
 
 struct SurfaceMsaaTarget {
@@ -147,6 +164,11 @@ struct SurfaceMsaaTarget {
     height: i32,
 }
 
+struct SurfaceOverlayTex {
+    tex: glow::Texture,
+    size: (i32, i32),
+}
+
 struct SurfaceEglState {
     wl_surface: *mut c_void,
     wl_egl_window: *mut c_void,
@@ -154,6 +176,7 @@ struct SurfaceEglState {
     width: i32,
     height: i32,
     msaa: Option<SurfaceMsaaTarget>,
+    overlay: Option<SurfaceOverlayTex>,
 }
 
 /// Direct Wayland `wayland-egl` + `glow` OpenGL ES 3.0 3D backend (ADR 0007, ADR 0010).
@@ -211,6 +234,23 @@ impl Egl3dRenderer {
             .map(|m| m.samples)
     }
 
+    /// Returns `true` when `surface_id` currently owns a live `wl_egl_window` + `EGLSurface`.
+    pub fn has_surface(&self, surface_id: PresentSurfaceId) -> bool {
+        self.surfaces.contains_key(&surface_id)
+    }
+
+    #[cfg(test)]
+    fn with_injected_libs(libs: DynamicEglLibs) -> Self {
+        Self {
+            egl_candidates: Vec::new(),
+            wl_egl_candidates: Vec::new(),
+            libs: Some(libs),
+            shared: None,
+            pipeline: None,
+            surfaces: HashMap::new(),
+        }
+    }
+
     /// Render `scene` (and optional premultiplied RGBA8 `overlay_rgba`) onto `handles` and execute
     /// `eglSwapBuffers` as the single atomic Wayland surface commit.
     pub fn present_on_wayland(
@@ -258,6 +298,10 @@ impl Egl3dRenderer {
 
     /// Deterministically destroy all GL/EGL/`wl_egl_window` resources associated with `surface_id`
     /// strictly before the caller drops the underlying Wayland `WlSurface` (ADR 0007).
+    ///
+    /// When multiple surfaces (`Main` and `VisitGuest`) share `EglSharedContext`, releasing
+    /// `VisitGuest` tears down ONLY the guest surface's MSAA FBO, cached overlay texture,
+    /// `EGLSurface`, and `wl_egl_window` without disturbing `Main`'s surface or shared GL context.
     pub fn release_surface(&mut self, surface_id: PresentSurfaceId) {
         let Some(mut surf) = self.surfaces.remove(&surface_id) else {
             return;
@@ -267,32 +311,73 @@ impl Egl3dRenderer {
             return;
         };
 
-        // 1. Delete per-surface GL MSAA FBO & Renderbuffers while a context is current and `wl_surface` is still alive.
-        if let (Some(msaa), Some(pipeline)) = (surf.msaa.take(), self.pipeline.as_ref()) {
-            let can_delete = if shared.current_surface == Some(surf.egl_surface) {
+        // 1. Delete per-surface GL MSAA FBO, Renderbuffers, and cached Overlay Quad texture.
+        //    If another live surface (e.g. `Main`) is already current on `shared.egl_context`,
+        //    we delete the GL objects directly on the active shared context without disturbing `Main`!
+        let msaa = surf.msaa.take();
+        let overlay = surf.overlay.take();
+        if let Some(pipeline) = self
+            .pipeline
+            .as_ref()
+            .filter(|_| msaa.is_some() || overlay.is_some())
+        {
+            let mut bound_surfaceless_temp = false;
+            let can_delete = if shared.current_surface.is_some() {
                 true
             } else {
-                // SAFETY: `shared.egl_display`, `surf.egl_surface`, and `shared.egl_context` are live
-                // handles and ADR 0007 guarantees `wl_surface` has not been destroyed yet.
-                let ok = unsafe {
+                // SAFETY: `shared.egl_display` and `shared.egl_context` are live handles.
+                let surfaceless_ok = unsafe {
                     (libs.egl_make_current)(
                         shared.egl_display,
-                        surf.egl_surface,
-                        surf.egl_surface,
+                        EGL_NO_SURFACE,
+                        EGL_NO_SURFACE,
                         shared.egl_context,
                     ) != EGL_FALSE
                 };
-                if ok {
-                    shared.current_surface = Some(surf.egl_surface);
+                if surfaceless_ok {
+                    bound_surfaceless_temp = true;
+                    true
+                } else {
+                    // SAFETY: ADR 0007 guarantees `wl_surface` has not been destroyed yet.
+                    let ok = unsafe {
+                        (libs.egl_make_current)(
+                            shared.egl_display,
+                            surf.egl_surface,
+                            surf.egl_surface,
+                            shared.egl_context,
+                        ) != EGL_FALSE
+                    };
+                    if ok {
+                        shared.current_surface = Some(surf.egl_surface);
+                    }
+                    ok
                 }
-                ok
             };
             if can_delete {
-                destroy_msaa_target(&pipeline.gl, msaa);
+                if let Some(m) = msaa {
+                    destroy_msaa_target(&pipeline.gl, m);
+                }
+                if let Some(ov) = overlay {
+                    // SAFETY: `ov.tex` was created on `pipeline.gl` and is deleted once.
+                    unsafe {
+                        pipeline.gl.delete_texture(ov.tex);
+                    }
+                }
+            }
+            if bound_surfaceless_temp {
+                // SAFETY: Unbind temporary surfaceless context binding cleanly.
+                unsafe {
+                    let _ = (libs.egl_make_current)(
+                        shared.egl_display,
+                        EGL_NO_SURFACE,
+                        EGL_NO_SURFACE,
+                        EGL_NO_CONTEXT,
+                    );
+                }
             }
         }
 
-        // 2. Unbind context BEFORE `eglDestroySurface` so drivers never defer surface release past `wl_surface` drop.
+        // 2. Unbind context BEFORE `eglDestroySurface` ONLY if `surf.egl_surface` was the current surface.
         if shared.current_surface == Some(surf.egl_surface) {
             // SAFETY: Unbinding `EGL_NO_SURFACE` / `EGL_NO_CONTEXT` on a valid `egl_display` is always safe.
             unsafe {
@@ -499,6 +584,7 @@ impl Egl3dRenderer {
                     width: pw,
                     height: ph,
                     msaa: None,
+                    overlay: None,
                 });
                 Ok(())
             }
@@ -593,8 +679,9 @@ impl Egl3dRenderer {
         let libs = self.libs.as_ref().expect("libs loaded");
         let shared = self.shared.as_ref().expect("shared context ready");
         let pipeline = self.pipeline.as_mut().expect("pipeline ready");
-        let surf = self.surfaces.get(&surface_id).expect("surface ready");
-        let msaa = surf.msaa.as_ref().expect("MSAA target ready");
+        let surf = self.surfaces.get_mut(&surface_id).expect("surface ready");
+        let msaa_fbo = surf.msaa.as_ref().expect("MSAA target ready").fbo;
+        let egl_surface = surf.egl_surface;
 
         let aspect = if geometry.logical_width > 0 && geometry.logical_height > 0 {
             (geometry.logical_width as f32) / (geometry.logical_height as f32)
@@ -602,15 +689,15 @@ impl Egl3dRenderer {
             (pw as f32) / (ph as f32)
         };
 
-        // 1. Render procedural 3D chubby mochi cat + desk into offscreen MSAA FBO
-        draw_3d_scene_into_fbo(pipeline, Some(msaa.fbo), pw, ph, aspect, scene);
+        // 1. Render procedural 3D chubby mochi cat + desk peripherals / guest props into offscreen MSAA FBO
+        draw_3d_scene_into_fbo(pipeline, Some(msaa_fbo), pw, ph, aspect, scene);
 
         // SAFETY: Current GLES 3.0 context and validated FBO/VAO/program handles are bound.
         unsafe {
             let gl = &pipeline.gl;
 
             // 2. Resolve MSAA color renderbuffer onto the transparent default EGL framebuffer 0
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(msaa.fbo));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(msaa_fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
             gl.blit_framebuffer(
                 0,
@@ -629,59 +716,16 @@ impl Egl3dRenderer {
             // 3. On-demand premultiplied Overlay Quad (0% upload/draw cost when `overlay_rgba` is `None`)
             let expected_bytes = (pw as usize).saturating_mul(ph as usize).saturating_mul(4);
             if let Some(rgba) = overlay_rgba.filter(|buf| buf.len() == expected_bytes) {
-                gl.disable(glow::DEPTH_TEST);
-                gl.depth_mask(false);
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(pipeline.overlay_tex));
-                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-
-                if pipeline.overlay_tex_size != (pw, ph) {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        pw,
-                        ph,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(rgba)),
-                    );
-                    pipeline.overlay_tex_size = (pw, ph);
-                } else {
-                    gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        pw,
-                        ph,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(rgba)),
-                    );
-                }
-
-                gl.use_program(Some(pipeline.overlay_program));
-                gl.uniform_1_i32(pipeline.u_overlay_tex.as_ref(), 0);
-                gl.bind_vertex_array(Some(pipeline.overlay_vao));
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                gl.bind_vertex_array(None);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.disable(glow::BLEND);
-                gl.depth_mask(true);
+                composite_overlay_quad(pipeline, &mut surf.overlay, pw, ph, rgba);
             }
 
             gl.use_program(None);
         }
 
         // 4. Single atomic Wayland commit via `eglSwapBuffers` (NO extra `wl_surface.commit()`!)
-        // SAFETY: `shared.egl_display` and `surf.egl_surface` are valid and current.
+        // SAFETY: `shared.egl_display` and `egl_surface` are valid and current.
         let swapped =
-            unsafe { (libs.egl_swap_buffers)(shared.egl_display, surf.egl_surface) != EGL_FALSE };
+            unsafe { (libs.egl_swap_buffers)(shared.egl_display, egl_surface) != EGL_FALSE };
         if !swapped {
             return Err(EglError::EglCall {
                 step: "eglSwapBuffers",
@@ -795,12 +839,25 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             return Err(err);
         }
     };
+    let prop_prog = match compile_program(&gl, PROP_VERT_SRC, PROP_FRAG_SRC, "cat_props_3d") {
+        Ok(p) => p,
+        Err(err) => {
+            // SAFETY: Previously compiled programs belong to `gl`.
+            unsafe {
+                gl.delete_program(solid_prog);
+                gl.delete_program(eye_prog);
+                gl.delete_program(fur_prog);
+            }
+            return Err(err);
+        }
+    };
     let overlay_program =
         match compile_program(&gl, OVERLAY_VERT_SRC, OVERLAY_FRAG_SRC, "overlay_quad") {
             Ok(p) => p,
             Err(err) => {
                 // SAFETY: Previously compiled programs belong to `gl`.
                 unsafe {
+                    gl.delete_program(prop_prog);
                     gl.delete_program(solid_prog);
                     gl.delete_program(eye_prog);
                     gl.delete_program(fur_prog);
@@ -812,8 +869,11 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
     let static_mesh = build_static_cat_mesh_3d();
     let wardrobe_mesh = build_static_wardrobe_mesh_3d();
     let dynamic_scratch = DynamicCatMesh3d::with_capacity();
+    let props_scratch = PropsMeshBuffer3d::with_capacity();
     let init_dyn_vbo_bytes = 1_400 * CAT_VERTEX_FLOATS * core::mem::size_of::<f32>();
     let init_dyn_ibo_bytes = 8_400 * core::mem::size_of::<u16>();
+    let init_props_vbo_bytes = 4_200 * PROP_VERTEX_FLOATS * core::mem::size_of::<f32>();
+    let init_props_ibo_bytes = 14_000 * core::mem::size_of::<u16>();
 
     // SAFETY: All buffer, VAO, uniform, and texture calls execute on the newly verified GLES 3.0 context.
     let res = unsafe {
@@ -830,8 +890,11 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             let dynamic_vbo = gl.create_buffer()?;
             let dynamic_ibo = gl.create_buffer()?;
 
+            let props_vao = gl.create_vertex_array()?;
+            let props_vbo = gl.create_buffer()?;
+            let props_ibo = gl.create_buffer()?;
+
             let overlay_vao = gl.create_vertex_array()?;
-            let overlay_tex = gl.create_texture()?;
 
             // Static VAO upload & vertex attribute layout
             gl.bind_vertex_array(Some(static_vao));
@@ -886,28 +949,22 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             configure_cat_vertex_attribs(&gl);
             gl.bind_vertex_array(None);
 
-            gl.bind_texture(glow::TEXTURE_2D, Some(overlay_tex));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
+            // Batched 3D desk peripherals & guest CompanionProp VAO allocation
+            gl.bind_vertex_array(Some(props_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(props_vbo));
+            gl.buffer_data_size(
+                glow::ARRAY_BUFFER,
+                init_props_vbo_bytes as i32,
+                glow::DYNAMIC_DRAW,
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(props_ibo));
+            gl.buffer_data_size(
+                glow::ELEMENT_ARRAY_BUFFER,
+                init_props_ibo_bytes as i32,
+                glow::DYNAMIC_DRAW,
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            configure_prop_vertex_attribs(&gl);
+            gl.bind_vertex_array(None);
 
             let fur = FurProgramLocations {
                 program: fur_prog,
@@ -964,6 +1021,14 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 u_alpha: gl.get_uniform_location(solid_prog, "u_alpha"),
             };
 
+            let prop = PropProgramLocations {
+                program: prop_prog,
+                u_view: gl.get_uniform_location(prop_prog, "u_view"),
+                u_proj: gl.get_uniform_location(prop_prog, "u_proj"),
+                u_normal_mat: gl.get_uniform_location(prop_prog, "u_normal_mat"),
+                u_opacity: gl.get_uniform_location(prop_prog, "u_opacity"),
+            };
+
             let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
 
             Ok(GlPipelineState {
@@ -971,6 +1036,7 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 fur,
                 eye,
                 solid,
+                prop,
                 static_vao,
                 static_vbo,
                 static_ibo,
@@ -986,11 +1052,15 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 dynamic_vbo_cap_bytes: init_dyn_vbo_bytes,
                 dynamic_ibo_cap_bytes: init_dyn_ibo_bytes,
                 dynamic_scratch,
+                props_vao,
+                props_vbo,
+                props_ibo,
+                props_vbo_cap_bytes: init_props_vbo_bytes,
+                props_ibo_cap_bytes: init_props_ibo_bytes,
+                props_scratch,
                 overlay_program,
                 u_overlay_tex,
                 overlay_vao,
-                overlay_tex,
-                overlay_tex_size: (0, 0),
             })
         })()
     };
@@ -1013,6 +1083,106 @@ unsafe fn configure_cat_vertex_attribs(gl: &glow::Context) {
     // location 3: a_meta (vec2: along, part_id)
     gl.enable_vertex_attrib_array(3);
     gl.vertex_attrib_pointer_f32(3, 2, glow::FLOAT, false, stride, 9 * f_sz);
+}
+
+unsafe fn configure_prop_vertex_attribs(gl: &glow::Context) {
+    let stride = (PROP_VERTEX_FLOATS * core::mem::size_of::<f32>()) as i32;
+    let f_sz = core::mem::size_of::<f32>() as i32;
+    // location 0: a_pos (vec3)
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+    // location 1: a_normal (vec3)
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 3 * f_sz);
+    // location 2: a_color (vec4: r, g, b, alpha)
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 6 * f_sz);
+    // location 3: a_mat (vec2: spec_strength, emissive_glow)
+    gl.enable_vertex_attrib_array(3);
+    gl.vertex_attrib_pointer_f32(3, 2, glow::FLOAT, false, stride, 10 * f_sz);
+}
+
+unsafe fn composite_overlay_quad(
+    pipeline: &GlPipelineState,
+    slot: &mut Option<SurfaceOverlayTex>,
+    pw: i32,
+    ph: i32,
+    rgba: &[u8],
+) {
+    let gl = &pipeline.gl;
+    if slot.is_none() {
+        let Ok(tex) = gl.create_texture() else {
+            return;
+        };
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        *slot = Some(SurfaceOverlayTex { tex, size: (0, 0) });
+    }
+    let ov = slot.as_mut().expect("overlay texture initialized");
+
+    gl.disable(glow::DEPTH_TEST);
+    gl.depth_mask(false);
+    gl.enable(glow::BLEND);
+    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, Some(ov.tex));
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+
+    if ov.size != (pw, ph) {
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            pw,
+            ph,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(rgba)),
+        );
+        ov.size = (pw, ph);
+    } else {
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            pw,
+            ph,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(rgba)),
+        );
+    }
+
+    gl.use_program(Some(pipeline.overlay_program));
+    gl.uniform_1_i32(pipeline.u_overlay_tex.as_ref(), 0);
+    gl.bind_vertex_array(Some(pipeline.overlay_vao));
+    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+    gl.bind_vertex_array(None);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.disable(glow::BLEND);
+    gl.depth_mask(true);
 }
 
 #[inline]
@@ -1116,6 +1286,7 @@ fn draw_3d_scene_into_fbo(
             pipeline.wardrobe_draws_scratch.clear();
         }
     }
+    build_scene_props_mesh_3d(scene, &mut pipeline.props_scratch);
 
     let gl = &pipeline.gl;
 
@@ -1151,6 +1322,39 @@ fn draw_3d_scene_into_fbo(
             );
         }
         gl.buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, dyn_i_bytes);
+
+        // Upload updated 3D desk peripherals / guest CompanionProp mesh batch
+        if !pipeline.props_scratch.indices.is_empty() {
+            let prop_v_bytes = core::slice::from_raw_parts(
+                pipeline.props_scratch.vertices.as_ptr().cast::<u8>(),
+                pipeline.props_scratch.vertices.len() * core::mem::size_of::<f32>(),
+            );
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(pipeline.props_vbo));
+            if prop_v_bytes.len() > pipeline.props_vbo_cap_bytes {
+                pipeline.props_vbo_cap_bytes = prop_v_bytes.len().next_power_of_two();
+                gl.buffer_data_size(
+                    glow::ARRAY_BUFFER,
+                    pipeline.props_vbo_cap_bytes as i32,
+                    glow::DYNAMIC_DRAW,
+                );
+            }
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, prop_v_bytes);
+
+            let prop_i_bytes = core::slice::from_raw_parts(
+                pipeline.props_scratch.indices.as_ptr().cast::<u8>(),
+                pipeline.props_scratch.indices.len() * core::mem::size_of::<u16>(),
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(pipeline.props_ibo));
+            if prop_i_bytes.len() > pipeline.props_ibo_cap_bytes {
+                pipeline.props_ibo_cap_bytes = prop_i_bytes.len().next_power_of_two();
+                gl.buffer_data_size(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    pipeline.props_ibo_cap_bytes as i32,
+                    glow::DYNAMIC_DRAW,
+                );
+            }
+            gl.buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, prop_i_bytes);
+        }
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
 
@@ -1220,25 +1424,26 @@ fn draw_3d_scene_into_fbo(
         draw_mesh_range(gl, pipeline.dynamic_scratch.arm_left);
         draw_mesh_range(gl, pipeline.dynamic_scratch.arm_right);
 
-        // --- Pass 2: Studio Metallic / Solid Parts (Desk, Collar, Bell, Fish Name Tag, Nose, Mouth, Whiskers) ---
+        // --- Pass 1b: Opaque 3D Desk Peripherals (65% Keyboard, Magic Trackpad / Mouse) & Guest CompanionProps ---
+        let view_nrm = normal_mat3_from_mat4(frame.view);
+        if pipeline.props_scratch.opaque_range.index_count > 0 {
+            let prop = &pipeline.prop;
+            gl.use_program(Some(prop.program));
+            gl.uniform_matrix_4_f32_slice(prop.u_view.as_ref(), false, &frame.view);
+            gl.uniform_matrix_4_f32_slice(prop.u_proj.as_ref(), false, &frame.proj);
+            gl.uniform_matrix_3_f32_slice(prop.u_normal_mat.as_ref(), false, &view_nrm);
+            gl.uniform_1_f32(prop.u_opacity.as_ref(), frame.opacity);
+            gl.bind_vertex_array(Some(pipeline.props_vao));
+            draw_mesh_range(gl, pipeline.props_scratch.opaque_range);
+        }
+
+        // --- Pass 2: Studio Metallic / Solid Parts (Collar, Bell, Fish Name Tag, Nose, Mouth, Whiskers) ---
         let solid = &pipeline.solid;
         gl.use_program(Some(solid.program));
         gl.uniform_matrix_4_f32_slice(solid.u_proj.as_ref(), false, &frame.proj);
         gl.uniform_1_f32(solid.u_opacity.as_ref(), frame.opacity);
 
         gl.bind_vertex_array(Some(pipeline.static_vao));
-        if frame.show_desk {
-            draw_solid_part(
-                gl,
-                solid,
-                frame.view,
-                frame.desk_model,
-                frame.desk_mat,
-                1.0,
-                pipeline.static_mesh.desk_slab,
-            );
-        }
-
         if frame.show_collar {
             draw_solid_part(
                 gl,
@@ -1436,10 +1641,22 @@ fn draw_3d_scene_into_fbo(
         );
         gl.bind_vertex_array(Some(pipeline.static_vao));
 
-        // Semi-transparent dainty cheek whiskers (premultiplied alpha blend)
+        // Semi-transparent contact shadows, trackpad touch glow, cafe steam wisps & dainty cheek whiskers
         gl.depth_mask(false);
         gl.enable(glow::BLEND);
         gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+        if pipeline.props_scratch.alpha_range.index_count > 0 {
+            let prop = &pipeline.prop;
+            gl.use_program(Some(prop.program));
+            gl.uniform_matrix_4_f32_slice(prop.u_view.as_ref(), false, &frame.view);
+            gl.uniform_matrix_4_f32_slice(prop.u_proj.as_ref(), false, &frame.proj);
+            gl.uniform_matrix_3_f32_slice(prop.u_normal_mat.as_ref(), false, &view_nrm);
+            gl.uniform_1_f32(prop.u_opacity.as_ref(), frame.opacity);
+            gl.bind_vertex_array(Some(pipeline.props_vao));
+            draw_mesh_range(gl, pipeline.props_scratch.alpha_range);
+            gl.use_program(Some(solid.program));
+            gl.bind_vertex_array(Some(pipeline.static_vao));
+        }
         let whisker_mat = StudioMaterial3d {
             base_rgb: bs.whisker_rgb,
             rim_rgb: [1.0, 1.0, 1.0],
@@ -1759,8 +1976,10 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
     let gl = &pipeline.gl;
     // SAFETY: `pipeline` handles were created on `gl` and are deleted once on teardown.
     unsafe {
-        gl.delete_texture(pipeline.overlay_tex);
         gl.delete_vertex_array(pipeline.overlay_vao);
+        gl.delete_buffer(pipeline.props_ibo);
+        gl.delete_buffer(pipeline.props_vbo);
+        gl.delete_vertex_array(pipeline.props_vao);
         gl.delete_buffer(pipeline.dynamic_ibo);
         gl.delete_buffer(pipeline.dynamic_vbo);
         gl.delete_vertex_array(pipeline.dynamic_vao);
@@ -1771,6 +1990,7 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
         gl.delete_buffer(pipeline.static_vbo);
         gl.delete_vertex_array(pipeline.static_vao);
         gl.delete_program(pipeline.overlay_program);
+        gl.delete_program(pipeline.prop.program);
         gl.delete_program(pipeline.solid.program);
         gl.delete_program(pipeline.eye.program);
         gl.delete_program(pipeline.fur.program);
@@ -1780,9 +2000,22 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::MainPetScene;
+    use crate::egl3d::dlopen::{
+        EGLBoolean, EGLenum, EGL_HEIGHT, EGL_PBUFFER_BIT, EGL_PLATFORM_WAYLAND_KHR, EGL_WIDTH,
+    };
+    use crate::hit_mask::{compute_analytic_hit_mask, DEFAULT_HIT_ALPHA_THRESHOLD};
+    use crate::renderer::{GuestPetScene, InlineChatCompose, MainPetScene};
+    use crate::skia2d::TinySkia2dRenderer;
+    use core::cell::RefCell;
+    use core::ffi::CStr;
+    use std::sync::Mutex;
+
+    /// Mesa's `EGL_PLATFORM_SURFACELESS_MESA` returns a process-global singleton `EGLDisplay`;
+    /// serialize tests that call `eglInitialize` / `eglTerminate` on that display.
+    static MESA_EGL_TEST_LOCK: Mutex<()> = Mutex::new(());
     use kurocat_core::{
-        all_breeds, ClickTarget, CollarColor, NameTagMaterial, PawSide, PetExpression, PetState,
+        all_breeds, ClickTarget, CollarColor, CompanionProp, GuestPetState, KeyboardOrientation,
+        NameTagMaterial, PawSide, PetExpression, PetState, TailKeyMode,
     };
 
     const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
@@ -1796,6 +2029,8 @@ mod tests {
             ("EYE_FRAG", EYE_FRAG_SRC),
             ("SOLID_VERT", SOLID_VERT_SRC),
             ("SOLID_FRAG", SOLID_FRAG_SRC),
+            ("PROP_VERT", PROP_VERT_SRC),
+            ("PROP_FRAG", PROP_FRAG_SRC),
             ("OVERLAY_VERT", OVERLAY_VERT_SRC),
             ("OVERLAY_FRAG", OVERLAY_FRAG_SRC),
         ] {
@@ -1874,12 +2109,23 @@ mod tests {
         ph: i32,
         scene: &RenderScene,
     ) -> (Vec<u8>, i32) {
+        render_offscreen_with_overlay_rgba8(pipeline, pw, ph, scene, None)
+    }
+
+    fn render_offscreen_with_overlay_rgba8(
+        pipeline: &mut GlPipelineState,
+        pw: i32,
+        ph: i32,
+        scene: &RenderScene,
+        overlay_rgba: Option<&[u8]>,
+    ) -> (Vec<u8>, i32) {
         let msaa = create_msaa_target(&pipeline.gl, pw, ph).expect("create MSAA offscreen FBO");
         let samples = msaa.samples;
         let aspect = (pw as f32) / (ph as f32);
 
         draw_3d_scene_into_fbo(pipeline, Some(msaa.fbo), pw, ph, aspect, scene);
 
+        let mut overlay_slot: Option<SurfaceOverlayTex> = None;
         let mut pixels = vec![0_u8; (pw as usize) * (ph as usize) * 4];
         unsafe {
             let gl = &pipeline.gl;
@@ -1914,6 +2160,13 @@ mod tests {
                 glow::NEAREST,
             );
 
+            if let Some(rgba) = overlay_rgba {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve_fbo));
+                gl.viewport(0, 0, pw, ph);
+                composite_overlay_quad(pipeline, &mut overlay_slot, pw, ph, rgba);
+                gl.use_program(None);
+            }
+
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(resolve_fbo));
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
             gl.read_pixels(
@@ -1926,6 +2179,9 @@ mod tests {
                 glow::PixelPackData::Slice(Some(&mut pixels)),
             );
 
+            if let Some(ov) = overlay_slot.take() {
+                gl.delete_texture(ov.tex);
+            }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.delete_renderbuffer(resolve_rbo);
             gl.delete_framebuffer(resolve_fbo);
@@ -1934,16 +2190,48 @@ mod tests {
         (pixels, samples)
     }
 
+    /// Fetch `[R, G, B, A]` at top-down Wayland screen pixel `(screen_x, screen_y)` from
+    /// bottom-up `glReadPixels` buffer `pixels`.
+    fn top_down_pixel_at(pixels: &[u8], pw: i32, ph: i32, screen_x: i32, screen_y: i32) -> [u8; 4] {
+        let gl_y = (ph - 1 - screen_y).clamp(0, ph - 1) as usize;
+        let gx = screen_x.clamp(0, pw - 1) as usize;
+        let idx = (gl_y * (pw as usize) + gx) * 4;
+        [
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ]
+    }
+
+    fn assert_transparent_corners_and_premultiplied_gles(pixels: &[u8], pw: i32, ph: i32) {
+        for (cx, cy) in [(0, 0), (pw - 1, 0), (0, ph - 1), (pw - 1, ph - 1)] {
+            assert_eq!(
+                top_down_pixel_at(pixels, pw, ph, cx, cy),
+                [0, 0, 0, 0],
+                "corner ({cx}, {cy}) at {pw}x{ph} must be 100% transparent"
+            );
+        }
+        for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
+            assert!(
+                r <= a.saturating_add(1) && g <= a.saturating_add(1) && b <= a.saturating_add(1),
+                "premultiplied RGBA8 violated at {pw}x{ph}: [{r}, {g}, {b}, {a}]"
+            );
+        }
+    }
+
     #[test]
     fn host_mesa_gles3_compiles_all_shaders_and_renders_4x_msaa_transparent_8_breeds_across_fractional_scales(
     ) {
+        let _guard = MESA_EGL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((libs, dpy, ctx)) = try_open_surfaceless_gles3() else {
             // Headless container without Mesa/EGL installed; pure-Rust geometry tests still run!
             return;
         };
 
-        let mut pipeline = init_gl_pipeline_from_libs(&libs)
-            .expect("all GLES 3.00 ES fur/eye/solid/overlay shaders must compile & link cleanly");
+        let mut pipeline = init_gl_pipeline_from_libs(&libs).expect(
+            "all GLES 3.00 ES fur/eye/solid/prop/overlay shaders must compile & link cleanly",
+        );
 
         // 1. Verify transparent corners, premultiplied RGBA8 invariant, and smooth 4x MSAA edges
         //    across 1.0x (315x330), 2.0x (630x660), and Niri 2.6667x (840x880)!
@@ -1959,34 +2247,11 @@ mod tests {
         for (pw, ph) in [(315, 330), (630, 660), (840, 880)] {
             let (pixels, samples) = render_offscreen_rgba8(&mut pipeline, pw, ph, &calico_scene);
             assert!(samples >= 1);
-
-            let px_at = |x: i32, y: i32| -> [u8; 4] {
-                let idx = ((y as usize) * (pw as usize) + (x as usize)) * 4;
-                [
-                    pixels[idx],
-                    pixels[idx + 1],
-                    pixels[idx + 2],
-                    pixels[idx + 3],
-                ]
-            };
-            for (cx, cy) in [(0, 0), (pw - 1, 0), (0, ph - 1), (pw - 1, ph - 1)] {
-                assert_eq!(
-                    px_at(cx, cy),
-                    [0, 0, 0, 0],
-                    "corner ({cx}, {cy}) at {pw}x{ph} must be 100% transparent"
-                );
-            }
+            assert_transparent_corners_and_premultiplied_gles(&pixels, pw, ph);
 
             let mut visible_count = 0_usize;
             let mut aa_edge_count = 0_usize;
-            for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
-                // Allow ±1 ULP 8-bit MSAA rounding slack on premultiplied RGBA8 resolve
-                assert!(
-                    r <= a.saturating_add(1)
-                        && g <= a.saturating_add(1)
-                        && b <= a.saturating_add(1),
-                    "premultiplied RGBA8 violated at {pw}x{ph}: [{r}, {g}, {b}, {a}]"
-                );
+            for &[_, _, _, a] in pixels.as_chunks::<4>().0 {
                 if a >= 24 {
                     visible_count += 1;
                 }
@@ -2038,7 +2303,18 @@ mod tests {
             render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(tap_pet));
         assert_ne!(
             rest_px, tap_px,
-            "3D BongoCat paw tap must visibly move arm/paw"
+            "3D BongoCat paw tap must visibly move arm/paw & depress keycap"
+        );
+
+        let mut tail_pet = base_pet.clone();
+        tail_pet.tail_key_mode = TailKeyMode::Edge;
+        tail_pet.on_key_down("Enter", None);
+        tail_pet.tick(0.06);
+        let (tail_px, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(tail_pet));
+        assert_ne!(
+            rest_px, tail_px,
+            "3D 3rd-hand tail-key strike must visibly reach 3D Enter keycap & glow"
         );
 
         let mut boop_pet = base_pet.clone();
@@ -2127,5 +2403,763 @@ mod tests {
             let _ = (libs.egl_destroy_context)(dpy, ctx);
             let _ = (libs.egl_terminate)(dpy);
         }
+    }
+
+    #[test]
+    fn host_mesa_gles3_renders_3d_peripherals_orientations_pure_mode_6_guest_props_and_overlay_quads(
+    ) {
+        let _guard = MESA_EGL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((libs, dpy, ctx)) = try_open_surfaceless_gles3() else {
+            return;
+        };
+
+        let mut pipeline = init_gl_pipeline_from_libs(&libs)
+            .expect("GLES 3.00 ES pipeline with 3D props & overlay quad must initialize");
+        let mut overlay_2d = TinySkia2dRenderer::new();
+
+        // 1. Main 3D desk peripherals: "cat" vs "viewer" orientation, dark vs white keyboard,
+        //    Magic Trackpad vs wireless mouse, and `pure` mode lower-desk transparency!
+        let mut pet = PetState::new("tuxedo");
+        pet.on_key_down("KeyW", Some(PawSide::Left));
+        pet.on_mouse_click();
+        pet.tick(0.03);
+
+        let scene_cat_mouse = RenderScene::Main(
+            MainPetScene::new(pet.clone())
+                .with_keyboard_orientation(KeyboardOrientation::Cat)
+                .with_trackpad_enabled(false)
+                .with_white_keyboard(false),
+        );
+        let scene_viewer_mouse = RenderScene::Main(
+            MainPetScene::new(pet.clone())
+                .with_keyboard_orientation(KeyboardOrientation::Viewer)
+                .with_trackpad_enabled(false)
+                .with_white_keyboard(false),
+        );
+        let scene_cat_white_trackpad = RenderScene::Main(
+            MainPetScene::new(pet.clone())
+                .with_keyboard_orientation(KeyboardOrientation::Cat)
+                .with_trackpad_enabled(true)
+                .with_white_keyboard(true),
+        );
+        let scene_pure = RenderScene::Main(
+            MainPetScene::new(PetState::new("tuxedo")).with_desk_peripherals_hidden(true),
+        );
+
+        let (px_cat_mouse, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &scene_cat_mouse);
+        let (px_viewer_mouse, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &scene_viewer_mouse);
+        let (px_cat_white_tp, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &scene_cat_white_trackpad);
+        let (px_pure, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &scene_pure);
+
+        for px in [&px_cat_mouse, &px_viewer_mouse, &px_cat_white_tp, &px_pure] {
+            assert_transparent_corners_and_premultiplied_gles(px, 315, 330);
+        }
+        assert_ne!(
+            px_cat_mouse, px_viewer_mouse,
+            "3D cat-facing vs viewer-facing 65% keyboard must render distinct rotated layout & legends"
+        );
+        assert_ne!(
+            px_cat_mouse, px_cat_white_tp,
+            "3D white keyboard + tapered Magic Trackpad must differ from dark keyboard + wireless mouse"
+        );
+
+        // Desk keyboard region (x: 164, y: 248) and peripheral region (x: 52, y: 248) must be opaque
+        // when desk peripherals are shown, and 100% transparent in `pure` mode (`y: 250..274`)!
+        assert!(
+            top_down_pixel_at(&px_cat_mouse, 315, 330, 164, 248)[3] >= DEFAULT_HIT_ALPHA_THRESHOLD,
+            "expected visible 3D 65% keyboard pixels at logical (164, 248)"
+        );
+        assert!(
+            top_down_pixel_at(&px_cat_white_tp, 315, 330, 52, 248)[3]
+                >= DEFAULT_HIT_ALPHA_THRESHOLD,
+            "expected visible 3D tapered Magic Trackpad pixels at logical (52, 248)"
+        );
+        for y in 252..276 {
+            for x in 24..246 {
+                assert_eq!(
+                    top_down_pixel_at(&px_pure, 315, 330, x, y),
+                    [0, 0, 0, 0],
+                    "expected `pure` mode lower desk pixel ({x}, {y}) to be 100% transparent"
+                );
+            }
+        }
+
+        // Detached empty space below the keyboard (164, 296) stays transparent click-through!
+        assert_eq!(
+            top_down_pixel_at(&px_cat_mouse, 315, 330, 164, 296),
+            [0, 0, 0, 0],
+            "region below 3D keyboard (164, 296) must stay transparent click-through"
+        );
+
+        // Analytic Hit-Mask covers visible 3D desk + cat silhouette cleanly (>= 95% recall)
+        let desk_mask = compute_analytic_hit_mask(&scene_cat_mouse, 315, 330);
+        let mut visible_3d = 0_usize;
+        let mut covered_3d = 0_usize;
+        for y in 0..330 {
+            for x in 0..315 {
+                if top_down_pixel_at(&px_cat_mouse, 315, 330, x, y)[3]
+                    >= DEFAULT_HIT_ALPHA_THRESHOLD
+                {
+                    visible_3d += 1;
+                    if desk_mask.iter().any(|r| r.contains(x, y)) {
+                        covered_3d += 1;
+                    }
+                }
+            }
+        }
+        let recall_3d = (covered_3d as f64) / (visible_3d.max(1) as f64);
+        assert!(
+            recall_3d >= 0.95,
+            "expected CPU Analytic Hit-Mask to cover >= 95% of 3D cat + keyboard + mouse pixels, got {recall_3d:.4} ({covered_3d}/{visible_3d})"
+        );
+
+        // 2. Main 3D + fcitx5 Inline Chat Overlay Quad compositing
+        let chat_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll")).with_inline_chat(
+                InlineChatCompose::new("今晚一起敲代码", "今晚".len())
+                    .with_preedit("yi'qi", Some(2)),
+            ),
+        );
+        let chat_overlay = overlay_2d
+            .render_scene_overlays_borrowed(&chat_scene, 315, 330, 315, 330)
+            .expect("inline chat must produce premultiplied Overlay Quad surface");
+        let (px_no_chat, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &chat_scene);
+        let (px_with_chat, _) = render_offscreen_with_overlay_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &chat_scene,
+            Some(chat_overlay),
+        );
+        assert_transparent_corners_and_premultiplied_gles(&px_with_chat, 315, 330);
+        assert_ne!(
+            px_no_chat, px_with_chat,
+            "fcitx5 inline chat Overlay Quad must visibly composite onto 3D Main surface"
+        );
+
+        // 3. Visit Guest 3D rendering across ALL 6 CompanionProps + Guest Typing Feedback Overlay Quad!
+        let all_props = [
+            CompanionProp::Pure,
+            CompanionProp::Cushion,
+            CompanionProp::Keyboard,
+            CompanionProp::Book,
+            CompanionProp::Cafe,
+            CompanionProp::Scratcher,
+        ];
+        let mut prop_frames: Vec<(CompanionProp, Vec<u8>)> = Vec::with_capacity(6);
+        for prop in all_props {
+            let mut guest = GuestPetState::new("KC-7K9M3P2", "糯米团子", "calico", true);
+            guest.set_prop(prop);
+            let g_scene = RenderScene::guest(guest);
+            let (px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &g_scene);
+            assert_transparent_corners_and_premultiplied_gles(&px, 315, 330);
+            for (prev_prop, prev_px) in &prop_frames {
+                assert_ne!(
+                    &px, prev_px,
+                    "3D guest prop `{prop:?}` must render distinct 3D geometry from `{prev_prop:?}`"
+                );
+            }
+            prop_frames.push((prop, px));
+        }
+
+        // Verify Guest `CompanionProp::Keyboard` live key pulse animates 3D keycaps & paws AND
+        // composites Guest Typing Feedback badge + nickname pill + chat bubble via Overlay Quad!
+        let mut guest_idle = GuestPetState::new("KC-7K9M3P2", "糯米团子", "siamese", true);
+        guest_idle.set_prop(CompanionProp::Keyboard);
+        let mut guest_typing = guest_idle.clone();
+        guest_typing.on_remote_key_pulse();
+        guest_typing.show_default_chat_bubble("喵～来串门陪你写 Rust！");
+
+        let idle_guest_scene = RenderScene::guest(guest_idle);
+        let typing_guest_scene = RenderScene::guest(guest_typing);
+
+        let (px_guest_3d_idle, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &idle_guest_scene);
+        let (px_guest_3d_typing, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &typing_guest_scene);
+        assert_ne!(
+            px_guest_3d_idle, px_guest_3d_typing,
+            "remote key pulse on 3D Guest CompanionProp::Keyboard must visibly animate 3D keycap glow & paw strike"
+        );
+
+        let guest_overlay = overlay_2d
+            .render_scene_overlays_borrowed(&typing_guest_scene, 315, 330, 315, 330)
+            .expect("guest nickname + typing badge + chat bubble must emit Overlay Quad");
+        let (px_guest_composited, _) = render_offscreen_with_overlay_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &typing_guest_scene,
+            Some(guest_overlay),
+        );
+        assert_transparent_corners_and_premultiplied_gles(&px_guest_composited, 315, 330);
+
+        let badge_rect = GuestPetScene::typing_badge_logical_rect(315, 330);
+        let mut badge_diff = 0_usize;
+        for y in badge_rect.y..badge_rect.bottom() {
+            for x in badge_rect.x..badge_rect.right() {
+                if top_down_pixel_at(&px_guest_composited, 315, 330, x, y)
+                    != top_down_pixel_at(&px_guest_3d_typing, 315, 330, x, y)
+                {
+                    badge_diff += 1;
+                }
+            }
+        }
+        assert!(
+            badge_diff > 50,
+            "expected Guest Typing Feedback badge Overlay Quad to visibly render inside {badge_rect:?}, got {badge_diff} changed pixels"
+        );
+
+        destroy_gl_pipeline(pipeline);
+        unsafe {
+            let _ = (libs.egl_make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            let _ = (libs.egl_destroy_context)(dpy, ctx);
+            let _ = (libs.egl_terminate)(dpy);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Surface (`Main` + `VisitGuest`) Shared-Context Lifecycle Test
+    // -------------------------------------------------------------------------
+
+    struct FakeWlEglWindow {
+        wl_surface: usize,
+        width: c_int,
+        height: c_int,
+    }
+
+    struct PbufferMultiSurfaceHarness {
+        real: DynamicEglLibs,
+        context_creates: usize,
+        live_contexts: usize,
+        window_creates: usize,
+        live_windows: usize,
+        window_resizes: Vec<(usize, c_int, c_int)>,
+        surface_creates: usize,
+        live_surfaces: usize,
+        swap_count: usize,
+    }
+
+    thread_local! {
+        static PBUFFER_HARNESS: RefCell<Option<PbufferMultiSurfaceHarness>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "C" fn shim_egl_get_error() -> EGLint {
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            (h.real.egl_get_error)()
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_get_platform_display(
+        _platform: EGLenum,
+        _native_display: *mut c_void,
+        _attrib_list: *const isize,
+    ) -> EGLDisplay {
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            if let Some(get_plat) = h.real.egl_get_platform_display {
+                let dpy = get_plat(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+                if dpy != EGL_NO_DISPLAY {
+                    return dpy;
+                }
+            }
+            if let Some(get_plat_ext) = h.real.egl_get_platform_display_ext {
+                let dpy = get_plat_ext(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+                if dpy != EGL_NO_DISPLAY {
+                    return dpy;
+                }
+            }
+            (h.real.egl_get_display)(core::ptr::null_mut())
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_get_display(_display_id: *mut c_void) -> EGLDisplay {
+        shim_egl_get_platform_display(
+            EGL_PLATFORM_WAYLAND_KHR,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        )
+    }
+
+    unsafe extern "C" fn shim_egl_initialize(
+        dpy: EGLDisplay,
+        major: *mut EGLint,
+        minor: *mut EGLint,
+    ) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            (h.real.egl_initialize)(dpy, major, minor)
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_terminate(dpy: EGLDisplay) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            (h.real.egl_terminate)(dpy)
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_bind_api(api: EGLenum) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            (h.real.egl_bind_api)(api)
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_choose_config(
+        dpy: EGLDisplay,
+        attrib_list: *const EGLint,
+        configs: *mut EGLConfig,
+        config_size: EGLint,
+        num_config: *mut EGLint,
+    ) -> EGLBoolean {
+        // Rewrite `EGL_SURFACE_TYPE, EGL_WINDOW_BIT` -> `EGL_PBUFFER_BIT` for headless Mesa surfaceless display.
+        let mut patched: Vec<EGLint> = Vec::with_capacity(16);
+        let mut p = attrib_list;
+        while !p.is_null() {
+            let k = *p;
+            if k == EGL_NONE {
+                patched.push(EGL_NONE);
+                break;
+            }
+            let v = *p.add(1);
+            patched.push(k);
+            if k == EGL_SURFACE_TYPE && v == EGL_WINDOW_BIT {
+                patched.push(EGL_PBUFFER_BIT);
+            } else {
+                patched.push(v);
+            }
+            p = p.add(2);
+        }
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            (h.real.egl_choose_config)(dpy, patched.as_ptr(), configs, config_size, num_config)
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_create_context(
+        dpy: EGLDisplay,
+        config: EGLConfig,
+        share_ctx: EGLContext,
+        attrib_list: *const EGLint,
+    ) -> EGLContext {
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            let ctx = (h.real.egl_create_context)(dpy, config, share_ctx, attrib_list);
+            if ctx != EGL_NO_CONTEXT {
+                h.context_creates += 1;
+                h.live_contexts += 1;
+            }
+            ctx
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_destroy_context(dpy: EGLDisplay, ctx: EGLContext) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            let ok = (h.real.egl_destroy_context)(dpy, ctx);
+            if ok != EGL_FALSE {
+                h.live_contexts = h.live_contexts.saturating_sub(1);
+            }
+            ok
+        })
+    }
+
+    unsafe extern "C" fn shim_wl_egl_window_create(
+        wl_surface: *mut c_void,
+        width: c_int,
+        height: c_int,
+    ) -> *mut c_void {
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            h.window_creates += 1;
+            h.live_windows += 1;
+        });
+        let boxed = Box::new(FakeWlEglWindow {
+            wl_surface: wl_surface as usize,
+            width,
+            height,
+        });
+        Box::into_raw(boxed).cast::<c_void>()
+    }
+
+    unsafe extern "C" fn shim_wl_egl_window_resize(
+        window: *mut c_void,
+        width: c_int,
+        height: c_int,
+        _dx: c_int,
+        _dy: c_int,
+    ) {
+        let win = &mut *window.cast::<FakeWlEglWindow>();
+        win.width = width;
+        win.height = height;
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            h.window_resizes.push((win.wl_surface, width, height));
+        });
+    }
+
+    unsafe extern "C" fn shim_wl_egl_window_destroy(window: *mut c_void) {
+        if !window.is_null() {
+            let _ = Box::from_raw(window.cast::<FakeWlEglWindow>());
+            PBUFFER_HARNESS.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let h = borrow.as_mut().expect("harness active");
+                h.live_windows = h.live_windows.saturating_sub(1);
+            });
+        }
+    }
+
+    unsafe extern "C" fn shim_egl_create_window_surface(
+        dpy: EGLDisplay,
+        config: EGLConfig,
+        win: *mut c_void,
+        _attrib_list: *const EGLint,
+    ) -> EGLSurface {
+        let fake_win = &*win.cast::<FakeWlEglWindow>();
+        let attribs = [
+            EGL_WIDTH,
+            fake_win.width,
+            EGL_HEIGHT,
+            fake_win.height,
+            EGL_NONE,
+        ];
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            let create_pbuf = h
+                .real
+                .egl_create_pbuffer_surface
+                .expect("eglCreatePbufferSurface available");
+            let surf = create_pbuf(dpy, config, attribs.as_ptr());
+            if surf != EGL_NO_SURFACE {
+                h.surface_creates += 1;
+                h.live_surfaces += 1;
+            }
+            surf
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_destroy_surface(
+        dpy: EGLDisplay,
+        surface: EGLSurface,
+    ) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            let ok = (h.real.egl_destroy_surface)(dpy, surface);
+            if ok != EGL_FALSE {
+                h.live_surfaces = h.live_surfaces.saturating_sub(1);
+            }
+            ok
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_make_current(
+        dpy: EGLDisplay,
+        draw: EGLSurface,
+        read: EGLSurface,
+        ctx: EGLContext,
+    ) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            (h.real.egl_make_current)(dpy, draw, read, ctx)
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_swap_buffers(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean {
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.as_mut().expect("harness active");
+            let _ = (h.real.egl_swap_buffers)(dpy, surface);
+            h.swap_count += 1;
+            1
+        })
+    }
+
+    unsafe extern "C" fn shim_egl_swap_interval(_dpy: EGLDisplay, _interval: EGLint) -> EGLBoolean {
+        1
+    }
+
+    unsafe extern "C" fn shim_egl_get_proc_address(procname: *const i8) -> *const c_void {
+        if procname.is_null() {
+            return core::ptr::null();
+        }
+        let c_name = CStr::from_ptr(procname);
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().expect("harness active");
+            h.real.get_gl_proc_address(c_name)
+        })
+    }
+
+    #[test]
+    fn multi_surface_shared_context_creates_resizes_and_detaches_visit_guest_without_disturbing_main(
+    ) {
+        let _guard = MESA_EGL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Probe whether host Mesa supports surfaceless Pbuffer RGBA8 OpenGL ES 3.0+ surfaces.
+        let Ok(real_libs) = DynamicEglLibs::open_system() else {
+            return;
+        };
+        if real_libs.egl_create_pbuffer_surface.is_none() {
+            return;
+        }
+        unsafe {
+            let mut probe_dpy = EGL_NO_DISPLAY;
+            if let Some(get_plat) = real_libs.egl_get_platform_display {
+                probe_dpy = get_plat(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                );
+            }
+            if probe_dpy == EGL_NO_DISPLAY {
+                return;
+            }
+            let mut maj = 0;
+            let mut min = 0;
+            if (real_libs.egl_initialize)(probe_dpy, &mut maj, &mut min) == EGL_FALSE {
+                return;
+            }
+            let _ = (real_libs.egl_bind_api)(EGL_OPENGL_ES_API);
+            let pbuf_ok = choose_rgba8_es3_config(&real_libs, probe_dpy, EGL_PBUFFER_BIT).is_ok();
+            let _ = (real_libs.egl_terminate)(probe_dpy);
+            if !pbuf_ok {
+                return;
+            }
+        }
+
+        PBUFFER_HARNESS.with(|cell| {
+            *cell.borrow_mut() = Some(PbufferMultiSurfaceHarness {
+                real: real_libs,
+                context_creates: 0,
+                live_contexts: 0,
+                window_creates: 0,
+                live_windows: 0,
+                window_resizes: Vec::new(),
+                surface_creates: 0,
+                live_surfaces: 0,
+                swap_count: 0,
+            });
+        });
+
+        let shim_libs = DynamicEglLibs {
+            egl_get_error: shim_egl_get_error,
+            egl_get_platform_display: Some(shim_egl_get_platform_display),
+            egl_get_platform_display_ext: None,
+            egl_get_display: shim_egl_get_display,
+            egl_initialize: shim_egl_initialize,
+            egl_terminate: shim_egl_terminate,
+            egl_bind_api: shim_egl_bind_api,
+            egl_choose_config: shim_egl_choose_config,
+            egl_create_context: shim_egl_create_context,
+            egl_destroy_context: shim_egl_destroy_context,
+            egl_create_window_surface: shim_egl_create_window_surface,
+            egl_destroy_surface: shim_egl_destroy_surface,
+            egl_make_current: shim_egl_make_current,
+            egl_swap_buffers: shim_egl_swap_buffers,
+            egl_swap_interval: shim_egl_swap_interval,
+            egl_get_proc_address: shim_egl_get_proc_address,
+            wl_egl_window_create: shim_wl_egl_window_create,
+            wl_egl_window_destroy: shim_wl_egl_window_destroy,
+            wl_egl_window_resize: shim_wl_egl_window_resize,
+            egl_create_pbuffer_surface: None,
+            _wl_egl_lib: None,
+            _egl_lib: None,
+        };
+
+        let mut renderer = Egl3dRenderer::with_injected_libs(shim_libs);
+        let mut overlay_2d = TinySkia2dRenderer::new();
+
+        let fake_wl_display = 0x1000_usize as *mut c_void;
+        let fake_main_wl_surface = 0x2001_usize as *mut c_void;
+        let fake_guest_wl_surface = 0x2002_usize as *mut c_void;
+        let main_id = PresentSurfaceId(1);
+        let guest_id = PresentSurfaceId(2);
+
+        let main_geom_1x = PresentGeometry::from_physical(main_id, 315, 330, 1.0);
+        let guest_geom_1x = PresentGeometry::from_physical(guest_id, 315, 330, 1.0);
+        let guest_geom_2x = PresentGeometry::from_physical(guest_id, 630, 660, 2.0);
+
+        let main_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_keyboard_orientation(KeyboardOrientation::Cat)
+                .with_trackpad_enabled(true)
+                .with_inline_chat(InlineChatCompose::new("欢迎来串门", 0)),
+        );
+        let mut guest_state = GuestPetState::new("KC-8M4P2Q9", "三花访客", "calico", true);
+        guest_state.set_prop(CompanionProp::Keyboard);
+        guest_state.on_remote_key_pulse();
+        let guest_scene = RenderScene::guest(guest_state);
+
+        // 1. Present Main surface (315x330)
+        let main_ov = overlay_2d.render_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
+        renderer
+            .present_on_wayland(
+                WaylandEglHandles {
+                    surface_id: main_id,
+                    wl_display: fake_wl_display,
+                    wl_surface: fake_main_wl_surface,
+                },
+                main_geom_1x,
+                &main_scene,
+                main_ov,
+            )
+            .expect("Main 3D EGL surface present");
+
+        assert!(renderer.has_surface(main_id));
+        assert!(!renderer.has_surface(guest_id));
+        assert!(renderer.surface_msaa_samples(main_id).unwrap_or(0) >= 1);
+
+        // 2. Attach & present VisitGuest surface (315x330) sharing the SAME EglSharedContext!
+        let guest_ov_1x =
+            overlay_2d.render_scene_overlays_borrowed(&guest_scene, 315, 330, 315, 330);
+        renderer
+            .present_on_wayland(
+                WaylandEglHandles {
+                    surface_id: guest_id,
+                    wl_display: fake_wl_display,
+                    wl_surface: fake_guest_wl_surface,
+                },
+                guest_geom_1x,
+                &guest_scene,
+                guest_ov_1x,
+            )
+            .expect("VisitGuest 3D EGL surface present");
+
+        assert!(renderer.has_surface(main_id));
+        assert!(renderer.has_surface(guest_id));
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().unwrap();
+            assert_eq!(
+                h.context_creates, 1,
+                "Main and VisitGuest MUST share a single EglSharedContext"
+            );
+            assert_eq!(h.live_contexts, 1);
+            assert_eq!(h.live_windows, 2);
+            assert_eq!(h.live_surfaces, 2);
+            assert_eq!(h.swap_count, 2);
+        });
+
+        // 3. Resize VisitGuest independently to 630x660 (2.0x HiDPI) while Main stays 315x330!
+        let guest_ov_2x =
+            overlay_2d.render_scene_overlays_borrowed(&guest_scene, 630, 660, 315, 330);
+        renderer
+            .present_on_wayland(
+                WaylandEglHandles {
+                    surface_id: guest_id,
+                    wl_display: fake_wl_display,
+                    wl_surface: fake_guest_wl_surface,
+                },
+                guest_geom_2x,
+                &guest_scene,
+                guest_ov_2x,
+            )
+            .expect("VisitGuest 2.0x resize present");
+
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().unwrap();
+            assert_eq!(
+                h.window_resizes,
+                vec![(fake_guest_wl_surface as usize, 630, 660)],
+                "only VisitGuest's wl_egl_window should resize"
+            );
+        });
+
+        // Switch back to Main and present while VisitGuest is still live, then release VisitGuest!
+        let main_ov = overlay_2d.render_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
+        renderer
+            .present_on_wayland(
+                WaylandEglHandles {
+                    surface_id: main_id,
+                    wl_display: fake_wl_display,
+                    wl_surface: fake_main_wl_surface,
+                },
+                main_geom_1x,
+                &main_scene,
+                main_ov,
+            )
+            .expect("Main present while VisitGuest is active");
+
+        // 4. Detach / hide VisitGuest: `release_surface(guest_id)` MUST tear down ONLY VisitGuest's
+        //    MSAA FBO, cached overlay texture, EGLSurface, and wl_egl_window without disturbing Main!
+        renderer.release_surface(guest_id);
+        assert!(
+            renderer.has_surface(main_id),
+            "Main surface must stay mapped after VisitGuest detaches"
+        );
+        assert!(
+            !renderer.has_surface(guest_id),
+            "VisitGuest surface must be removed after release_surface"
+        );
+
+        PBUFFER_HARNESS.with(|cell| {
+            let borrow = cell.borrow();
+            let h = borrow.as_ref().unwrap();
+            assert_eq!(
+                h.context_creates, 1,
+                "shared context must not be recreated when VisitGuest detaches"
+            );
+            assert_eq!(h.live_contexts, 1, "shared EGLContext must remain alive");
+            assert_eq!(
+                h.live_windows, 1,
+                "only VisitGuest wl_egl_window must be destroyed"
+            );
+            assert_eq!(
+                h.live_surfaces, 1,
+                "only VisitGuest EGLSurface must be destroyed"
+            );
+        });
+
+        // 5. Present Main again after VisitGuest detach — must succeed seamlessly on the undisturbed Main surface!
+        let main_ov = overlay_2d.render_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
+        renderer
+            .present_on_wayland(
+                WaylandEglHandles {
+                    surface_id: main_id,
+                    wl_display: fake_wl_display,
+                    wl_surface: fake_main_wl_surface,
+                },
+                main_geom_1x,
+                &main_scene,
+                main_ov,
+            )
+            .expect("Main must keep presenting cleanly after VisitGuest release");
+
+        // 6. Drop Egl3dRenderer and verify 100% deterministic resource teardown!
+        drop(renderer);
+        PBUFFER_HARNESS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let h = borrow.take().unwrap();
+            assert_eq!(h.context_creates, 1);
+            assert_eq!(h.live_contexts, 0);
+            assert_eq!(h.live_windows, 0);
+            assert_eq!(h.live_surfaces, 0);
+            assert_eq!(h.swap_count, 5);
+        });
     }
 }
