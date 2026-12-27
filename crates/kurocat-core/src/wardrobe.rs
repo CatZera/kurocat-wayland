@@ -4,13 +4,24 @@
 //! (ADR 0002, ADR 0010).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::profile::{atomic_write_bytes, ProfileError};
+
+/// Maximum permitted raw `.glb` binary payload size (12 MiB, ADR 0010).
+pub const MAX_GLB_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+
+/// Binary glTF 2.0 container magic header (`"glTF"`, `0x46546C67` little-endian).
+pub const GLB_MAGIC: [u8; 4] = *b"glTF";
+
+/// Canonical `data:` URL prefix used inside `wardrobe-accessories/<id>.json` sidecars.
+pub const GLB_DATA_URL_PREFIX: &str = "data:model/gltf-binary;base64,";
 
 /// Filename of the shared **Wardrobe Loadout** inside `~/.config/kuro-cat-pet/`.
 pub const WARDROBE_FILE_NAME: &str = "wardrobe.json";
@@ -668,8 +679,42 @@ impl WardrobeState {
         })
     }
 
-    /// Equip `item_id` (`Some("witch-hat")` etc.) or unequip (`None` / blank) on `slot`.
+    /// Look up an imported accessory entry matching either `entry.id` or `entry.accessory_id`.
+    pub fn imported_accessory_for_id(&self, id: &str) -> Option<&WardrobeImportedAccessory> {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.imported_accessories
+            .iter()
+            .find(|a| a.accessory_id == clean || a.id == clean)
+    }
+
+    /// Return all imported 3D `.glb` sidecar accessories (`mode == "glb_3d"`), optionally filtered by `slot`.
+    pub fn imported_glb_accessories(
+        &self,
+        slot_filter: Option<WardrobeSlot>,
+    ) -> Vec<&WardrobeImportedAccessory> {
+        self.imported_accessories
+            .iter()
+            .filter(|a| {
+                let is_3d = a.dimension.as_deref() != Some("2d");
+                let is_glb = a.community_mode.as_deref() == Some("glb_3d")
+                    || (a.has_community_spec && a.community_mode.is_none());
+                let slot_matches = match slot_filter {
+                    Some(slot) => WardrobeSlot::from_wire_str(&a.slot) == Some(slot),
+                    None => WardrobeSlot::from_wire_str(&a.slot).is_some(),
+                };
+                is_3d && is_glb && slot_matches
+            })
+            .collect()
+    }
+
+    /// Equip `item_id` (`Some("witch-hat")`, `Some("community:...")`, etc.) or unequip (`None` / blank) on `slot`.
     ///
+    /// When `item_id` matches an imported sidecar accessory (`has_community_spec: true`), populates
+    /// `active_accessories.community_slot_meta[slot]` and clears the direct built-in slot string to match
+    /// official KuroCat `wardrobe.json` sidecar references.
     /// Switching to a different item or unequipping resets custom color overrides for `slot`
     /// so each accessory starts with its authentic palette; unequipping also clears slot transform.
     /// Returns `true` when the loadout changed.
@@ -679,6 +724,77 @@ impl WardrobeState {
             .filter(|s| !s.is_empty());
 
         let slot_key = slot.as_wire_str();
+        let matched_sidecar = clean_next.as_deref().and_then(|wanted| {
+            self.imported_accessories
+                .iter()
+                .find(|a| {
+                    a.has_community_spec
+                        && a.dimension.as_deref() != Some("2d")
+                        && (a.accessory_id == wanted || a.id == wanted)
+                        && (WardrobeSlot::from_wire_str(&a.slot) == Some(slot)
+                            || WardrobeSlot::from_wire_str(&a.slot).is_none())
+                })
+                .cloned()
+        });
+
+        if let Some(acc) = matched_sidecar {
+            let target_id = acc.accessory_id;
+            let already_same = self
+                .active_accessories
+                .community_slot_meta
+                .get(slot_key)
+                .is_some_and(|m| m.id == target_id)
+                && match slot {
+                    WardrobeSlot::HeadTop => self.active_accessories.head_top.is_none(),
+                    WardrobeSlot::Face => self.active_accessories.face.is_none(),
+                    WardrobeSlot::Neck => self.active_accessories.neck.is_none(),
+                };
+            if already_same {
+                return false;
+            }
+
+            match slot {
+                WardrobeSlot::HeadTop => {
+                    self.active_accessories.head_top = None;
+                    self.active_accessories.head_top_color = None;
+                    self.active_accessories.head_top_accent = None;
+                }
+                WardrobeSlot::Face => {
+                    self.active_accessories.face = None;
+                    self.active_accessories.face_color = None;
+                    self.active_accessories.face_accent = None;
+                }
+                WardrobeSlot::Neck => {
+                    self.active_accessories.neck = None;
+                    self.active_accessories.neck_color = None;
+                    self.active_accessories.neck_accent = None;
+                }
+            }
+
+            self.active_accessories.community_slot_meta.insert(
+                slot_key.to_string(),
+                CommunitySlotMeta {
+                    id: target_id,
+                    slot,
+                    name: acc.name,
+                    mode: acc.community_mode.unwrap_or_else(|| "glb_3d".to_string()),
+                    short_code: acc.short_code,
+                    extra: serde_json::Map::new(),
+                },
+            );
+            if let Some(tf) = acc.transform {
+                let clamped = tf.normalized();
+                if !clamped.is_default()
+                    && !self.active_accessories.transforms.contains_key(slot_key)
+                {
+                    self.active_accessories
+                        .transforms
+                        .insert(slot_key.to_string(), clamped);
+                }
+            }
+            return true;
+        }
+
         let current_direct = match slot {
             WardrobeSlot::HeadTop => self.active_accessories.head_top.as_deref(),
             WardrobeSlot::Face => self.active_accessories.face.as_deref(),
@@ -716,6 +832,39 @@ impl WardrobeState {
             self.active_accessories.transforms.remove(slot_key);
         }
         true
+    }
+
+    /// Remove imported accessory entries matching `item_id` (by `entry.id` or `entry.accessory_id`)
+    /// in memory and unequip any slot currently wearing them, returning the removed entries.
+    pub fn remove_imported_accessory_in_memory(
+        &mut self,
+        item_id: &str,
+    ) -> Vec<WardrobeImportedAccessory> {
+        let clean = item_id.trim();
+        if clean.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        self.imported_accessories.retain(|entry| {
+            if entry.id == clean || entry.accessory_id == clean {
+                removed.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        for item in &removed {
+            for slot in WardrobeSlot::ALL {
+                if self
+                    .equipped_slot(slot)
+                    .is_some_and(|eq| eq == item.accessory_id || eq == item.id)
+                {
+                    self.equip_slot(slot, None);
+                }
+            }
+        }
+        removed
     }
 
     /// Whether the 3D neon gaming headset is currently enabled.
@@ -1002,6 +1151,834 @@ pub fn save_wardrobe_state_to_path(path: &Path, state: &WardrobeState) -> Result
 /// never touching `settings.json`, `.client-uid`, or any mini-game files.
 pub fn save_wardrobe_state(profile_dir: &Path, state: &WardrobeState) -> Result<(), ProfileError> {
     save_wardrobe_state_to_path(&wardrobe_path_in(profile_dir), state)
+}
+
+/// Structured errors returned when validating, reading, importing, or removing
+/// `.glb` **Wardrobe Loadout** sidecar accessories (`wardrobe-accessories/<id>.json`).
+#[derive(Debug, Error)]
+pub enum WardrobeSidecarError {
+    #[error("invalid or empty accessory identifier: {0:?}")]
+    InvalidAccessoryId(String),
+    #[error("unsupported sidecar mode {mode:?} (expected \"glb_3d\")")]
+    UnsupportedMode { mode: String },
+    #[error("missing .glb base64 dataUrl payload in sidecar")]
+    MissingPayload,
+    #[error("invalid base64 .glb payload: {0}")]
+    InvalidBase64(String),
+    #[error(".glb payload size ({size} bytes) exceeds 12 MiB limit ({max} bytes)")]
+    PayloadTooLarge { size: usize, max: usize },
+    #[error("invalid .glb magic bytes (expected \"glTF\")")]
+    InvalidGlbMagic,
+    #[error("unsupported .glb binary version {0} (expected 2)")]
+    UnsupportedGlbVersion(u32),
+    #[error("malformed or truncated .glb container: {0}")]
+    MalformedGlbContainer(String),
+    #[error("only .glb binary 3D files are supported: {0}")]
+    UnsupportedFileExtension(PathBuf),
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("JSON error at {path}: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed saving wardrobe.json: {0}")]
+    Profile(#[from] ProfileError),
+}
+
+impl WardrobeSidecarError {
+    /// Human-readable bilingual diagnostic suitable for non-fatal **Panel Process** status notices.
+    pub fn user_notice(&self) -> String {
+        match self {
+            Self::UnsupportedFileExtension(path) => format!(
+                "导入失败：仅支持 .glb 二进制 3D 模型文件 ({}) · Only .glb binary 3D files are supported",
+                path.display()
+            ),
+            Self::PayloadTooLarge { size, .. } => format!(
+                "导入失败：.glb 模型体积 ({:.2} MiB) 超过 12 MiB 上限 · .glb exceeds 12 MiB limit",
+                (*size as f64) / (1024.0 * 1024.0)
+            ),
+            Self::InvalidGlbMagic => {
+                "导入失败：文件头缺少 glTF 二进制魔数，不是有效的 .glb 模型 · Invalid .glb magic header"
+                    .to_string()
+            }
+            Self::UnsupportedGlbVersion(ver) => format!(
+                "导入失败：仅支持 glTF 2.0 (.glb v2)，当前版本为 v{ver} · Unsupported .glb version v{ver}"
+            ),
+            Self::MalformedGlbContainer(detail) => format!(
+                "导入失败：.glb 文件结构损坏或被截断 ({detail}) · Malformed or truncated .glb binary"
+            ),
+            Self::Io { path, source } if source.kind() == ErrorKind::NotFound => format!(
+                "导入失败：找不到文件 {} · File not found",
+                path.display()
+            ),
+            Self::Io { path, source } => format!(
+                "导入失败：无法读取 {} ({source}) · Failed reading .glb file",
+                path.display()
+            ),
+            other => format!("导入失败：{other}"),
+        }
+    }
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode raw binary bytes as standard RFC 4648 Base64.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let out_len = bytes.len().div_ceil(3) * 4;
+    let mut out = Vec::with_capacity(out_len);
+    let (triples, rem) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in triples {
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize]);
+        out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize]);
+        out.push(BASE64_ALPHABET[((n >> 6) & 0x3F) as usize]);
+        out.push(BASE64_ALPHABET[(n & 0x3F) as usize]);
+    }
+    match *rem {
+        [b0] => {
+            let n = u32::from(b0) << 16;
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize]);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize]);
+            out.push(b'=');
+            out.push(b'=');
+        }
+        [b0, b1] => {
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize]);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize]);
+            out.push(BASE64_ALPHABET[((n >> 6) & 0x3F) as usize]);
+            out.push(b'=');
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("base64 alphabet is valid ASCII")
+}
+
+#[inline]
+const fn decode_base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strip an optional `data:<mime>;base64,` prefix, returning the Base64 body slice.
+fn strip_data_url_base64_prefix(raw: &str) -> Result<&str, WardrobeSidecarError> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let Some(comma_idx) = trimmed.find(',') else {
+            return Err(WardrobeSidecarError::InvalidBase64(
+                "malformed data: URL (missing comma)".to_string(),
+            ));
+        };
+        let header = &trimmed[..comma_idx];
+        if !header.to_ascii_lowercase().ends_with(";base64") {
+            return Err(WardrobeSidecarError::InvalidBase64(
+                "data: URL must use ;base64 encoding".to_string(),
+            ));
+        }
+        Ok(&trimmed[comma_idx + 1..])
+    } else {
+        Ok(trimmed)
+    }
+}
+
+/// Decode a raw Base64 string or `data:...;base64,<payload>` URL with a strict upper bound
+/// (`max_decoded_bytes`), failing before allocating past `max_decoded_bytes`.
+pub fn decode_base64_bounded(
+    raw_or_data_url: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, WardrobeSidecarError> {
+    let body = strip_data_url_base64_prefix(raw_or_data_url)?;
+    let approx_cap = (body.len() / 4 * 3).min(max_decoded_bytes.saturating_add(4));
+    let mut out = Vec::with_capacity(approx_cap);
+
+    let mut quart: [u8; 4] = [0; 4];
+    let mut q_len = 0_usize;
+    let mut pad_count = 0_usize;
+
+    for &b in body.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            if q_len < 2 {
+                return Err(WardrobeSidecarError::InvalidBase64(
+                    "unexpected '=' padding position".to_string(),
+                ));
+            }
+            pad_count += 1;
+            q_len += 1;
+            if q_len == 4 {
+                let n = (u32::from(quart[0]) << 18)
+                    | (u32::from(quart[1]) << 12)
+                    | (u32::from(quart[2]) << 6);
+                let add_len = if pad_count == 2 { 1 } else { 2 };
+                if out.len() + add_len > max_decoded_bytes {
+                    return Err(WardrobeSidecarError::PayloadTooLarge {
+                        size: out.len() + add_len,
+                        max: max_decoded_bytes,
+                    });
+                }
+                out.push(((n >> 16) & 0xFF) as u8);
+                if add_len == 2 {
+                    out.push(((n >> 8) & 0xFF) as u8);
+                }
+                q_len = 0;
+            }
+            continue;
+        }
+        if pad_count > 0 {
+            return Err(WardrobeSidecarError::InvalidBase64(
+                "trailing characters after '=' padding".to_string(),
+            ));
+        }
+        let Some(val) = decode_base64_sextet(b) else {
+            return Err(WardrobeSidecarError::InvalidBase64(format!(
+                "invalid base64 byte 0x{b:02x}"
+            )));
+        };
+        quart[q_len] = val;
+        q_len += 1;
+        if q_len == 4 {
+            if out.len() + 3 > max_decoded_bytes {
+                return Err(WardrobeSidecarError::PayloadTooLarge {
+                    size: out.len() + 3,
+                    max: max_decoded_bytes,
+                });
+            }
+            let n = (u32::from(quart[0]) << 18)
+                | (u32::from(quart[1]) << 12)
+                | (u32::from(quart[2]) << 6)
+                | u32::from(quart[3]);
+            out.push(((n >> 16) & 0xFF) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+            out.push((n & 0xFF) as u8);
+            q_len = 0;
+        }
+    }
+
+    match q_len {
+        0 => {}
+        2 if pad_count == 0 => {
+            if out.len() + 1 > max_decoded_bytes {
+                return Err(WardrobeSidecarError::PayloadTooLarge {
+                    size: out.len() + 1,
+                    max: max_decoded_bytes,
+                });
+            }
+            let n = (u32::from(quart[0]) << 18) | (u32::from(quart[1]) << 12);
+            out.push(((n >> 16) & 0xFF) as u8);
+        }
+        3 if pad_count == 0 => {
+            if out.len() + 2 > max_decoded_bytes {
+                return Err(WardrobeSidecarError::PayloadTooLarge {
+                    size: out.len() + 2,
+                    max: max_decoded_bytes,
+                });
+            }
+            let n = (u32::from(quart[0]) << 18)
+                | (u32::from(quart[1]) << 12)
+                | (u32::from(quart[2]) << 6);
+            out.push(((n >> 16) & 0xFF) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        _ => {
+            return Err(WardrobeSidecarError::InvalidBase64(
+                "truncated base64 quartet".to_string(),
+            ));
+        }
+    }
+
+    Ok(out)
+}
+
+/// Validate a binary glTF 2.0 (`.glb`) payload against the 12 MiB cap, `glTF` magic bytes,
+/// version `2`, chunk table bounds, and a valid top-level JSON chunk object.
+pub fn validate_glb_container_bytes(bytes: &[u8]) -> Result<(), WardrobeSidecarError> {
+    if bytes.len() > MAX_GLB_PAYLOAD_BYTES {
+        return Err(WardrobeSidecarError::PayloadTooLarge {
+            size: bytes.len(),
+            max: MAX_GLB_PAYLOAD_BYTES,
+        });
+    }
+    if bytes.len() < 12 || bytes[0..4] != GLB_MAGIC {
+        return Err(WardrobeSidecarError::InvalidGlbMagic);
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 {
+        return Err(WardrobeSidecarError::UnsupportedGlbVersion(version));
+    }
+    let declared_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if declared_len < 20 {
+        return Err(WardrobeSidecarError::MalformedGlbContainer(format!(
+            "declared byte length {declared_len} is smaller than minimum 20-byte GLB header+chunk"
+        )));
+    }
+    if declared_len > bytes.len() {
+        return Err(WardrobeSidecarError::MalformedGlbContainer(format!(
+            "declared byte length {declared_len} exceeds actual payload ({} bytes)",
+            bytes.len()
+        )));
+    }
+
+    let chunk0_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let chunk0_type = [bytes[16], bytes[17], bytes[18], bytes[19]];
+    if &chunk0_type != b"JSON" {
+        return Err(WardrobeSidecarError::MalformedGlbContainer(
+            "first GLB chunk must be JSON (0x4E4F534A)".to_string(),
+        ));
+    }
+    let Some(chunk0_end) = 20_usize.checked_add(chunk0_len) else {
+        return Err(WardrobeSidecarError::MalformedGlbContainer(
+            "JSON chunk length overflow".to_string(),
+        ));
+    };
+    if chunk0_len == 0 || chunk0_end > declared_len {
+        return Err(WardrobeSidecarError::MalformedGlbContainer(
+            "JSON chunk exceeds declared GLB length".to_string(),
+        ));
+    }
+
+    let json_doc: serde_json::Value =
+        serde_json::from_slice(&bytes[20..chunk0_end]).map_err(|err| {
+            WardrobeSidecarError::MalformedGlbContainer(format!("invalid GLB JSON chunk: {err}"))
+        })?;
+    if !json_doc.is_object() {
+        return Err(WardrobeSidecarError::MalformedGlbContainer(
+            "GLB JSON chunk root must be an object".to_string(),
+        ));
+    }
+
+    let mut offset = chunk0_end;
+    while offset < declared_len {
+        let Some(hdr_end) = offset.checked_add(8) else {
+            return Err(WardrobeSidecarError::MalformedGlbContainer(
+                "chunk header offset overflow".to_string(),
+            ));
+        };
+        if hdr_end > declared_len {
+            return Err(WardrobeSidecarError::MalformedGlbContainer(
+                "truncated GLB chunk header".to_string(),
+            ));
+        }
+        let c_len = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let Some(c_end) = hdr_end.checked_add(c_len) else {
+            return Err(WardrobeSidecarError::MalformedGlbContainer(
+                "chunk length overflow".to_string(),
+            ));
+        };
+        if c_end > declared_len {
+            return Err(WardrobeSidecarError::MalformedGlbContainer(
+                "truncated GLB binary chunk body".to_string(),
+            ));
+        }
+        offset = c_end;
+    }
+
+    Ok(())
+}
+
+/// Returns `true` when `path` ends with a case-insensitive `.glb` extension.
+pub fn has_glb_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+}
+
+fn percent_decode_utf8_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalize a user-entered local `.glb` file path (stripping matching quotes, decoding `file://`
+/// URIs from Wayland file managers, and expanding leading `~/` via `$HOME`).
+pub fn normalize_local_glb_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = s
+        .strip_prefix("file://localhost/")
+        .or_else(|| s.strip_prefix("FILE://localhost/"))
+    {
+        return percent_decode_utf8_lossy(&format!("/{rest}"));
+    }
+    if let Some(rest) = s
+        .strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("FILE:///"))
+    {
+        return percent_decode_utf8_lossy(&format!("/{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            let clean_home = home.trim().trim_end_matches('/');
+            if !clean_home.is_empty() {
+                return format!("{clean_home}/{rest}");
+            }
+        }
+    }
+    s.to_string()
+}
+
+/// Nested `glb` object inside official `wardrobe-accessories/<id>.json` (`AccessoryPackageSpec.glb`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeSidecarGlbSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_yaw: Option<f64>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Lossless representation of `<profile_dir>/wardrobe-accessories/<id>.json` (`mode: "glb_3d"`),
+/// supporting both official nested `glb.dataUrl` (`AccessoryPackageSpec`) and flat `dataUrl`
+/// payloads while preserving all unknown fields via `#[serde(flatten)]` (ADR 0002, ADR 0010).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeAccessorySidecar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub slot: WardrobeSlot,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glb: Option<WardrobeSidecarGlbSpec>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl WardrobeAccessorySidecar {
+    /// Construct a canonical `mode: "glb_3d"` sidecar wrapping validated `.glb` binary bytes.
+    pub fn from_glb_bytes(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        slot: WardrobeSlot,
+        glb_bytes: &[u8],
+    ) -> Result<Self, WardrobeSidecarError> {
+        validate_glb_container_bytes(glb_bytes)?;
+        let data_url = format!("{GLB_DATA_URL_PREFIX}{}", encode_base64(glb_bytes));
+        Ok(Self {
+            id: Some(id.into()),
+            name: Some(name.into()),
+            slot,
+            mode: "glb_3d".to_string(),
+            data_url: None,
+            glb: Some(WardrobeSidecarGlbSpec {
+                data_url: Some(data_url),
+                ..Default::default()
+            }),
+            extra: serde_json::Map::new(),
+        })
+    }
+
+    /// Return the embedded Base64 `dataUrl` (or raw Base64) from either `glb.dataUrl` or top-level `dataUrl`.
+    pub fn effective_data_url(&self) -> Option<&str> {
+        self.glb
+            .as_ref()
+            .and_then(|g| g.data_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.data_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Decode and validate the raw `.glb` binary bytes (<= 12 MiB, `glTF` v2 magic) from this sidecar.
+    pub fn decode_glb_bytes(&self) -> Result<Vec<u8>, WardrobeSidecarError> {
+        let clean_mode = self.mode.trim();
+        if clean_mode != "glb_3d" {
+            return Err(WardrobeSidecarError::UnsupportedMode {
+                mode: clean_mode.to_string(),
+            });
+        }
+        let encoded = self
+            .effective_data_url()
+            .ok_or(WardrobeSidecarError::MissingPayload)?;
+        let bytes = decode_base64_bounded(encoded, MAX_GLB_PAYLOAD_BYTES)?;
+        validate_glb_container_bytes(&bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Parsed [`WardrobeAccessorySidecar`] paired with its validated raw `.glb` binary payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedAccessorySidecar {
+    pub path: PathBuf,
+    pub sidecar: WardrobeAccessorySidecar,
+    pub glb_bytes: Vec<u8>,
+}
+
+/// Upstream 36-char filename stem fallback matching `archive/tauri-phase1:src-tauri/src/cats.rs::sanitize_cat_id`.
+fn legacy_36_sidecar_path_in(profile_dir: &Path, accessory_id: &str) -> Option<PathBuf> {
+    let cleaned: String = accessory_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stem: String = trimmed.chars().take(36).collect();
+    Some(wardrobe_accessories_dir(profile_dir).join(format!("{stem}.json")))
+}
+
+/// Read `<profile_dir>/wardrobe-accessories/<sanitized_id>.json` and extract its validated raw `.glb` bytes.
+pub fn load_accessory_sidecar(
+    profile_dir: &Path,
+    accessory_id: &str,
+) -> Result<LoadedAccessorySidecar, WardrobeSidecarError> {
+    let primary_path = accessory_sidecar_path_in(profile_dir, accessory_id)
+        .ok_or_else(|| WardrobeSidecarError::InvalidAccessoryId(accessory_id.to_string()))?;
+
+    let (chosen_path, raw_json) = match fs::read_to_string(&primary_path) {
+        Ok(raw) => (primary_path, raw),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(legacy_path) =
+                legacy_36_sidecar_path_in(profile_dir, accessory_id).filter(|p| *p != primary_path)
+            {
+                match fs::read_to_string(&legacy_path) {
+                    Ok(raw) => (legacy_path, raw),
+                    Err(_) => {
+                        return Err(WardrobeSidecarError::Io {
+                            path: primary_path,
+                            source: err,
+                        });
+                    }
+                }
+            } else {
+                return Err(WardrobeSidecarError::Io {
+                    path: primary_path,
+                    source: err,
+                });
+            }
+        }
+        Err(source) => {
+            return Err(WardrobeSidecarError::Io {
+                path: primary_path,
+                source,
+            });
+        }
+    };
+
+    let sidecar: WardrobeAccessorySidecar =
+        serde_json::from_str(&raw_json).map_err(|source| WardrobeSidecarError::Json {
+            path: chosen_path.clone(),
+            source,
+        })?;
+    let glb_bytes = sidecar.decode_glb_bytes()?;
+    Ok(LoadedAccessorySidecar {
+        path: chosen_path,
+        sidecar,
+        glb_bytes,
+    })
+}
+
+/// Atomically serialize and write `sidecar` to `<profile_dir>/wardrobe-accessories/<sanitized_id>.json`.
+pub fn save_accessory_sidecar(
+    profile_dir: &Path,
+    accessory_id: &str,
+    sidecar: &WardrobeAccessorySidecar,
+) -> Result<PathBuf, WardrobeSidecarError> {
+    let path = accessory_sidecar_path_in(profile_dir, accessory_id)
+        .ok_or_else(|| WardrobeSidecarError::InvalidAccessoryId(accessory_id.to_string()))?;
+    let mut json =
+        serde_json::to_vec_pretty(sidecar).map_err(|source| WardrobeSidecarError::Json {
+            path: path.clone(),
+            source,
+        })?;
+    json.push(b'\n');
+    atomic_write_bytes(&path, &json).map_err(|source| WardrobeSidecarError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(path)
+}
+
+fn fnv1a_64_hex8(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:08x}", (hash & 0xFFFF_FFFF) as u32)
+}
+
+fn slug_from_stem(stem: &str) -> String {
+    let mut slug = String::with_capacity(10);
+    let mut prev_dash = false;
+    for ch in stem.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_') && !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 10 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "model".to_string()
+    } else {
+        slug
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Read and validate a local `.glb` file (`<= 12 MiB`, `glTF` v2 magic, valid chunk table) without
+/// allocating past `MAX_GLB_PAYLOAD_BYTES`.
+pub fn read_validated_local_glb_bytes(file_path: &Path) -> Result<Vec<u8>, WardrobeSidecarError> {
+    if !has_glb_extension(file_path) {
+        return Err(WardrobeSidecarError::UnsupportedFileExtension(
+            file_path.to_path_buf(),
+        ));
+    }
+    let file = File::open(file_path).map_err(|source| WardrobeSidecarError::Io {
+        path: file_path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| WardrobeSidecarError::Io {
+        path: file_path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(WardrobeSidecarError::Io {
+            path: file_path.to_path_buf(),
+            source: std::io::Error::new(ErrorKind::InvalidInput, "path is not a regular file"),
+        });
+    }
+    if meta.len() > MAX_GLB_PAYLOAD_BYTES as u64 {
+        return Err(WardrobeSidecarError::PayloadTooLarge {
+            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max: MAX_GLB_PAYLOAD_BYTES,
+        });
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(MAX_GLB_PAYLOAD_BYTES);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((MAX_GLB_PAYLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|source| WardrobeSidecarError::Io {
+            path: file_path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() > MAX_GLB_PAYLOAD_BYTES {
+        return Err(WardrobeSidecarError::PayloadTooLarge {
+            size: bytes.len(),
+            max: MAX_GLB_PAYLOAD_BYTES,
+        });
+    }
+    validate_glb_container_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+/// Import an already-read `.glb` binary payload into `<profile_dir>/wardrobe-accessories/<id>.json`,
+/// register (or update) its metadata in `wardrobe_state.imported_accessories`, equip it onto `slot`,
+/// and atomically save `<profile_dir>/wardrobe.json` (ADR 0002, ADR 0010).
+pub fn import_glb_bytes_accessory(
+    profile_dir: &Path,
+    bytes: &[u8],
+    stem_hint: &str,
+    slot: WardrobeSlot,
+    optional_name: Option<&str>,
+    wardrobe_state: &mut WardrobeState,
+) -> Result<WardrobeImportedAccessory, WardrobeSidecarError> {
+    validate_glb_container_bytes(bytes)?;
+
+    let slug = slug_from_stem(stem_hint);
+    let hash8 = fnv1a_64_hex8(bytes);
+    let accessory_id = format!("community:glb-{slug}-{hash8}");
+
+    let fallback_name: String = stem_hint.trim().chars().take(32).collect();
+    let display_name: String = optional_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>())
+        .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name))
+        .unwrap_or_else(|| "自定义 3D 饰品".to_string());
+
+    let sidecar =
+        WardrobeAccessorySidecar::from_glb_bytes(&accessory_id, &display_name, slot, bytes)?;
+    save_accessory_sidecar(profile_dir, &accessory_id, &sidecar)?;
+
+    let now = now_unix_secs();
+    let slot_str = slot.as_wire_str();
+    let entry_id = format!("acc-3d-{slot_str}-{accessory_id}");
+
+    let imported_entry = if let Some(existing) =
+        wardrobe_state.imported_accessories.iter_mut().find(|a| {
+            a.has_community_spec
+                && a.dimension.as_deref() != Some("2d")
+                && a.slot == slot_str
+                && a.accessory_id == accessory_id
+        }) {
+        existing.name = display_name;
+        existing.community_mode = Some("glb_3d".to_string());
+        existing.imported_at = existing.imported_at.saturating_add(1).max(now);
+        existing.clone()
+    } else {
+        let entry = WardrobeImportedAccessory {
+            id: entry_id,
+            source_skin_id: None,
+            dimension: Some("3d".to_string()),
+            slot: slot_str.to_string(),
+            accessory_id: accessory_id.clone(),
+            name: display_name,
+            short_code: None,
+            community_mode: Some("glb_3d".to_string()),
+            has_community_spec: true,
+            color: None,
+            accent: None,
+            transform: None,
+            has_custom_image: false,
+            image_hash: None,
+            imported_at: now,
+            extra: serde_json::Map::new(),
+        };
+        wardrobe_state.imported_accessories.insert(0, entry.clone());
+        entry
+    };
+
+    wardrobe_state.equip_slot(slot, Some(accessory_id));
+    save_wardrobe_state(profile_dir, wardrobe_state)?;
+    Ok(imported_entry)
+}
+
+/// Validate a local `.glb` file (`<= 12 MiB`, `glTF` v2 magic), write its sidecar JSON atomically
+/// to `<profile_dir>/wardrobe-accessories/<id>.json`, register it in `wardrobe_state.imported_accessories`,
+/// equip `slot`, and save `<profile_dir>/wardrobe.json`.
+pub fn import_local_glb_accessory(
+    profile_dir: &Path,
+    file_path: &Path,
+    slot: WardrobeSlot,
+    optional_name: Option<&str>,
+    wardrobe_state: &mut WardrobeState,
+) -> Result<WardrobeImportedAccessory, WardrobeSidecarError> {
+    let bytes = read_validated_local_glb_bytes(file_path)?;
+    let stem_hint = file_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".to_string());
+    import_glb_bytes_accessory(
+        profile_dir,
+        &bytes,
+        &stem_hint,
+        slot,
+        optional_name,
+        wardrobe_state,
+    )
+}
+
+/// Unequip (if active), remove metadata from `wardrobe_state.imported_accessories`, delete any
+/// unreferenced `wardrobe-accessories/<id>.json` sidecar file, and save `<profile_dir>/wardrobe.json`.
+pub fn remove_imported_accessory(
+    profile_dir: &Path,
+    item_id: &str,
+    wardrobe_state: &mut WardrobeState,
+) -> Result<bool, WardrobeSidecarError> {
+    let removed = wardrobe_state.remove_imported_accessory_in_memory(item_id);
+    if removed.is_empty() {
+        return Ok(false);
+    }
+
+    for entry in &removed {
+        if entry.has_community_spec {
+            let still_referenced = wardrobe_state
+                .imported_accessories
+                .iter()
+                .any(|a| a.has_community_spec && a.accessory_id == entry.accessory_id);
+            if !still_referenced {
+                if let Some(path) = accessory_sidecar_path_in(profile_dir, &entry.accessory_id) {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(source) => {
+                            return Err(WardrobeSidecarError::Io { path, source });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    save_wardrobe_state(profile_dir, wardrobe_state)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1307,5 +2284,181 @@ mod tests {
             )
         );
         assert_eq!(accessory_sidecar_path_in(dir.path(), "   ...   "), None);
+    }
+
+    fn minimal_test_glb_bytes() -> Vec<u8> {
+        let mut json_bytes = br#"{"asset":{"version":"2.0"}}"#.to_vec();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = (12 + 8 + json_bytes.len()) as u32;
+        let mut glb = Vec::with_capacity(total_len as usize);
+        glb.extend_from_slice(&GLB_MAGIC);
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&total_len.to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb
+    }
+
+    #[test]
+    fn official_glb_sidecar_and_local_glb_import_remove_round_trip_losslessly() {
+        let dir = tempdir().expect("temp profile dir");
+        let glb = minimal_test_glb_bytes();
+        let b64 = encode_base64(&glb);
+        assert_eq!(
+            decode_base64_bounded(&b64, MAX_GLB_PAYLOAD_BYTES).unwrap(),
+            glb
+        );
+
+        // 1. Official KuroCat nested `glb.dataUrl` sidecar format + unknown fields round-trip losslessly
+        let official_raw = format!(
+            r#"{{
+                "slot": "headTop",
+                "mode": "glb_3d",
+                "anim": "float",
+                "futureSpecField": true,
+                "glb": {{
+                    "assetId": "ast_998877",
+                    "dataUrl": "data:model/gltf-binary;base64,{b64}",
+                    "scale": 1.15,
+                    "facingYaw": 0.25
+                }}
+            }}"#
+        );
+        let expected_official_val: serde_json::Value = serde_json::from_str(&official_raw).unwrap();
+        let sidecar_dir = wardrobe_accessories_dir(dir.path());
+        fs::create_dir_all(&sidecar_dir).unwrap();
+        fs::write(sidecar_dir.join("community-star-crown.json"), &official_raw).unwrap();
+
+        let loaded_official =
+            load_accessory_sidecar(dir.path(), "community:star-crown").expect("load official");
+        assert_eq!(loaded_official.sidecar.slot, WardrobeSlot::HeadTop);
+        assert_eq!(loaded_official.sidecar.mode, "glb_3d");
+        assert_eq!(loaded_official.glb_bytes, glb);
+        assert_eq!(
+            serde_json::to_value(&loaded_official.sidecar).unwrap(),
+            expected_official_val
+        );
+
+        // Flat top-level `dataUrl` (with raw base64) also decodes cleanly
+        let flat_raw = format!(
+            r#"{{"id":"custom:shades","name":"酷墨镜","slot":"face","mode":"glb_3d","dataUrl":"{b64}"}}"#
+        );
+        fs::write(sidecar_dir.join("custom-shades.json"), &flat_raw).unwrap();
+        let loaded_flat =
+            load_accessory_sidecar(dir.path(), "custom:shades").expect("load flat sidecar");
+        assert_eq!(loaded_flat.sidecar.slot, WardrobeSlot::Face);
+        assert_eq!(loaded_flat.glb_bytes, glb);
+
+        // 2. Local `.glb` import validates file, writes sidecar atomically, populates `communitySlotMeta`,
+        //    preserves other slots and untouched mini-game files, and round-trips `wardrobe.json`
+        let minigame_file = dir.path().join("fishing.json");
+        fs::write(&minigame_file, "{\"fish\":42}\n").unwrap();
+
+        let local_glb_path = dir.path().join("Star_Crown.glb");
+        fs::write(&local_glb_path, &glb).unwrap();
+
+        let mut ws = WardrobeState::default();
+        ws.equip_slot(WardrobeSlot::Face, Some("pixel-shades".to_string()));
+        ws.extra
+            .insert("futureRootKey".to_string(), json!({"keep": 1}));
+
+        let imported = import_local_glb_accessory(
+            dir.path(),
+            &local_glb_path,
+            WardrobeSlot::HeadTop,
+            Some("星光小皇冠"),
+            &mut ws,
+        )
+        .expect("import local .glb");
+
+        assert_eq!(imported.name, "星光小皇冠");
+        assert_eq!(imported.slot, "headTop");
+        assert_eq!(imported.community_mode.as_deref(), Some("glb_3d"));
+        assert!(imported.has_community_spec);
+        assert_eq!(
+            ws.equipped_slot(WardrobeSlot::HeadTop),
+            Some(imported.accessory_id.as_str())
+        );
+        assert!(ws.active_accessories.head_top.is_none());
+        assert_eq!(
+            ws.active_accessories
+                .community_slot_meta
+                .get("headTop")
+                .map(|m| (m.id.as_str(), m.mode.as_str(), m.name.as_str())),
+            Some((imported.accessory_id.as_str(), "glb_3d", "星光小皇冠"))
+        );
+        // Existing face slot untouched!
+        assert_eq!(ws.equipped_slot(WardrobeSlot::Face), Some("pixel-shades"));
+
+        // Reload both `wardrobe.json` and the newly written sidecar from disk
+        let reloaded_ws = load_wardrobe_state(dir.path()).expect("reload wardrobe.json");
+        assert_eq!(reloaded_ws, ws);
+        let reloaded_sidecar =
+            load_accessory_sidecar(dir.path(), &imported.accessory_id).expect("reload sidecar");
+        assert_eq!(reloaded_sidecar.glb_bytes, glb);
+        let sidecar_disk_path = reloaded_sidecar.path.clone();
+        assert!(sidecar_disk_path.is_file());
+
+        // 3. Removing imported accessory unequips slot, deletes sidecar file, and preserves mini-game files
+        let removed = remove_imported_accessory(dir.path(), &imported.id, &mut ws)
+            .expect("remove imported accessory");
+        assert!(removed);
+        assert_eq!(ws.equipped_slot(WardrobeSlot::HeadTop), None);
+        assert_eq!(ws.equipped_slot(WardrobeSlot::Face), Some("pixel-shades"));
+        assert!(ws.imported_accessories.is_empty());
+        assert!(!sidecar_disk_path.exists());
+        assert_eq!(
+            fs::read_to_string(&minigame_file).unwrap(),
+            "{\"fish\":42}\n"
+        );
+
+        // 4. Rejects bad extension, bad magic, truncated binary, and > 12 MiB files cleanly
+        let bad_ext = dir.path().join("hat.obj");
+        fs::write(&bad_ext, &glb).unwrap();
+        assert!(matches!(
+            import_local_glb_accessory(dir.path(), &bad_ext, WardrobeSlot::HeadTop, None, &mut ws),
+            Err(WardrobeSidecarError::UnsupportedFileExtension(_))
+        ));
+
+        let bad_magic = dir.path().join("bad_magic.glb");
+        fs::write(&bad_magic, b"NOT_GLTF_1234567890123456").unwrap();
+        assert!(matches!(
+            import_local_glb_accessory(
+                dir.path(),
+                &bad_magic,
+                WardrobeSlot::HeadTop,
+                None,
+                &mut ws
+            ),
+            Err(WardrobeSidecarError::InvalidGlbMagic)
+        ));
+
+        let truncated = dir.path().join("truncated.glb");
+        fs::write(&truncated, &glb[..16]).unwrap();
+        assert!(matches!(
+            import_local_glb_accessory(
+                dir.path(),
+                &truncated,
+                WardrobeSlot::HeadTop,
+                None,
+                &mut ws
+            ),
+            Err(WardrobeSidecarError::MalformedGlbContainer(_))
+        ));
+
+        let oversized_vec = vec![b'A'; MAX_GLB_PAYLOAD_BYTES + 1];
+        assert!(matches!(
+            validate_glb_container_bytes(&oversized_vec),
+            Err(WardrobeSidecarError::PayloadTooLarge { .. })
+        ));
+
+        // 5. Local path normalizer handles quotes and `file://` percent-encoded UTF-8 paths
+        assert_eq!(
+            normalize_local_glb_path("  'file:///tmp/%E6%98%9F%E5%85%89%20Hat.glb' "),
+            "/tmp/星光 Hat.glb"
+        );
     }
 }

@@ -319,6 +319,14 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
         PanelToDaemon::Command(PanelCommand::ResetWardrobeSlot { slot }) => {
             snapshot.wardrobe.reset_slot(*slot);
         }
+        PanelToDaemon::Command(PanelCommand::ImportWardrobeGlb { .. }) => {
+            snapshot.wardrobe_notice = None;
+        }
+        PanelToDaemon::Command(PanelCommand::RemoveWardrobeAccessory { item_id }) => {
+            snapshot
+                .wardrobe
+                .remove_imported_accessory_in_memory(item_id);
+        }
         PanelToDaemon::Command(PanelCommand::SetSoundConfig {
             sound_enabled,
             typing_sound_enabled,
