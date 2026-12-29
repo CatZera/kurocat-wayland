@@ -1643,31 +1643,32 @@ mod tests {
             .is_none());
 
         // Helper verifying transparent background/corners + premultiplied non-empty overlay pixels
-        let assert_valid_overlay_surface = |label: &str, surface: &RenderSurface| {
-            assert_eq!((surface.width, surface.height), (630, 660));
-            let (w, h) = (surface.width, surface.height);
-            for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (315, 360)] {
-                assert_eq!(
-                    surface.pixel_at(cx, cy),
-                    Some([0, 0, 0, 0]),
-                    "{label}: expected cat torso / corner ({cx}, {cy}) to remain transparent"
-                );
-            }
-            let mut non_zero = 0_usize;
-            for &[r, g, b, a] in surface.as_bytes().as_chunks::<4>().0 {
-                assert!(
-                    r <= a && g <= a && b <= a,
-                    "{label}: premultiplied RGBA invariant violated [{r}, {g}, {b}, {a}]"
-                );
-                if a > 0 {
-                    non_zero += 1;
+        let assert_valid_overlay_surface =
+            |label: &str, surface: &RenderSurface, min_non_zero: usize| {
+                assert_eq!((surface.width, surface.height), (630, 660));
+                let (w, h) = (surface.width, surface.height);
+                for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (315, 360)] {
+                    assert_eq!(
+                        surface.pixel_at(cx, cy),
+                        Some([0, 0, 0, 0]),
+                        "{label}: expected cat torso / corner ({cx}, {cy}) to remain transparent"
+                    );
                 }
-            }
-            assert!(
-                non_zero > 120,
-                "{label}: expected visible overlay pixels, got only {non_zero}"
-            );
-        };
+                let mut non_zero = 0_usize;
+                for &[r, g, b, a] in surface.as_bytes().as_chunks::<4>().0 {
+                    assert!(
+                        r <= a && g <= a && b <= a,
+                        "{label}: premultiplied RGBA invariant violated [{r}, {g}, {b}, {a}]"
+                    );
+                    if a > 0 {
+                        non_zero += 1;
+                    }
+                }
+                assert!(
+                    non_zero > min_non_zero,
+                    "{label}: expected > {min_non_zero} visible overlay pixels, got only {non_zero}"
+                );
+            };
 
         // 3a. Speech bubble active
         let mut bubble_pet = PetState::new("ragdoll");
@@ -1675,7 +1676,7 @@ mod tests {
         let bubble_overlay = renderer
             .render_scene_overlays(&RenderScene::main(bubble_pet), 630, 660, 2.0)
             .expect("speech bubble overlay must render");
-        assert_valid_overlay_surface("speech_bubble", &bubble_overlay);
+        assert_valid_overlay_surface("speech_bubble", &bubble_overlay, 120);
 
         // 3b. Inline chat bar (`zwp_text_input_v3`) active
         let chat_scene =
@@ -1685,7 +1686,7 @@ mod tests {
         let chat_overlay = renderer
             .render_scene_overlays(&chat_scene, 630, 660, 2.0)
             .expect("inline chat overlay must render");
-        assert_valid_overlay_surface("inline_chat", &chat_overlay);
+        assert_valid_overlay_surface("inline_chat", &chat_overlay, 120);
 
         // 3c. Floating keycap pop-up bubbles active
         let mut key_pet = PetState::new("orange-tabby");
@@ -1693,45 +1694,61 @@ mod tests {
         let key_overlay = renderer
             .render_scene_overlays(&RenderScene::main(key_pet), 630, 660, 2.0)
             .expect("floating key bubble overlay must render");
-        assert_valid_overlay_surface("key_bubbles", &key_overlay);
+        assert_valid_overlay_surface("key_bubbles", &key_overlay, 120);
 
         // 3d. Name tag active:
         //     - MainPetScene renders the cat's engraved name directly onto `collar_fish_tag`
         //       (inside `HitZone::NameTag` and `Analytic Hit-Mask`, NEVER a detached click-through
         //       bottom pill at `y = 283..303` / `py = 566..606`)!
+        //     - Use ASCII `"Mochi"` (official KuroCat collar tag label) so headless CI runners
+        //       with Latin-only fonts (e.g. GitHub Actions `ubuntu-latest`) rasterize crisp
+        //       engraved glyphs, and also verify the zero-font engraved line fallback.
         //     - GuestPetScene renders the friend nickname pill at the bottom (`guest_name_tag_rect`).
         let tag_scene =
-            RenderScene::Main(MainPetScene::new(PetState::new("tuxedo")).with_name_tag("奶牛喵"));
+            RenderScene::Main(MainPetScene::new(PetState::new("tuxedo")).with_name_tag("Mochi"));
         let tag_overlay = renderer
             .render_scene_overlays(&tag_scene, 630, 660, 2.0)
             .expect("main fish name tag overlay must render");
-        assert_valid_overlay_surface("main_fish_name_tag", &tag_overlay);
+        let min_tag_pixels = if renderer.has_system_fonts() { 40 } else { 30 };
+        assert_valid_overlay_surface("main_fish_name_tag", &tag_overlay, min_tag_pixels);
+
+        let mut headless_renderer = TinySkia2dRenderer::new_headless_empty();
+        let headless_tag_overlay = headless_renderer
+            .render_scene_overlays(&tag_scene, 630, 660, 2.0)
+            .expect("headless main fish name tag overlay must render");
+        assert_valid_overlay_surface("main_fish_name_tag_headless", &headless_tag_overlay, 30);
+
         let tag_hit_mask = renderer.hit_mask(&tag_scene, 315, 330);
-        for py in 0..660_u32 {
-            for px in 0..630_u32 {
-                let Some([_, _, _, a]) = tag_overlay.pixel_at(px, py) else {
-                    continue;
-                };
-                if (566..=606).contains(&py) {
-                    assert_eq!(
-                        a, 0,
-                        "MainPetScene.name_tag must not draw a detached click-through bottom pill at ({px}, {py})"
-                    );
-                }
-                if a > 0 {
-                    let lx = (px as f32 + 0.5) / 2.0;
-                    let ly = (py as f32 + 0.5) / 2.0;
-                    assert_eq!(
-                        renderer.hit_test(&tag_scene, lx, ly, 315.0, 330.0),
-                        HitZone::NameTag,
-                        "main name tag overlay pixel ({px}, {py}) -> ({lx}, {ly}) must lie inside HitZone::NameTag"
-                    );
-                    assert!(
-                        tag_hit_mask
-                            .iter()
-                            .any(|r| r.contains(lx.floor() as i32, ly.floor() as i32)),
-                        "main name tag overlay pixel ({px}, {py}) must lie inside Analytic Hit-Mask"
-                    );
+        for (variant, overlay) in [
+            ("system_fonts", &tag_overlay),
+            ("headless_empty", &headless_tag_overlay),
+        ] {
+            for py in 0..660_u32 {
+                for px in 0..630_u32 {
+                    let Some([_, _, _, a]) = overlay.pixel_at(px, py) else {
+                        continue;
+                    };
+                    if (566..=606).contains(&py) {
+                        assert_eq!(
+                            a, 0,
+                            "MainPetScene.name_tag ({variant}) must not draw a detached click-through bottom pill at ({px}, {py})"
+                        );
+                    }
+                    if a > 0 {
+                        let lx = (px as f32 + 0.5) / 2.0;
+                        let ly = (py as f32 + 0.5) / 2.0;
+                        assert_eq!(
+                            renderer.hit_test(&tag_scene, lx, ly, 315.0, 330.0),
+                            HitZone::NameTag,
+                            "main name tag overlay pixel ({px}, {py}) -> ({lx}, {ly}) [{variant}] must lie inside HitZone::NameTag"
+                        );
+                        assert!(
+                            tag_hit_mask
+                                .iter()
+                                .any(|r| r.contains(lx.floor() as i32, ly.floor() as i32)),
+                            "main name tag overlay pixel ({px}, {py}) [{variant}] must lie inside Analytic Hit-Mask"
+                        );
+                    }
                 }
             }
         }
@@ -1741,7 +1758,7 @@ mod tests {
         let guest_tag_overlay = renderer
             .render_scene_overlays(&guest_tag_scene, 630, 660, 2.0)
             .expect("guest name tag pill overlay must render");
-        assert_valid_overlay_surface("guest_name_tag_pill", &guest_tag_overlay);
+        assert_valid_overlay_surface("guest_name_tag_pill", &guest_tag_overlay, 120);
 
         // 3e. Guest Typing Feedback badge active
         let mut typing_guest = GuestPetState::new("KC-7K9M3P2", "", "calico", true);
@@ -1749,6 +1766,6 @@ mod tests {
         let badge_overlay = renderer
             .render_scene_overlays(&RenderScene::guest(typing_guest), 630, 660, 2.0)
             .expect("Guest Typing Feedback badge overlay must render");
-        assert_valid_overlay_surface("guest_typing_badge", &badge_overlay);
+        assert_valid_overlay_surface("guest_typing_badge", &badge_overlay, 120);
     }
 }
