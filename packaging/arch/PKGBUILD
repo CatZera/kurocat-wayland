@@ -1,14 +1,13 @@
 # Maintainer: CatZera <https://github.com/CatZera>
 
 pkgname=kurocat-wayland
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Pure-Rust Wayland-native 2D/3D desktop typing companion (100% official KuroCat Visit & Drop-In Profile compatible)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/CatZera/kurocat-wayland"
 license=('MIT')
-provides=('kurocat-pet')
-conflicts=('kurocat-pet-bin' 'kurocat-pet')
+conflicts=('kurocat-wayland-bin')
 depends=(
   'alsa-lib'
   'gcc-libs'
@@ -30,7 +29,8 @@ makedepends=(
 )
 options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('17b4109aacb57238a7cc1615f75a8cf5fd044cf4b0d25e952fa619806814962b')
+# Human-gated release step: replace 'SKIP' with the real v0.3.0 tag tarball SHA-256 (e.g. via `updpkgsums`) once tag `v0.3.0` is cut on GitHub.
+sha256sums=('SKIP')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"
@@ -58,8 +58,8 @@ package() {
 
   install -Dm755 "${target_dir}/release/kurocat-wayland" \
     "${pkgdir}/usr/bin/kurocat-wayland"
-  install -Dm644 packaging/com.kurocat.pet.desktop \
-    "${pkgdir}/usr/share/applications/com.kurocat.pet.desktop"
+  install -Dm644 packaging/org.kurocat.wayland.desktop \
+    "${pkgdir}/usr/share/applications/org.kurocat.wayland.desktop"
   install -Dm644 packaging/icons/org.kurocat.wayland.svg \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kurocat.wayland.svg"
   install -Dm644 LICENSE \

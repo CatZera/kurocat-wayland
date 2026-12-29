@@ -240,7 +240,11 @@ pub const EXTRA_KEY_AUTOSTART: &str = "autostart";
 pub const EXTRA_KEY_PLUSH_FUR_3D: &str = "plushFur3d";
 
 /// Standard XDG autostart desktop entry filename inside `<XDG_CONFIG_HOME or ~/.config>/autostart/`.
-pub const AUTOSTART_DESKTOP_FILE_NAME: &str = "com.kurocat.pet.desktop";
+pub const AUTOSTART_DESKTOP_FILE_NAME: &str = "org.kurocat.wayland.desktop";
+
+/// Pre-`v0.3.0` XDG autostart filename shared with official KuroCat; removed during autostart
+/// sync **only** when its `[Desktop Entry]` `Exec=` command targets `kurocat-wayland`.
+pub const LEGACY_AUTOSTART_DESKTOP_FILE_NAME: &str = "com.kurocat.pet.desktop";
 
 /// Phase 2 profile files that Phase 1 must never read, modify, or delete (ADR 0002).
 pub const UNTOUCHED_PHASE2_FILES: &[&str] = &[
@@ -1335,7 +1339,7 @@ pub fn load_or_create_client_uid() -> Result<String, ProfileError> {
     load_or_create_client_uid_in(&default_profile_dir())
 }
 
-/// Resolve `<XDG_CONFIG_HOME or HOME/.config>/autostart/com.kurocat.pet.desktop`
+/// Resolve `<XDG_CONFIG_HOME or HOME/.config>/autostart/org.kurocat.wayland.desktop`
 /// without touching any path outside user config (`None` when neither env var is set).
 pub fn resolve_autostart_desktop_path_from_env(
     xdg_config_home: Option<&str>,
@@ -1360,7 +1364,7 @@ pub fn default_autostart_desktop_path() -> Option<PathBuf> {
     )
 }
 
-/// Return `<config_home_dir>/autostart/com.kurocat.pet.desktop`.
+/// Return `<config_home_dir>/autostart/org.kurocat.wayland.desktop`.
 pub fn autostart_desktop_path_in(config_home_dir: &Path) -> PathBuf {
     config_home_dir
         .join("autostart")
@@ -1439,7 +1443,167 @@ fn build_autostart_desktop_entry(exec_path: &Path) -> String {
     )
 }
 
-/// Atomically create or remove the XDG autostart desktop entry at an explicit `desktop_path`.
+fn parse_desktop_exec_tokens(raw_exec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw_exec.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch.is_ascii_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    in_token = true;
+                    quote = Some(ch);
+                } else if ch == '\\' {
+                    in_token = true;
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    in_token = true;
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn exec_value_targets_kurocat_wayland(raw_exec: &str) -> bool {
+    let tokens = parse_desktop_exec_tokens(raw_exec);
+    let mut idx = 0;
+    if let Some(first) = tokens.first() {
+        let first_trimmed = first.trim();
+        let first_clean = first_trimmed
+            .strip_suffix(" (deleted)")
+            .unwrap_or(first_trimmed);
+        let first_name = Path::new(first_clean).file_name().and_then(|n| n.to_str());
+        if first_name == Some("env") {
+            idx = 1;
+            while let Some(tok) = tokens.get(idx) {
+                if tok == "--" {
+                    idx += 1;
+                    break;
+                }
+                if tok.starts_with('-') || tok.contains('=') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let Some(cmd_raw) = tokens.get(idx) else {
+        return false;
+    };
+    let cmd_trimmed = cmd_raw.trim();
+    let cmd_clean = cmd_trimmed
+        .strip_suffix(" (deleted)")
+        .unwrap_or(cmd_trimmed)
+        .trim();
+    if cmd_clean.is_empty() {
+        return false;
+    }
+    Path::new(cmd_clean)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("kurocat-wayland")
+}
+
+fn desktop_entry_exec_targets_kurocat_wayland(content: &str) -> bool {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut saw_section = false;
+    let mut in_desktop_entry = false;
+    let mut saw_exec = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            saw_section = true;
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if saw_section && !in_desktop_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "Exec" {
+            if !exec_value_targets_kurocat_wayland(value) {
+                return false;
+            }
+            saw_exec = true;
+        }
+    }
+
+    saw_exec
+}
+
+fn cleanup_legacy_kurocat_wayland_autostart(desktop_path: &Path) -> Result<(), ProfileError> {
+    let Some(parent_dir) = desktop_path.parent() else {
+        return Ok(());
+    };
+    let legacy_path = parent_dir.join(LEGACY_AUTOSTART_DESKTOP_FILE_NAME);
+    if legacy_path == desktop_path {
+        return Ok(());
+    }
+    let bytes = match fs::read(&legacy_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    let Ok(content) = std::str::from_utf8(&bytes) else {
+        return Ok(());
+    };
+    if !desktop_entry_exec_targets_kurocat_wayland(content) {
+        return Ok(());
+    }
+    match fs::remove_file(&legacy_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ProfileError::Io {
+            path: legacy_path,
+            source,
+        }),
+    }
+}
+
+/// Atomically create or remove the XDG autostart desktop entry at an explicit `desktop_path`,
+/// while safely removing an obsolete sibling `com.kurocat.pet.desktop` **only** if its
+/// `[Desktop Entry]` `Exec=` command targets `kurocat-wayland`.
 pub fn sync_xdg_autostart_at(
     desktop_path: &Path,
     enabled: bool,
@@ -1450,20 +1614,25 @@ pub fn sync_xdg_autostart_at(
         atomic_write_bytes(desktop_path, entry.as_bytes()).map_err(|source| ProfileError::Io {
             path: desktop_path.to_path_buf(),
             source,
-        })
+        })?;
     } else {
         match fs::remove_file(desktop_path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(ProfileError::Io {
-                path: desktop_path.to_path_buf(),
-                source,
-            }),
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ProfileError::Io {
+                    path: desktop_path.to_path_buf(),
+                    source,
+                });
+            }
         }
     }
+    cleanup_legacy_kurocat_wayland_autostart(desktop_path)
 }
 
-/// Atomically create or remove `<config_home_dir>/autostart/com.kurocat.pet.desktop`.
+/// Atomically create or remove `<config_home_dir>/autostart/org.kurocat.wayland.desktop`,
+/// migrating any legacy `kurocat-wayland` `com.kurocat.pet.desktop` sibling without
+/// touching official KuroCat autostart entries.
 pub fn sync_xdg_autostart_in(
     config_home_dir: &Path,
     enabled: bool,
@@ -2047,13 +2216,13 @@ mod tests {
         assert_eq!(
             resolve_autostart_desktop_path_from_env(Some("/custom/xdg"), Some("/home/pigsy")),
             Some(PathBuf::from(
-                "/custom/xdg/autostart/com.kurocat.pet.desktop"
+                "/custom/xdg/autostart/org.kurocat.wayland.desktop"
             ))
         );
         assert_eq!(
             resolve_autostart_desktop_path_from_env(Some("   "), Some("/home/pigsy")),
             Some(PathBuf::from(
-                "/home/pigsy/.config/autostart/com.kurocat.pet.desktop"
+                "/home/pigsy/.config/autostart/org.kurocat.wayland.desktop"
             ))
         );
         assert_eq!(resolve_autostart_desktop_path_from_env(None, None), None);
@@ -2079,7 +2248,6 @@ mod tests {
         assert!(content.contains("Exec=\"/opt/kuro cat/kurocat-wayland\""));
         assert!(content.contains("Icon=org.kurocat.wayland"));
         assert!(!content.contains("input-keyboard"));
-        assert!(!content.contains("Icon=com.kurocat.pet"));
         assert!(!content.contains("--panel"));
         assert!(content.contains("X-GNOME-Autostart-enabled=true"));
 
@@ -2107,7 +2275,7 @@ mod tests {
             "expected stripped quoted Exec=, got:\n{upgraded_spaced_content}"
         );
 
-        // Disable removes com.kurocat.pet.desktop cleanly and is idempotent while leaving sibling intact
+        // Disable removes org.kurocat.wayland.desktop cleanly and is idempotent while leaving sibling intact
         sync_xdg_autostart_in(dir.path(), false, exec_with_space).expect("remove autostart");
         assert!(!created_path.exists());
         sync_xdg_autostart_in(dir.path(), false, exec_with_space)
@@ -2116,6 +2284,81 @@ mod tests {
             sibling_entry.exists(),
             "unrelated user autostart entry must never be touched"
         );
+    }
+
+    #[test]
+    fn xdg_autostart_cleans_up_legacy_com_kurocat_pet_desktop_only_when_exec_targets_kurocat_wayland(
+    ) {
+        let dir = tempdir().expect("temp xdg config dir");
+        let autostart_dir = dir.path().join("autostart");
+        fs::create_dir_all(&autostart_dir).unwrap();
+        let legacy_path = autostart_dir.join(LEGACY_AUTOSTART_DESKTOP_FILE_NAME);
+        let new_path = autostart_dir.join(AUTOSTART_DESKTOP_FILE_NAME);
+        let exec_bin = Path::new("/usr/bin/kurocat-wayland");
+
+        // 1. Legacy entry pointing to `kurocat-wayland` (bare, full path, quoted path, env wrapper)
+        // is cleaned up on both enable (`true`) and disable (`false`).
+        let legacy_wayland_cases = [
+            "[Desktop Entry]\nType=Application\nName=KuroCat Wayland\nExec=kurocat-wayland\n",
+            "[Desktop Entry]\nType=Application\nExec=/usr/bin/kurocat-wayland\n",
+            "[Desktop Entry]\nType=Application\nExec=\"/usr/bin/kurocat-wayland\"\n",
+            "[Desktop Entry]\nType=Application\nExec=\"/opt/kuro cat/kurocat-wayland\" --profile cat2\n",
+            "[Desktop Entry]\nType=Application\nExec=env WAYLAND_DISPLAY=wayland-1 /usr/bin/kurocat-wayland\n",
+        ];
+
+        for (idx, legacy_body) in legacy_wayland_cases.iter().enumerate() {
+            fs::write(&legacy_path, legacy_body).unwrap();
+            let enable = idx % 2 == 0;
+            sync_xdg_autostart_in(dir.path(), enable, exec_bin)
+                .expect("sync autostart while migrating legacy kurocat-wayland entry");
+            assert!(
+                !legacy_path.exists(),
+                "legacy kurocat-wayland autostart entry should be removed for case #{idx}:\n{legacy_body}"
+            );
+            assert_eq!(new_path.exists(), enable);
+        }
+
+        // 2. Official KuroCat `com.kurocat.pet.desktop` entries MUST remain 100% untouched
+        // byte-for-byte across both enable and disable syncs (even if an argument mentions kurocat-wayland).
+        let official_cases = [
+            "[Desktop Entry]\nType=Application\nName=KuroCat\nExec=/usr/bin/kurocat-pet\n",
+            "[Desktop Entry]\nType=Application\nName=KuroCat\nExec=kurocat-pet\n",
+            "[Desktop Entry]\nType=Application\nName=KuroCat\nExec=\"/usr/bin/kurocat-pet\" --autostart\n",
+            "[Desktop Entry]\nType=Application\nName=KuroCat\nExec=kurocat\n",
+            "[Desktop Entry]\nType=Application\nName=KuroCat\nExec=/home/user/Apps/KuroCat_0.3.0_amd64.AppImage\n",
+            "[Desktop Entry]\nType=Application\nName=KuroCat\nExec=/home/user/kurocat-wayland/kurocat-pet --tag kurocat-wayland\n",
+            "[Desktop Entry]\nType=Application\nName=KuroCat\n",
+        ];
+
+        for official_body in official_cases {
+            fs::write(&legacy_path, official_body).unwrap();
+
+            sync_xdg_autostart_in(dir.path(), true, exec_bin)
+                .expect("enable org.kurocat.wayland.desktop alongside official KuroCat");
+            assert!(new_path.exists());
+            assert!(
+                legacy_path.exists(),
+                "official KuroCat autostart entry must never be deleted:\n{official_body}"
+            );
+            assert_eq!(
+                fs::read_to_string(&legacy_path).unwrap(),
+                official_body,
+                "official KuroCat autostart entry must remain byte-for-byte identical"
+            );
+
+            sync_xdg_autostart_in(dir.path(), false, exec_bin)
+                .expect("disable org.kurocat.wayland.desktop alongside official KuroCat");
+            assert!(!new_path.exists());
+            assert!(
+                legacy_path.exists(),
+                "official KuroCat autostart entry must survive disabling kurocat-wayland:\n{official_body}"
+            );
+            assert_eq!(
+                fs::read_to_string(&legacy_path).unwrap(),
+                official_body,
+                "official KuroCat autostart entry must remain byte-for-byte identical after disable"
+            );
+        }
     }
 
     #[test]

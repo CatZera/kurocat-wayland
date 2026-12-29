@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "ksni",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "libc",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-input"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "evdev",
  "kurocat-core",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-panel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced",
  "kurocat-core",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cosmic-text 0.19.0",
  "glow",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-visit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "kurocat-core",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "kurocat-wayland"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "calloop 0.13.0",
  "kurocat-core",

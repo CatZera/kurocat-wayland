@@ -61,8 +61,8 @@ jobs:
             "${STAGE_DIR}/bin/kurocat-wayland"
           install -Dm644 packaging/icons/org.kurocat.wayland.svg \
             "${STAGE_DIR}/share/icons/hicolor/scalable/apps/org.kurocat.wayland.svg"
-          install -Dm644 packaging/com.kurocat.pet.desktop \
-            "${STAGE_DIR}/share/applications/com.kurocat.pet.desktop"
+          install -Dm644 packaging/org.kurocat.wayland.desktop \
+            "${STAGE_DIR}/share/applications/org.kurocat.wayland.desktop"
           install -Dm644 LICENSE \
             "${STAGE_DIR}/share/licenses/kurocat-wayland/LICENSE"
 

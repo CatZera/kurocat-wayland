@@ -10,7 +10,7 @@
     <a href="https://github.com/qianyiai/KuroCat"><img src="https://img.shields.io/badge/Upstream-qianyiai%2FKuroCat-d4f044?style=flat-square&amp;labelColor=18181b&amp;logo=github&amp;logoColor=ffffff" alt="Official Upstream Repo" height="22" /></a>
     <a href="https://github.com/CatZera/kurocat-wayland/releases/latest"><img src="https://img.shields.io/github/v/release/CatZera/kurocat-wayland?style=flat-square&amp;color=38bdf8&amp;labelColor=18181b" alt="Latest Release" height="22" /></a>
     <a href="https://github.com/CatZera/kurocat-wayland/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/CatZera/kurocat-wayland/ci.yml?branch=wayland&amp;style=flat-square&amp;label=CI&amp;labelColor=18181b" alt="CI Status" height="22" /></a>
-    <a href="#install"><img src="https://img.shields.io/badge/AUR-coming%20in%20v0.3.0-1793d1?style=flat-square&amp;labelColor=18181b&amp;logo=archlinux&amp;logoColor=1793d1" alt="AUR Package Coming in v0.3.0" height="22" /></a>
+    <a href="https://aur.archlinux.org/packages/kurocat-wayland-bin"><img src="https://img.shields.io/badge/AUR-kurocat--wayland--bin-1793d1?style=flat-square&amp;labelColor=18181b&amp;logo=archlinux&amp;logoColor=1793d1" alt="AUR Package" height="22" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/CatZera/kurocat-wayland?style=flat-square&amp;color=22c55e&amp;labelColor=18181b" alt="MIT License" height="22" /></a>
     <img src="https://img.shields.io/badge/Linux-Wayland%20Native-a78bfa?style=flat-square&amp;labelColor=18181b&amp;logo=linux&amp;logoColor=ffffff" alt="Linux Wayland Native" height="22" />
   </p>
@@ -54,32 +54,32 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🪟 原生 Wayland 浮层 &amp; 真分数缩放</h3>
-      <p>直连 <code>wlr-layer-shell</code>（GNOME 自动回退透明 <code>xdg_toplevel</code>），原生支持 <code>wp_fractional_scale_v1</code> 高分屏锐利显示、&lt;10 µs CPU 几何点击穿透（零 GPU 回读）、跨合成器 1:1 跟手拖拽与多显示器自动归位。</p>
+      <h3>🪟 原生 Wayland 浮层 &amp; 右键快捷菜单</h3>
+      <p>直连 <code>wlr-layer-shell</code>（GNOME 自动无边框回退 <code>xdg_toplevel</code>），原生支持 <code>wp_fractional_scale_v1</code> 分数缩放、&lt;10 µs CPU 几何点击穿透、跨合成器 1:1 拖拽与多显示器归位；右键主猫或访客猫即刻在光标处弹出守护进程内建 <code>xdg_popup</code> 快捷菜单（秒切花色/表情/停靠/道具，或一键直达面板指定标签页）。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🧊 2D ↔ 3D 免重启热切</h3>
-      <p>统一弹簧骨骼同步驱动 <code>tiny-skia</code> 2D 与 OpenGL ES 3.0 3D 梨形糯米团小猫（8 种内置花色、抬爪敲键与尾巴敲键、面朝猫咪机械键盘/触控板）。EGL 运行时按需加载，无 GPU 驱动的极简环境平滑回退 2D 永不崩溃。</p>
+      <h3>🧊 2D ↔ 3D 免重启热切 &amp; 3D 细节雕琢</h3>
+      <p>统一弹簧骨骼驱动 <code>tiny-skia</code> 2D 与按需 <code>dlopen</code> 的 OpenGL ES 3.0 3D 小猫（无 GPU 驱动自动平滑回退 2D）：8 种花色、抬爪/尾巴敲键、UV 雕刻金属闪光 3D 鱼形名牌（静置 0% 纹理上传）、可开关 <code>PlushShells</code> 绒毛层、肉垫/眉毛/<code>blep</code> 吐舌/眼线/异瞳与戴帽自动压耳贴合。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎀 衣橱装扮 &amp; 拖拽导入 <code>.glb</code></h3>
-      <p>开箱内置 10 款 3D 配饰与电竞耳机开关，支持槽位配色与锚点微调；把本地 <code>.glb</code> 模型直接拖进设置面板即可自动归一化上身，配置无损写入 <code>~/.config/kuro-cat-pet/wardrobe.json</code>。</p>
+      <h3>🎀 2D/3D 全对齐衣橱 · 贴纸 &amp; <code>.glb</code></h3>
+      <p>内置 12 款 2D/3D 同步配饰（含小鱼发夹 <code>fish-clip</code>、爱心腮红 <code>heart-blush</code>）与电竞耳机开关；支持拖拽导入纯本地 2D 贴纸（<code>.png</code>/<code>.webp</code>/<code>.jpg</code>，2D 与 3D 均可穿戴）、<code>procedural_3d</code> 动态侧车以及带 PBR 材质/sRGB 贴图/Mipmap/透明排序的 <code>.glb</code> 模型，无损读写 <code>~/.config/kuro-cat-pet/wardrobe.json</code>。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🚪 官方联机串门 100% 互通</h3>
-      <p>直连官方 <code>wss://*.kurocat.org</code> 串门房间，与官方客户端无缝互访（7 种停靠模式、6 种 3D 陪伴道具、摸猫互动、访客打字提示），遵守官方协议，不绕过任何官方付费或会员机制。</p>
+      <p>直连官方 <code>wss://*.kurocat.org</code> 串门房间，与官方客户端双向同步内置衣橱配饰与鱼形名牌（文字 + 7 种金属/珐琅材质），支持 7 种停靠模式、6 种陪伴道具、摸猫互动与访客打字提示，严守官方协议，绝不绕过任何官方付费或会员机制。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🕶️ Niri 0-FPS 全屏自动避让</h3>
-      <p>在 Niri 下自动监听 <code>$NIRI_SOCKET</code>，遇到全屏窗口、Overview 概览或自定义隐藏应用时自动 0 FPS 卸载避让并释放表面资源，退出后原位瞬间恢复。</p>
+      <h3>🕶️ 多合成器 0-FPS 全屏与应用避让</h3>
+      <p>在 Niri 下监听 <code>$NIRI_SOCKET</code>（全屏、Overview 与自定义隐藏应用），在 Hyprland、Sway、River、LabWC 下通过标准 <code>zwlr_foreign_toplevel_management_v1</code> 检测当前屏幕全屏与聚焦隐藏应用，自动 0 FPS 卸载浮层并在退出后原位恢复。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🪶 按需面板 · 零常驻 UI 内存</h3>
-      <p>内置程序化呼噜声与按键音效、系统托盘与开机自启；右键猫咪或点托盘按需拉起独立设置 / 装扮 / 串门面板，关闭即彻底退出，日常后台极度克制。</p>
+      <h3>🪶 按需面板 &amp; 官方客户端无损并存</h3>
+      <p>内置程序化呼噜声/按键音效、系统托盘与开机自启；<code>--panel</code> 设置/衣橱/串门窗口按需拉起、关闭即退，常驻 UI 内存为零。采用独立 <code>org.kurocat.wayland.desktop</code> 且零包冲突，可与官方 <code>kurocat-pet-bin</code> 同机并存、无损共享存档。</p>
     </td>
   </tr>
 </table>
@@ -95,8 +95,8 @@
 | **支持平台** | **Windows · macOS · Linux · Android 全平台** | 仅限 **Linux Wayland** |
 | **功能生态** | **完整生态**：钓鱼/水族箱小游戏、皮肤与技能广场、AI Agent 伴侣、OBS 源、云同步 | 专注 **纯桌面打字伴侣、2D/3D 换装与联机串门** |
 | **运行时栈** | Rust + Tauri v2 (WebView) | **纯 Rust 原生 Wayland**（零 GTK / WebKit / Tauri / XWayland） |
-| **Wayland 特性** | 通用跨平台窗口 | 原生 `wlr-layer-shell`、真分数缩放、Niri 0-FPS 自动隐藏 |
-| **互通与存档** | 官方标准 | **100% 联机互通**，无损共用 `~/.config/kuro-cat-pet/` |
+| **Wayland 特性** | 通用跨平台窗口 | 原生 `wlr-layer-shell`、真分数缩放、右键 `xdg_popup` 快捷菜单、多合成器 0-FPS 避让 |
+| **互通与存档** | 官方标准 | **100% 联机互通**（含内置配饰与名牌同步），可与官方包并存并无损共用 `~/.config/kuro-cat-pet/` |
 
 ---
 
@@ -106,9 +106,10 @@
 
 | 合成器 · Compositors | 协议模式 · Mode | 支持能力 · Capabilities |
 | :--- | :--- | :--- |
-| **Niri** (`25.x` / `26.04`+) | `wlr-layer-shell` + `$NIRI_SOCKET` | 完整 2D/3D 能力 + 全屏窗口 / Overview / 指定应用 **0 FPS 自动隐藏与恢复** |
-| **Hyprland · Sway · River · LabWC · KDE Plasma 6** | `wlr-layer-shell` | 完整 2D/3D 透明浮层、点击穿透、分数缩放、多显示器绑定、1:1 拖拽与原生中文输入法 |
-| **GNOME Wayland** (Mutter) | 透明 `xdg_toplevel` 回退 | 自动回退无边框透明窗口，支持合成器原生拖拽与完整功能 |
+| **Niri** (`25.x` / `26.04`+) | `wlr-layer-shell` + `$NIRI_SOCKET` | 完整 2D/3D 浮层、右键 `xdg_popup` 快捷菜单 + 全屏窗口 / Overview / 指定应用 **0 FPS 自动隐藏与恢复** |
+| **Hyprland · Sway · River · LabWC** | `wlr-layer-shell` + `wlr-foreign-toplevel` | 完整 2D/3D 浮层、右键 `xdg_popup` 快捷菜单、点击穿透、分数缩放、1:1 拖拽 + 当前屏幕全屏 / 聚焦指定应用 **0 FPS 自动隐藏与恢复** |
+| **KDE Plasma 6** (KWin) | `wlr-layer-shell` | 完整 2D/3D 透明浮层、右键 `xdg_popup` 快捷菜单、点击穿透、分数缩放、多显示器绑定、`Layer::Top` 全屏让位与原生中文输入法 |
+| **GNOME Wayland** (Mutter) | 透明 `xdg_toplevel` 回退 (**Graceful Fallback**) | 自动回退无边框透明窗口，支持右键 `xdg_popup` 快捷菜单、合成器原生拖拽与完整 2D/3D 换装串门功能 |
 
 ---
 
@@ -116,29 +117,23 @@
 
 ## 📦 快速安装 · Installation
 
-### Arch Linux（当前 `v0.2.0` 本地 `makepkg` · AUR 将随 `v0.3.0` 正式上架）
-
-> [!NOTE]
-> **`paru -S kurocat-wayland-bin` / `paru -S kurocat-wayland` 将随 `v0.3.0` 首次推送至 AUR**（届时同步补齐右键快捷弹出菜单、2D/3D 装扮对齐、更多 3D 细节与多合成器适配，并解除与官方 `kurocat-pet-bin` 的包冲突）。
-> 当前 `v0.2.0` 可直接用仓库内已校验好的 PKGBUILD 一键本地打包安装，或直接下载 GitHub Release 预编译包运行：
+### Arch Linux (AUR)
 
 ```bash
-# 方式 1：使用仓库内 PKGBUILD 本地安装（推荐 Arch Linux，自动处理依赖与桌面图标）
-git clone https://github.com/CatZera/kurocat-wayland.git
-cd kurocat-wayland/packaging/arch
-
 # 预编译二进制包（推荐 x86_64，免编译极速安装）
-makepkg -si -p PKGBUILD-bin
+paru -S kurocat-wayland-bin
 
-# 或从源码构建（支持 x86_64 / aarch64）
-makepkg -si
+# 或从源码编译构建（支持 x86_64 / aarch64）
+paru -S kurocat-wayland
 ```
+
+> `kurocat-wayland` / `kurocat-wayland-bin` 使用独立的 `org.kurocat.wayland.desktop` 与二进制名，与官方 AUR 包 `kurocat-pet-bin` **零文件冲突、可同机并存**并无损共用 `~/.config/kuro-cat-pet/`（请勿同时运行两个客户端读写同一默认存档；如需双开测试可使用 `kurocat-wayland --profile <name>`）。
 
 ### 通用 Linux (`x86_64` GitHub Release 预编译包)
 
 ```bash
-curl -LO https://github.com/CatZera/kurocat-wayland/releases/download/v0.2.0/kurocat-wayland-v0.2.0-x86_64-linux.tar.gz
-tar -xzf kurocat-wayland-v0.2.0-x86_64-linux.tar.gz
+curl -LO https://github.com/CatZera/kurocat-wayland/releases/download/v0.3.0/kurocat-wayland-v0.3.0-x86_64-linux.tar.gz
+tar -xzf kurocat-wayland-v0.3.0-x86_64-linux.tar.gz
 ./bin/kurocat-wayland
 ```
 
@@ -147,17 +142,34 @@ tar -xzf kurocat-wayland-v0.2.0-x86_64-linux.tar.gz
 ### 运行命令 · Usage
 
 ```bash
-# 启动桌面小黑猫
+# 启动桌面小黑猫（右键主猫或访客猫可呼出原生 xdg_popup 快捷菜单）
 kurocat-wayland
 
-# 打开设置 / 装扮 / 串门面板（右键猫咪或点击托盘图标亦可打开）
+# 按需打开独立设置 / 装扮 / 串门面板（亦可直接定位标签页：--tab settings|wardrobe|visit）
 kurocat-wayland --panel
 ```
 
 <details>
-<summary><strong>🛠️ 从源码手动编译（Arch / Debian / Ubuntu / 纯 2D 极简构建）</strong></summary>
+<summary><strong>🛠️ 本地 <code>makepkg</code> 打包与源码手动编译（Arch / Debian / Ubuntu / 纯 2D 极简构建）</strong></summary>
 
 <br />
+
+#### 使用仓库内 PKGBUILD 本地构建 Arch 安装包
+
+仓库内附带同步维护的 [`packaging/arch/PKGBUILD`](./packaging/arch/PKGBUILD) 与 [`packaging/arch/PKGBUILD-bin`](./packaging/arch/PKGBUILD-bin)：
+
+```bash
+git clone https://github.com/CatZera/kurocat-wayland.git
+cd kurocat-wayland/packaging/arch
+
+# 预编译二进制包（x86_64）
+makepkg -si -p PKGBUILD-bin
+
+# 或从源码编译打包（x86_64 / aarch64）
+makepkg -si
+```
+
+#### 从 Cargo 源码直接编译
 
 仅需 Rust stable 工具链与极简系统库（无需 GTK、WebKit、Node.js 或 EGL 开发头文件）：
 
@@ -165,14 +177,12 @@ kurocat-wayland --panel
 - **Debian / Ubuntu**：`libwayland-dev libxkbcommon-dev libasound2-dev pkg-config`（3D 运行时可选：`libegl1 libgles2 libwayland-egl1`）
 
 ```bash
-# 默认完整构建（含 2D + 3D + Wardrobe .glb 导入）
+# 默认完整构建（含 2D + dlopen 3D + Wardrobe 贴纸/.glb 导入）
 cargo build --release --locked --bin kurocat-wayland
 
 # 纯 2D 极简构建（彻底剔除 3D 与 glTF 依赖）
 cargo build --release --locked --no-default-features --bin kurocat-wayland
 ```
-
-仓库内亦附带 Arch 打包脚本：[`packaging/arch/PKGBUILD`](./packaging/arch/PKGBUILD) 与 [`packaging/arch/PKGBUILD-bin`](./packaging/arch/PKGBUILD-bin)。
 
 </details>
 
@@ -192,15 +202,15 @@ sudo usermod -aG input "$USER"
 sudo setfacl -m "u:${USER}:r" /dev/input/event*
 ```
 
-> 即使未授予 `input` 权限，小猫仍可正常启动（2D/3D 渲染、换装、抚摸、拖拽与联机串门均不受影响）。
+> 即使未授予 `input` 权限，小猫仍可正常启动（2D/3D 渲染、右键菜单、换装、抚摸、拖拽与联机串门均不受影响）。
 
 <details>
 <summary><strong>💬 <code>fcitx5</code> 中文输入法聊天气泡说明</strong></summary>
 
 <br />
 
-- **桌宠内联聊天**：左键点击猫咪桌面的小键盘或名牌即可呼出内联输入框，支持 `fcitx5` Wayland 原生输入（`Enter` 发送、`Esc` 关闭）。
-- **面板快捷聊天**：如当前合成器不支持浮层输入法聚焦，可在 `kurocat-wayland --panel` 的「🚪 串门 · Visit」页底部直接使用快捷聊天框。
+- **桌宠内联聊天**：左键点击猫咪桌面的小键盘或名牌（或在右键快捷菜单点击「内联聊天」）即可呼出内联输入框，支持 `fcitx5` Wayland 原生输入（`Enter` 发送、`Esc` 关闭）。
+- **面板快捷聊天**：如当前合成器不支持浮层输入法聚焦，可在 `kurocat-wayland --panel --tab visit` 底部直接使用快捷聊天框。
 
 </details>
 
