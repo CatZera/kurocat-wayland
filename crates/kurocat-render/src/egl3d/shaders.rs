@@ -547,6 +547,7 @@ uniform vec4 u_style;
 uniform vec4 u_expr_a;
 // u_expr_b = (squint, love, dizzy, dizzy_phase)
 uniform vec4 u_expr_b;
+uniform float u_eyeliner_amt;
 uniform float u_blush_alpha;
 uniform float u_opacity;
 
@@ -719,6 +720,12 @@ void main() {
 
     float limbal = smoothstep(0.84, 0.98, r);
     col = mix(col, col * 0.52 + vec3(0.01), limbal * u_style.z);
+    if (u_eyeliner_amt > 0.01) {
+        float liner_start = mix(0.87, 0.81, smoothstep(-0.35, 0.65, p.y));
+        float liner_ring = smoothstep(liner_start, 0.96, r);
+        vec3 liner_col = mix(u_pupil_col, u_lid_col, 0.30);
+        col = mix(col, liner_col, liner_ring * u_eyeliner_amt * 0.88);
+    }
 
     // Gaze-shifted pupil strictly clipped inside iris
     vec2 pd = (p - u_pupil_center) / max(u_pupil_rad, vec2(0.06));
@@ -801,14 +808,15 @@ void main() {
 }
 "#;
 
-/// Studio-lit metallic / satin / matte solid vertex shader for nose, mouth, whiskers,
-/// collar strap, metallic bell, collar-hung fish pendulum name tag, and placeholder desk surface.
+/// Studio-lit metallic / satin / matte solid vertex shader for nose, mouth, whiskers, eyebrows,
+/// paw pads, blep tongue, collar strap, metallic bell, and UV-mapped engraved 3D fish name tag.
 pub const SOLID_VERT_SRC: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
 
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_rest;
 
 uniform mat4 u_model_view;
 uniform mat4 u_proj;
@@ -816,22 +824,27 @@ uniform mat3 u_normal_mat;
 
 out vec3 v_normal_view;
 out vec3 v_view_dir;
+out vec3 v_uv_mask;
 
 void main() {
     vec4 mv = u_model_view * vec4(a_pos, 1.0);
     v_normal_view = normalize(u_normal_mat * a_normal);
     v_view_dir = normalize(-mv.xyz);
+    v_uv_mask = a_rest;
     gl_Position = u_proj * mv;
 }
 "#;
 
-/// Studio-lit metallic / satin / matte solid fragment shader (`#version 300 es`).
+/// Studio-lit metallic / satin / matte solid fragment shader (`#version 300 es`) with an
+/// UV-mapped engraved fish-tag plaque branch (`u_tag_mode > 0.5 && v_uv_mask.z > 0.5`) that
+/// samples the cached `u_tag_tex` inscription and sweeps a diagonal metallic glint (`u_glint`).
 pub const SOLID_FRAG_SRC: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
 
 in vec3 v_normal_view;
 in vec3 v_view_dir;
+in vec3 v_uv_mask;
 
 uniform vec3 u_base_rgb;
 uniform vec3 u_rim_rgb;
@@ -839,24 +852,260 @@ uniform vec3 u_rim_rgb;
 uniform vec3 u_mat_params;
 uniform float u_opacity;
 uniform float u_alpha;
+uniform float u_tag_mode;
+uniform sampler2D u_tag_tex;
+uniform float u_glint;
+uniform float u_dark_face;
 
 out vec4 frag_color;
 
 void main() {
     vec3 n = normalize(v_normal_view);
+    if (!gl_FrontFacing) {
+        n = -n;
+    }
     vec3 v = normalize(v_view_dir);
     vec3 l = normalize(vec3(-0.32, 0.74, 0.58));
 
-    float ndl = dot(n, l);
-    float wrap = clamp(ndl * 0.48 + 0.62, 0.28, 1.16);
-    vec3 col = u_base_rgb * mix(0.66, 1.14, wrap);
+    vec3 col;
+    if (u_tag_mode > 0.5 && v_uv_mask.z > 0.5) {
+        vec3 tex_col = texture(u_tag_tex, clamp(v_uv_mask.xy, 0.0, 1.0)).rgb;
+        float lum = dot(tex_col, vec3(0.299, 0.587, 0.114));
+        float plate_mask = (u_dark_face < 0.5)
+            ? smoothstep(0.16, 0.44, lum)
+            : (1.0 - smoothstep(0.55, 0.82, lum));
 
-    vec3 h = normalize(l + v);
-    float spec = pow(max(dot(n, h), 0.0), max(u_mat_params.y, 2.0)) * u_mat_params.x;
-    float fres = pow(1.0 - max(dot(n, v), 0.0), 2.4) * u_mat_params.z;
-    col = clamp(col + vec3(spec) + u_rim_rgb * fres, 0.0, 1.0);
+        float ndl = dot(n, l);
+        float wrap = clamp(ndl * 0.28 + 0.78, 0.68, 1.08);
+        col = tex_col * mix(1.0, mix(0.88, 1.08, wrap), plate_mask);
+
+        vec3 h = normalize(l + v);
+        float spec = pow(max(dot(n, h), 0.0), max(u_mat_params.y, 2.0)) * u_mat_params.x * 0.44 * plate_mask;
+        float fres = pow(1.0 - max(dot(n, v), 0.0), 2.6) * u_mat_params.z * 0.38 * plate_mask;
+        col += vec3(spec) + u_rim_rgb * fres;
+
+        float diag = v_uv_mask.x * 0.85 + v_uv_mask.y * 0.45;
+        float glint_band = exp(-pow((diag - u_glint) * 7.2, 2.0));
+        col += vec3(1.0, 0.96, 0.84) * glint_band * 0.44 * plate_mask;
+        col = clamp(col, 0.0, 1.0);
+    } else {
+        float ndl = dot(n, l);
+        float wrap = clamp(ndl * 0.48 + 0.62, 0.28, 1.16);
+        col = u_base_rgb * mix(0.66, 1.14, wrap);
+
+        vec3 h = normalize(l + v);
+        float spec = pow(max(dot(n, h), 0.0), max(u_mat_params.y, 2.0)) * u_mat_params.x;
+        float fres = pow(1.0 - max(dot(n, v), 0.0), 2.4) * u_mat_params.z;
+        col = clamp(col + vec3(spec) + u_rim_rgb * fres, 0.0, 1.0);
+    }
 
     float eff_a = clamp(u_alpha * u_opacity, 0.0, 1.0);
+    frag_color = vec4(col * eff_a, eff_a);
+}
+"#;
+
+/// Volumetric multi-layer plush fur shell vertex shader (`PlushShells`, `#version 300 es`).
+///
+/// Shares the exact `PART_BODY` GPU spine bend, breathing swell, torso compacting, and `YXZ` head
+/// rotation uniforms as [`FUR_VERT_SRC`] while scaling normal extrusion by `u_shell_scale` and
+/// forwarding CPU face-cleared `v_fluff_mask` (`a_meta.x`).
+pub const PLUSH_SHELL_VERT_SRC: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_rest;
+layout(location = 3) in vec2 a_meta;
+
+uniform mat4 u_model_view;
+uniform mat4 u_proj;
+uniform mat3 u_normal_mat;
+uniform vec4 u_bend;
+uniform vec3 u_head_rot;
+uniform vec3 u_torso_extra;
+uniform float u_shell_scale;
+
+out vec3 v_rest;
+out vec3 v_normal_view;
+out vec3 v_view_dir;
+out float v_fluff_mask;
+out float v_part_id;
+
+void main() {
+    v_rest = a_rest;
+    v_fluff_mask = a_meta.x;
+    v_part_id = a_meta.y;
+
+    vec3 local_pos = mix(a_rest, a_pos, u_shell_scale);
+    vec3 local_nrm = a_normal;
+
+    if (a_meta.y < 0.5) {
+        const float HEAD_CY = 1.56;
+        const float BODY_H = 1.98;
+        const float W_HEAD = 0.9446710;
+        const float S_HEAD = 0.8620741;
+
+        float x0 = local_pos.x;
+        float y0 = local_pos.y;
+        float z0 = local_pos.z;
+
+        float head_w = smoothstep(1.14, 1.44, y0);
+        float s_spine = smoothstep(0.14, 1.75, y0);
+        float w_torso = pow(max(0.0, s_spine), 1.45);
+        float w = mix(w_torso, W_HEAD, head_w);
+        float sw = smoothstep(0.18, BODY_H, y0);
+        float head_sink_y = HEAD_CY * (1.0 - u_bend.z * S_HEAD);
+        float swell = 1.0 + u_bend.w * (1.0 - smoothstep(0.65, 1.30, y0)) * smoothstep(0.0, 0.25, y0);
+
+        vec3 p_def = vec3(x0 * swell, y0, z0 * swell);
+
+        float torso_t = clamp((1.14 - y0) / 1.14, 0.0, 1.0);
+        if (torso_t > 0.0001) {
+            float rump_w = smoothstep(0.0, 1.0, torso_t);
+            float compact_w = smoothstep(0.0, 0.42, torso_t);
+            float slim_mul = 1.0 - u_torso_extra.z * compact_w;
+            p_def.x *= slim_mul;
+            p_def.z *= (slim_mul + u_torso_extra.y * rump_w);
+            p_def.y -= u_torso_extra.x * rump_w;
+        }
+
+        if (head_w > 0.001) {
+            float ax = u_head_rot.x * head_w;
+            float ay = u_head_rot.y * head_w;
+            float az = u_head_rot.z * head_w;
+            float cx = cos(ax), sx = sin(ax);
+            float cy = cos(ay), sy = sin(ay);
+            float cz = cos(az), sz = sin(az);
+            mat3 rot = mat3(
+                cy * cz + sy * sx * sz,   cx * sz,   -sy * cz + cy * sx * sz,
+               -cy * sz + sy * sx * cz,   cx * cz,    sy * sz + cy * sx * cz,
+                sy * cx,                 -sx,         cy * cx
+            );
+            vec3 rel = vec3(p_def.x, p_def.y - HEAD_CY, p_def.z);
+            rel = rot * rel;
+            p_def = vec3(rel.x, rel.y + HEAD_CY, rel.z);
+            local_nrm = rot * local_nrm;
+        }
+
+        float torso_y = p_def.y * (1.0 - u_bend.z * sw);
+        float head_rigid_y = p_def.y - HEAD_CY + head_sink_y;
+        local_pos = vec3(
+            p_def.x + u_bend.x * w,
+            mix(torso_y, head_rigid_y, head_w),
+            p_def.z + u_bend.y * w
+        );
+    }
+
+    v_normal_view = normalize(u_normal_mat * local_nrm);
+    vec4 mv = u_model_view * vec4(local_pos, 1.0);
+    v_view_dir = normalize(-mv.xyz);
+    gl_Position = u_proj * mv;
+}
+"#;
+
+/// Volumetric multi-layer plush fur shell fragment shader (`PlushShells`, `#version 300 es`) with
+/// drooping multi-octave 3D fur strand noise, alpha-feathered silhouette tufts, breed-matched coat
+/// tinting, and premultiplied RGBA8 compositing.
+pub const PLUSH_SHELL_FRAG_SRC: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+
+in vec3 v_rest;
+in vec3 v_normal_view;
+in vec3 v_view_dir;
+in float v_fluff_mask;
+in float v_part_id;
+
+uniform vec3 u_fur;
+uniform vec3 u_light;
+uniform vec3 u_point;
+uniform vec3 u_ear_outer;
+uniform vec4 u_flags_b;
+uniform float u_ear_outer_amt;
+uniform float u_plush_amt;
+uniform float u_plush_silver;
+uniform float u_shell_frac;
+uniform float u_opacity;
+
+out vec4 frag_color;
+
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.897, 441.423, 437.195));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i);
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+
+void main() {
+    if (u_plush_amt < 0.01 || v_fluff_mask < 0.04) {
+        discard;
+    }
+
+    vec3 p = v_rest;
+    vec3 n = normalize(v_normal_view);
+    vec3 v = normalize(v_view_dir);
+    float ndv = clamp(dot(n, v), 0.0, 1.0);
+
+    // Drooping multi-octave 3D fur strands narrowing into fine soft tips on outer shells
+    vec3 sample_p = p + vec3(0.0, u_shell_frac * 0.024, 0.0);
+    float clump = vnoise3(vec3(sample_p.x * 16.0, sample_p.y * 8.5, sample_p.z * 16.0));
+    float strand = vnoise3(vec3(sample_p.x * 34.0, sample_p.y * 22.0, sample_p.z * 34.0));
+    float density = clump * 0.58 + strand * 0.42;
+
+    float cutoff = mix(0.28, 0.64, u_shell_frac);
+    float alpha = smoothstep(cutoff - 0.14, cutoff + 0.16, density);
+    alpha *= mix(0.54, 0.24, u_shell_frac) * clamp(v_fluff_mask, 0.0, 1.25) * u_plush_amt;
+    float rim_boost = mix(0.60, 1.34, pow(1.0 - ndv, 1.15));
+    alpha = clamp(alpha * rim_boost, 0.0, 0.76);
+    if (alpha < 0.02) {
+        discard;
+    }
+
+    vec3 col = u_fur;
+    bool is_ear = v_part_id > 0.5;
+    float points = u_flags_b.y;
+    if (is_ear) {
+        float ear_y = smoothstep(0.01, 0.16, abs(p.y));
+        col = mix(col, u_point, ear_y * points);
+        col = mix(col, u_ear_outer, u_ear_outer_amt * ear_y);
+    } else if (points > 0.01) {
+        vec3 hp = vec3(p.x / 0.62, (p.y - 1.56) / 0.44, p.z / 0.50);
+        float head_zone = smoothstep(1.22, 1.42, p.y);
+        float mask_dist = length((hp.xy - vec2(0.0, 0.08)) / vec2(0.95, 0.86));
+        float face_pt = (1.0 - smoothstep(0.62, 1.04, mask_dist))
+            * smoothstep(-0.35, 0.05, hp.y)
+            * smoothstep(-0.08, 0.25, hp.z)
+            * head_zone;
+        col = mix(col, u_point, face_pt * points);
+    }
+
+    float key_lit = dot(n, vec3(-0.2785, 0.7361, 0.6167));
+    float wrap = key_lit * 0.5 + 0.5;
+    col *= mix(0.85, 1.10, smoothstep(0.12, 0.92, wrap));
+    col *= mix(0.94, 1.18, u_shell_frac);
+    col += vec3(0.064, 0.074, 0.092) * u_shell_frac * (0.45 + 0.55 * (1.0 - ndv)) * u_plush_silver * u_plush_amt;
+    col = clamp(col, 0.0, 1.0);
+
+    float eff_a = clamp(alpha * u_opacity, 0.0, 1.0);
     frag_color = vec4(col * eff_a, eff_a);
 }
 "#;

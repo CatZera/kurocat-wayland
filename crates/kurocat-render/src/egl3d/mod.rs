@@ -7,6 +7,7 @@
 
 pub mod cat_mesh;
 pub mod dlopen;
+pub mod fish_tag;
 pub mod glb_gpu;
 pub mod glb_loader;
 pub mod mesh;
@@ -21,8 +22,17 @@ use std::ffi::{c_int, c_void};
 
 use glow::HasContext;
 
-pub use cat_mesh::{cat_anchors_for_scene, cat_anchors_from_pose, CatAnchors3d};
+pub use cat_mesh::{
+    build_plush_shells_mesh_3d, cat_anchors_for_scene, cat_anchors_from_pose,
+    evaluate_body_plush_fluff_mask, evaluate_ear_plush_fluff_mask, evaluate_fish_tag_glint,
+    CatAnchors3d, PlushShellsMesh3d, BASE_PLUSH_SHELL_THICKNESS, BODY_PLUSH_SHELL_FRACS,
+    EAR_PLUSH_SHELL_FRACS,
+};
 pub use dlopen::{DynamicEglLibs, EglError, DEFAULT_EGL_SONAMES, DEFAULT_WAYLAND_EGL_SONAMES};
+pub use fish_tag::{
+    fish_tag_is_dark_face, rasterize_engraved_fish_tag_rgba8, EngravedFishTagImage,
+    FishTagGpuCache, FISH_TAG_TEX_HEIGHT, FISH_TAG_TEX_WIDTH, MAX_CACHED_FISH_TAG_TEXTURES,
+};
 pub use glb_loader::{
     evaluate_glb_slot_model_matrix, load_rigid_glb_for_slot, slot_target_extent, DecodedGlbTexture,
     GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
@@ -53,8 +63,8 @@ use mesh::{hex_rgb, mat4_identity, mat4_mul, msaa_sample_candidates, normal_mat3
 use props_mesh::{build_scene_props_mesh_3d, PropsMeshBuffer3d, PROP_VERTEX_FLOATS};
 use shaders::{
     EYE_FRAG_SRC, EYE_VERT_SRC, FUR_FRAG_SRC, FUR_VERT_SRC, GLB_FRAG_SRC, GLB_VERT_SRC,
-    OVERLAY_FRAG_SRC, OVERLAY_VERT_SRC, PROP_FRAG_SRC, PROP_VERT_SRC, SOLID_FRAG_SRC,
-    SOLID_VERT_SRC,
+    OVERLAY_FRAG_SRC, OVERLAY_VERT_SRC, PLUSH_SHELL_FRAG_SRC, PLUSH_SHELL_VERT_SRC, PROP_FRAG_SRC,
+    PROP_VERT_SRC, SOLID_FRAG_SRC, SOLID_VERT_SRC,
 };
 
 use crate::renderer::{PresentGeometry, PresentSurfaceId, RenderScene, WaylandEglHandles};
@@ -108,6 +118,7 @@ struct EyeProgramLocations {
     u_style: Option<glow::UniformLocation>,
     u_expr_a: Option<glow::UniformLocation>,
     u_expr_b: Option<glow::UniformLocation>,
+    u_eyeliner_amt: Option<glow::UniformLocation>,
     u_blush_alpha: Option<glow::UniformLocation>,
     u_opacity: Option<glow::UniformLocation>,
 }
@@ -122,6 +133,31 @@ struct SolidProgramLocations {
     u_mat_params: Option<glow::UniformLocation>,
     u_opacity: Option<glow::UniformLocation>,
     u_alpha: Option<glow::UniformLocation>,
+    u_tag_mode: Option<glow::UniformLocation>,
+    u_tag_tex: Option<glow::UniformLocation>,
+    u_glint: Option<glow::UniformLocation>,
+    u_dark_face: Option<glow::UniformLocation>,
+}
+
+struct PlushProgramLocations {
+    program: glow::Program,
+    u_model_view: Option<glow::UniformLocation>,
+    u_proj: Option<glow::UniformLocation>,
+    u_normal_mat: Option<glow::UniformLocation>,
+    u_bend: Option<glow::UniformLocation>,
+    u_head_rot: Option<glow::UniformLocation>,
+    u_torso_extra: Option<glow::UniformLocation>,
+    u_shell_scale: Option<glow::UniformLocation>,
+    u_fur: Option<glow::UniformLocation>,
+    u_light: Option<glow::UniformLocation>,
+    u_point: Option<glow::UniformLocation>,
+    u_ear_outer: Option<glow::UniformLocation>,
+    u_flags_b: Option<glow::UniformLocation>,
+    u_ear_outer_amt: Option<glow::UniformLocation>,
+    u_plush_amt: Option<glow::UniformLocation>,
+    u_plush_silver: Option<glow::UniformLocation>,
+    u_shell_frac: Option<glow::UniformLocation>,
+    u_opacity: Option<glow::UniformLocation>,
 }
 
 struct PropProgramLocations {
@@ -135,6 +171,7 @@ struct PropProgramLocations {
 struct GlPipelineState {
     gl: glow::Context,
     fur: FurProgramLocations,
+    plush: PlushProgramLocations,
     eye: EyeProgramLocations,
     solid: SolidProgramLocations,
     prop: PropProgramLocations,
@@ -143,6 +180,13 @@ struct GlPipelineState {
     static_vbo: glow::Buffer,
     static_ibo: glow::Buffer,
     static_mesh: StaticCatMesh3d,
+
+    plush_vao: glow::VertexArray,
+    plush_vbo: glow::Buffer,
+    plush_ibo: glow::Buffer,
+    plush_mesh: PlushShellsMesh3d,
+
+    fish_tag_cache: FishTagGpuCache,
 
     wardrobe_vao: glow::VertexArray,
     wardrobe_vbo: glow::Buffer,
@@ -856,9 +900,9 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         )));
     }
 
-    let mut compiled_programs: Vec<glow::Program> = Vec::with_capacity(6);
-    let mut created_vaos: Vec<glow::VertexArray> = Vec::with_capacity(5);
-    let mut created_buffers: Vec<glow::Buffer> = Vec::with_capacity(8);
+    let mut compiled_programs: Vec<glow::Program> = Vec::with_capacity(7);
+    let mut created_vaos: Vec<glow::VertexArray> = Vec::with_capacity(6);
+    let mut created_buffers: Vec<glow::Buffer> = Vec::with_capacity(10);
 
     let compile_tracked = |vert: &str,
                            frag: &str,
@@ -870,22 +914,37 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         Ok(prog)
     };
 
-    let programs_res = (|| -> Result<
-        (
-            glow::Program,
-            glow::Program,
-            glow::Program,
-            glow::Program,
-            glow::Program,
-            glow::Program,
-        ),
-        EglError,
-    > {
-        let fur_prog = compile_tracked(FUR_VERT_SRC, FUR_FRAG_SRC, "cat_fur_3d", &mut compiled_programs)?;
-        let eye_prog = compile_tracked(EYE_VERT_SRC, EYE_FRAG_SRC, "cat_eye_3d", &mut compiled_programs)?;
-        let solid_prog =
-            compile_tracked(SOLID_VERT_SRC, SOLID_FRAG_SRC, "cat_solid_3d", &mut compiled_programs)?;
-        let prop_prog = compile_tracked(PROP_VERT_SRC, PROP_FRAG_SRC, "cat_props_3d", &mut compiled_programs)?;
+    let programs_res = (|| -> Result<[glow::Program; 7], EglError> {
+        let fur_prog = compile_tracked(
+            FUR_VERT_SRC,
+            FUR_FRAG_SRC,
+            "cat_fur_3d",
+            &mut compiled_programs,
+        )?;
+        let plush_prog = compile_tracked(
+            PLUSH_SHELL_VERT_SRC,
+            PLUSH_SHELL_FRAG_SRC,
+            "cat_plush_shell_3d",
+            &mut compiled_programs,
+        )?;
+        let eye_prog = compile_tracked(
+            EYE_VERT_SRC,
+            EYE_FRAG_SRC,
+            "cat_eye_3d",
+            &mut compiled_programs,
+        )?;
+        let solid_prog = compile_tracked(
+            SOLID_VERT_SRC,
+            SOLID_FRAG_SRC,
+            "cat_solid_3d",
+            &mut compiled_programs,
+        )?;
+        let prop_prog = compile_tracked(
+            PROP_VERT_SRC,
+            PROP_FRAG_SRC,
+            "cat_props_3d",
+            &mut compiled_programs,
+        )?;
         let overlay_program = compile_tracked(
             OVERLAY_VERT_SRC,
             OVERLAY_FRAG_SRC,
@@ -898,17 +957,18 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             "wardrobe_glb_3d",
             &mut compiled_programs,
         )?;
-        Ok((
+        Ok([
             fur_prog,
+            plush_prog,
             eye_prog,
             solid_prog,
             prop_prog,
             overlay_program,
             glb_program,
-        ))
+        ])
     })();
 
-    let (fur_prog, eye_prog, solid_prog, prop_prog, overlay_program, glb_program) =
+    let [fur_prog, plush_prog, eye_prog, solid_prog, prop_prog, overlay_program, glb_program] =
         match programs_res {
             Ok(progs) => progs,
             Err(err) => {
@@ -921,11 +981,12 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         };
 
     let static_mesh = build_static_cat_mesh_3d();
+    let plush_mesh = build_plush_shells_mesh_3d();
     let wardrobe_mesh = build_static_wardrobe_mesh_3d();
     let dynamic_scratch = DynamicCatMesh3d::with_capacity();
     let props_scratch = PropsMeshBuffer3d::with_capacity();
-    let init_dyn_vbo_bytes = 1_400 * CAT_VERTEX_FLOATS * core::mem::size_of::<f32>();
-    let init_dyn_ibo_bytes = 8_400 * core::mem::size_of::<u16>();
+    let init_dyn_vbo_bytes = 1_500 * CAT_VERTEX_FLOATS * core::mem::size_of::<f32>();
+    let init_dyn_ibo_bytes = 9_000 * core::mem::size_of::<u16>();
     let init_props_vbo_bytes = 4_200 * PROP_VERTEX_FLOATS * core::mem::size_of::<f32>();
     let init_props_ibo_bytes = 14_000 * core::mem::size_of::<u16>();
 
@@ -942,6 +1003,9 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         props_vao: glow::VertexArray,
         props_vbo: glow::Buffer,
         props_ibo: glow::Buffer,
+        plush_vao: glow::VertexArray,
+        plush_vbo: glow::Buffer,
+        plush_ibo: glow::Buffer,
         overlay_vao: glow::VertexArray,
     }
 
@@ -974,6 +1038,10 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             let props_vao = alloc_vao()?;
             let props_vbo = alloc_buf()?;
             let props_ibo = alloc_buf()?;
+
+            let plush_vao = alloc_vao()?;
+            let plush_vbo = alloc_buf()?;
+            let plush_ibo = alloc_buf()?;
 
             let overlay_vao = alloc_vao()?;
 
@@ -1047,6 +1115,24 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             configure_prop_vertex_attribs(&gl);
             gl.bind_vertex_array(None);
 
+            // Static volumetric PlushShells VAO upload & matching cat vertex attribute layout
+            gl.bind_vertex_array(Some(plush_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(plush_vbo));
+            let p_vert_bytes = core::slice::from_raw_parts(
+                plush_mesh.vertices.as_ptr().cast::<u8>(),
+                plush_mesh.vertices.len() * core::mem::size_of::<f32>(),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, p_vert_bytes, glow::STATIC_DRAW);
+
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(plush_ibo));
+            let p_idx_bytes = core::slice::from_raw_parts(
+                plush_mesh.indices.as_ptr().cast::<u8>(),
+                plush_mesh.indices.len() * core::mem::size_of::<u16>(),
+            );
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, p_idx_bytes, glow::STATIC_DRAW);
+            configure_cat_vertex_attribs(&gl);
+            gl.bind_vertex_array(None);
+
             Ok(AllocatedPipelineBuffers {
                 static_vao,
                 static_vbo,
@@ -1060,6 +1146,9 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
                 props_vao,
                 props_vbo,
                 props_ibo,
+                plush_vao,
+                plush_vbo,
+                plush_ibo,
                 overlay_vao,
             })
         })()
@@ -1078,6 +1167,9 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         props_vao,
         props_vbo,
         props_ibo,
+        plush_vao,
+        plush_vbo,
+        plush_ibo,
         overlay_vao,
     } = match alloc_res {
         Ok(handles) => handles,
@@ -1096,7 +1188,7 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
     };
 
     // SAFETY: Valid linked shader programs on current GLES 3.0 context.
-    let (fur, eye, solid, prop, u_overlay_tex, glb_cache) = unsafe {
+    let (fur, plush, eye, solid, prop, u_overlay_tex, glb_cache) = unsafe {
         let fur = FurProgramLocations {
             program: fur_prog,
             u_model_view: gl.get_uniform_location(fur_prog, "u_model_view"),
@@ -1122,6 +1214,27 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             u_opacity: gl.get_uniform_location(fur_prog, "u_opacity"),
         };
 
+        let plush = PlushProgramLocations {
+            program: plush_prog,
+            u_model_view: gl.get_uniform_location(plush_prog, "u_model_view"),
+            u_proj: gl.get_uniform_location(plush_prog, "u_proj"),
+            u_normal_mat: gl.get_uniform_location(plush_prog, "u_normal_mat"),
+            u_bend: gl.get_uniform_location(plush_prog, "u_bend"),
+            u_head_rot: gl.get_uniform_location(plush_prog, "u_head_rot"),
+            u_torso_extra: gl.get_uniform_location(plush_prog, "u_torso_extra"),
+            u_shell_scale: gl.get_uniform_location(plush_prog, "u_shell_scale"),
+            u_fur: gl.get_uniform_location(plush_prog, "u_fur"),
+            u_light: gl.get_uniform_location(plush_prog, "u_light"),
+            u_point: gl.get_uniform_location(plush_prog, "u_point"),
+            u_ear_outer: gl.get_uniform_location(plush_prog, "u_ear_outer"),
+            u_flags_b: gl.get_uniform_location(plush_prog, "u_flags_b"),
+            u_ear_outer_amt: gl.get_uniform_location(plush_prog, "u_ear_outer_amt"),
+            u_plush_amt: gl.get_uniform_location(plush_prog, "u_plush_amt"),
+            u_plush_silver: gl.get_uniform_location(plush_prog, "u_plush_silver"),
+            u_shell_frac: gl.get_uniform_location(plush_prog, "u_shell_frac"),
+            u_opacity: gl.get_uniform_location(plush_prog, "u_opacity"),
+        };
+
         let eye = EyeProgramLocations {
             program: eye_prog,
             u_mvp: gl.get_uniform_location(eye_prog, "u_mvp"),
@@ -1136,6 +1249,7 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             u_style: gl.get_uniform_location(eye_prog, "u_style"),
             u_expr_a: gl.get_uniform_location(eye_prog, "u_expr_a"),
             u_expr_b: gl.get_uniform_location(eye_prog, "u_expr_b"),
+            u_eyeliner_amt: gl.get_uniform_location(eye_prog, "u_eyeliner_amt"),
             u_blush_alpha: gl.get_uniform_location(eye_prog, "u_blush_alpha"),
             u_opacity: gl.get_uniform_location(eye_prog, "u_opacity"),
         };
@@ -1150,6 +1264,10 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
             u_mat_params: gl.get_uniform_location(solid_prog, "u_mat_params"),
             u_opacity: gl.get_uniform_location(solid_prog, "u_opacity"),
             u_alpha: gl.get_uniform_location(solid_prog, "u_alpha"),
+            u_tag_mode: gl.get_uniform_location(solid_prog, "u_tag_mode"),
+            u_tag_tex: gl.get_uniform_location(solid_prog, "u_tag_tex"),
+            u_glint: gl.get_uniform_location(solid_prog, "u_glint"),
+            u_dark_face: gl.get_uniform_location(solid_prog, "u_dark_face"),
         };
 
         let prop = PropProgramLocations {
@@ -1162,12 +1280,13 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
 
         let u_overlay_tex = gl.get_uniform_location(overlay_program, "u_overlay_tex");
         let glb_cache = GlbGpuCache::new(&gl, glb_program);
-        (fur, eye, solid, prop, u_overlay_tex, glb_cache)
+        (fur, plush, eye, solid, prop, u_overlay_tex, glb_cache)
     };
 
     Ok(GlPipelineState {
         gl,
         fur,
+        plush,
         eye,
         solid,
         prop,
@@ -1175,6 +1294,11 @@ fn init_gl_pipeline_from_libs(libs: &DynamicEglLibs) -> Result<GlPipelineState, 
         static_vbo,
         static_ibo,
         static_mesh,
+        plush_vao,
+        plush_vbo,
+        plush_ibo,
+        plush_mesh,
+        fish_tag_cache: FishTagGpuCache::new(),
         wardrobe_vao,
         wardrobe_vbo,
         wardrobe_ibo,
@@ -1340,6 +1464,19 @@ unsafe fn set_fur_model(
     let nrm = normal_mat3_from_mat4(mv);
     gl.uniform_matrix_4_f32_slice(fur.u_model_view.as_ref(), false, &mv);
     gl.uniform_matrix_3_f32_slice(fur.u_normal_mat.as_ref(), false, &nrm);
+}
+
+#[inline]
+unsafe fn set_plush_model(
+    gl: &glow::Context,
+    plush: &PlushProgramLocations,
+    view: [f32; 16],
+    model: [f32; 16],
+) {
+    let mv = mat4_mul(view, model);
+    let nrm = normal_mat3_from_mat4(mv);
+    gl.uniform_matrix_4_f32_slice(plush.u_model_view.as_ref(), false, &mv);
+    gl.uniform_matrix_3_f32_slice(plush.u_normal_mat.as_ref(), false, &nrm);
 }
 
 #[inline]
@@ -1582,11 +1719,12 @@ fn draw_3d_scene_into_fbo(
             draw_mesh_range(gl, pipeline.props_scratch.opaque_range);
         }
 
-        // --- Pass 2: Studio Metallic / Solid Parts (Collar, Bell, Fish Name Tag, Nose, Mouth, Whiskers) ---
+        // --- Pass 2: Studio Metallic / Solid Parts (Collar, Bell, Engraved Fish Name Tag, Nose, Mouth, Blep, Paw Pads) ---
         let solid = &pipeline.solid;
         gl.use_program(Some(solid.program));
         gl.uniform_matrix_4_f32_slice(solid.u_proj.as_ref(), false, &frame.proj);
         gl.uniform_1_f32(solid.u_opacity.as_ref(), frame.opacity);
+        gl.uniform_1_f32(solid.u_tag_mode.as_ref(), 0.0);
 
         gl.bind_vertex_array(Some(pipeline.static_vao));
         if frame.show_collar {
@@ -1642,42 +1780,85 @@ fn draw_3d_scene_into_fbo(
         }
 
         if frame.show_fish_tag {
-            let detail_mat = StudioMaterial3d {
-                base_rgb: [
-                    frame.fish_tag_mat.base_rgb[0] * 0.42,
-                    frame.fish_tag_mat.base_rgb[1] * 0.42,
-                    frame.fish_tag_mat.base_rgb[2] * 0.46,
-                ],
-                rim_rgb: frame.fish_tag_mat.rim_rgb,
-                params: [0.22, 18.0, 0.16],
+            let (raw_tag_name, tag_material) = match scene {
+                RenderScene::Main(main) => (main.name_tag.as_deref(), main.name_tag_material),
+                RenderScene::Guest(gs) => (gs.name_tag.as_deref(), gs.name_tag_material),
             };
-            draw_solid_part(
-                gl,
-                solid,
-                frame.view,
-                frame.fish_tag_model,
-                frame.fish_tag_mat,
-                1.0,
-                pipeline.static_mesh.fish_plaque,
-            );
-            draw_solid_part(
-                gl,
-                solid,
-                frame.view,
-                frame.fish_tag_model,
-                frame.fish_tag_mat,
-                1.0,
-                pipeline.static_mesh.fish_ring,
-            );
-            draw_solid_part(
-                gl,
-                solid,
-                frame.view,
-                frame.fish_tag_model,
-                detail_mat,
-                1.0,
-                pipeline.static_mesh.fish_detail,
-            );
+            let cached_tag_tex = raw_tag_name.and_then(|name| {
+                pipeline
+                    .fish_tag_cache
+                    .get_or_upload(gl, name, tag_material)
+            });
+
+            if let Some((tag_tex, is_dark_face)) = cached_tag_tex {
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tag_tex));
+                gl.uniform_1_i32(solid.u_tag_tex.as_ref(), 0);
+                gl.uniform_1_f32(solid.u_tag_mode.as_ref(), 1.0);
+                gl.uniform_1_f32(solid.u_glint.as_ref(), frame.fish_tag_glint);
+                gl.uniform_1_f32(
+                    solid.u_dark_face.as_ref(),
+                    if is_dark_face { 1.0 } else { 0.0 },
+                );
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.fish_tag_model,
+                    frame.fish_tag_mat,
+                    1.0,
+                    pipeline.static_mesh.fish_plaque,
+                );
+                gl.uniform_1_f32(solid.u_tag_mode.as_ref(), 0.0);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.fish_tag_model,
+                    frame.fish_tag_mat,
+                    1.0,
+                    pipeline.static_mesh.fish_ring,
+                );
+            } else {
+                let detail_mat = StudioMaterial3d {
+                    base_rgb: [
+                        frame.fish_tag_mat.base_rgb[0] * 0.42,
+                        frame.fish_tag_mat.base_rgb[1] * 0.42,
+                        frame.fish_tag_mat.base_rgb[2] * 0.46,
+                    ],
+                    rim_rgb: frame.fish_tag_mat.rim_rgb,
+                    params: [0.22, 18.0, 0.16],
+                };
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.fish_tag_model,
+                    frame.fish_tag_mat,
+                    1.0,
+                    pipeline.static_mesh.fish_plaque,
+                );
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.fish_tag_model,
+                    frame.fish_tag_mat,
+                    1.0,
+                    pipeline.static_mesh.fish_ring,
+                );
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.fish_tag_model,
+                    detail_mat,
+                    1.0,
+                    pipeline.static_mesh.fish_detail,
+                );
+            }
         }
 
         if let Some(nose_rgb) = bs.nose_rgb {
@@ -1723,6 +1904,52 @@ fn draw_3d_scene_into_fbo(
             pipeline.static_mesh.forepaw_toes,
         );
 
+        let paw_pad_mat = StudioMaterial3d {
+            base_rgb: bs.paw_pad_rgb,
+            rim_rgb: [
+                bs.paw_pad_rgb[0] * 0.68 + 0.32,
+                bs.paw_pad_rgb[1] * 0.68 + 0.30,
+                bs.paw_pad_rgb[2] * 0.68 + 0.31,
+            ],
+            params: [0.16, 20.0, 0.12],
+        };
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.forepaw_left_model,
+            paw_pad_mat,
+            1.0,
+            pipeline.static_mesh.forepaw_pads,
+        );
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.forepaw_right_model,
+            paw_pad_mat,
+            1.0,
+            pipeline.static_mesh.forepaw_pads,
+        );
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.hindpaw_left_model,
+            paw_pad_mat,
+            1.0,
+            pipeline.static_mesh.hindpaw_pads,
+        );
+        draw_solid_part(
+            gl,
+            solid,
+            frame.view,
+            frame.hindpaw_right_model,
+            paw_pad_mat,
+            1.0,
+            pipeline.static_mesh.hindpaw_pads,
+        );
+
         if frame.open_mouth_amount > 0.03 {
             gl.polygon_offset(-2.5, -2.5);
             let cavity_mat = StudioMaterial3d {
@@ -1754,24 +1981,43 @@ fn draw_3d_scene_into_fbo(
                 1.0,
                 pipeline.static_mesh.yawn_tongue,
             );
-        } else if let Some(mouth_rgb) = bs.mouth_rgb {
-            gl.polygon_offset(-2.0, -2.0);
-            gl.bind_vertex_array(Some(pipeline.dynamic_vao));
-            let mouth_mat = StudioMaterial3d {
-                base_rgb: mouth_rgb,
-                rim_rgb: mouth_rgb,
-                params: [0.05, 10.0, 0.04],
-            };
-            draw_solid_part(
-                gl,
-                solid,
-                frame.view,
-                frame.anchors.head_mount,
-                mouth_mat,
-                1.0,
-                pipeline.dynamic_scratch.closed_mouth,
-            );
-            gl.bind_vertex_array(Some(pipeline.static_vao));
+        } else {
+            if frame.blep_amount > 0.02 {
+                gl.polygon_offset(-1.6, -1.6);
+                let blep_mat = StudioMaterial3d {
+                    base_rgb: hex_rgb(0xFF90AB),
+                    rim_rgb: hex_rgb(0xFFD2DF),
+                    params: [0.22, 22.0, 0.14],
+                };
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.blep_model,
+                    blep_mat,
+                    1.0,
+                    pipeline.static_mesh.blep_tongue,
+                );
+            }
+            if let Some(mouth_rgb) = bs.mouth_rgb {
+                gl.polygon_offset(-2.2, -2.2);
+                gl.bind_vertex_array(Some(pipeline.dynamic_vao));
+                let mouth_mat = StudioMaterial3d {
+                    base_rgb: mouth_rgb,
+                    rim_rgb: mouth_rgb,
+                    params: [0.05, 10.0, 0.04],
+                };
+                draw_solid_part(
+                    gl,
+                    solid,
+                    frame.view,
+                    frame.anchors.head_mount,
+                    mouth_mat,
+                    1.0,
+                    pipeline.dynamic_scratch.closed_mouth,
+                );
+                gl.bind_vertex_array(Some(pipeline.static_vao));
+            }
         }
         gl.disable(glow::POLYGON_OFFSET_FILL);
 
@@ -1788,12 +2034,57 @@ fn draw_3d_scene_into_fbo(
             .glb_cache
             .draw_pass(gl, frame.view, frame.proj, frame.opacity, false);
         gl.use_program(Some(solid.program));
+        gl.uniform_1_f32(solid.u_tag_mode.as_ref(), 0.0);
         gl.bind_vertex_array(Some(pipeline.static_vao));
 
-        // Semi-transparent contact shadows, trackpad touch glow, cafe steam wisps & dainty cheek whiskers
+        // Semi-transparent volumetric PlushShells, contact shadows, trackpad touch glow, eyebrows & cheek whiskers
         gl.depth_mask(false);
         gl.enable(glow::BLEND);
         gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+
+        // Optional Volumetric Plush Fur Shells (`PlushShells`: 4 body + 3+3 ear layers; 0 draw calls when disabled!)
+        if frame.plush_shells_active {
+            let plush = &pipeline.plush;
+            gl.use_program(Some(plush.program));
+            gl.uniform_matrix_4_f32_slice(plush.u_proj.as_ref(), false, &frame.proj);
+            gl.uniform_4_f32_slice(plush.u_bend.as_ref(), &frame.u_bend);
+            gl.uniform_3_f32_slice(plush.u_head_rot.as_ref(), &frame.u_head_rot);
+            gl.uniform_3_f32_slice(plush.u_torso_extra.as_ref(), &frame.u_torso_extra);
+            gl.uniform_1_f32(plush.u_shell_scale.as_ref(), frame.plush_shell_scale);
+            gl.uniform_3_f32_slice(plush.u_fur.as_ref(), &bs.fur);
+            gl.uniform_3_f32_slice(plush.u_light.as_ref(), &bs.light);
+            gl.uniform_3_f32_slice(plush.u_point.as_ref(), &bs.point);
+            gl.uniform_3_f32_slice(plush.u_ear_outer.as_ref(), &bs.ear_outer);
+            gl.uniform_4_f32_slice(plush.u_flags_b.as_ref(), &bs.flags_b);
+            gl.uniform_1_f32(plush.u_ear_outer_amt.as_ref(), bs.flags_c[0]);
+            gl.uniform_1_f32(plush.u_plush_amt.as_ref(), frame.plush_shell_amount);
+            gl.uniform_1_f32(plush.u_plush_silver.as_ref(), bs.plush[1]);
+            gl.uniform_1_f32(plush.u_opacity.as_ref(), frame.opacity);
+
+            gl.bind_vertex_array(Some(pipeline.plush_vao));
+            set_plush_model(gl, plush, frame.view, frame.anchors.cat_root);
+            for (idx, &frac) in BODY_PLUSH_SHELL_FRACS.iter().enumerate() {
+                gl.uniform_1_f32(plush.u_shell_frac.as_ref(), frac);
+                draw_mesh_range(gl, pipeline.plush_mesh.body_shells[idx]);
+            }
+
+            set_plush_model(gl, plush, frame.view, frame.ear_left_model);
+            for (idx, &frac) in EAR_PLUSH_SHELL_FRACS.iter().enumerate() {
+                gl.uniform_1_f32(plush.u_shell_frac.as_ref(), frac);
+                draw_mesh_range(gl, pipeline.plush_mesh.ear_left_shells[idx]);
+            }
+
+            set_plush_model(gl, plush, frame.view, frame.ear_right_model);
+            for (idx, &frac) in EAR_PLUSH_SHELL_FRACS.iter().enumerate() {
+                gl.uniform_1_f32(plush.u_shell_frac.as_ref(), frac);
+                draw_mesh_range(gl, pipeline.plush_mesh.ear_right_shells[idx]);
+            }
+
+            gl.use_program(Some(solid.program));
+            gl.uniform_1_f32(solid.u_tag_mode.as_ref(), 0.0);
+            gl.bind_vertex_array(Some(pipeline.static_vao));
+        }
+
         if pipeline.props_scratch.alpha_range.index_count > 0 {
             let prop = &pipeline.prop;
             gl.use_program(Some(prop.program));
@@ -1804,6 +2095,7 @@ fn draw_3d_scene_into_fbo(
             gl.bind_vertex_array(Some(pipeline.props_vao));
             draw_mesh_range(gl, pipeline.props_scratch.alpha_range);
             gl.use_program(Some(solid.program));
+            gl.uniform_1_f32(solid.u_tag_mode.as_ref(), 0.0);
             gl.bind_vertex_array(Some(pipeline.static_vao));
         }
         let whisker_mat = StudioMaterial3d {
@@ -1821,7 +2113,38 @@ fn draw_3d_scene_into_fbo(
             pipeline.static_mesh.whiskers,
         );
 
-        // --- Pass 3: Face-Conforming Analytical Eyes & Cheek Blush Decals ---
+        if bs.eyebrow_alpha > 0.01 {
+            gl.enable(glow::POLYGON_OFFSET_FILL);
+            gl.polygon_offset(-1.8, -1.8);
+            gl.bind_vertex_array(Some(pipeline.dynamic_vao));
+            let brow_mat = StudioMaterial3d {
+                base_rgb: bs.eyebrow_rgb,
+                rim_rgb: bs.eyebrow_rgb,
+                params: [0.06, 10.0, 0.05],
+            };
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.anchors.head_mount,
+                brow_mat,
+                bs.eyebrow_alpha,
+                pipeline.dynamic_scratch.eyebrow_left,
+            );
+            draw_solid_part(
+                gl,
+                solid,
+                frame.view,
+                frame.anchors.head_mount,
+                brow_mat,
+                bs.eyebrow_alpha,
+                pipeline.dynamic_scratch.eyebrow_right,
+            );
+            gl.bind_vertex_array(Some(pipeline.static_vao));
+            gl.disable(glow::POLYGON_OFFSET_FILL);
+        }
+
+        // --- Pass 3: Face-Conforming Analytical Eyes (with Eyeliner & Heterochromia) & Cheek Blush Decals ---
         let eye = &pipeline.eye;
         gl.use_program(Some(eye.program));
         gl.enable(glow::POLYGON_OFFSET_FILL);
@@ -1843,8 +2166,6 @@ fn draw_3d_scene_into_fbo(
 
         gl.polygon_offset(-2.5, -2.5);
         gl.uniform_1_f32(eye.u_mode.as_ref(), 0.0);
-        gl.uniform_3_f32_slice(eye.u_eye_top.as_ref(), &bs.eye_top);
-        gl.uniform_3_f32_slice(eye.u_eye_bottom.as_ref(), &bs.eye_bottom);
         gl.uniform_3_f32_slice(eye.u_pupil_col.as_ref(), &bs.pupil_col);
         gl.uniform_3_f32_slice(eye.u_lid_col.as_ref(), &bs.lid_col);
         gl.uniform_2_f32_slice(eye.u_pupil_center.as_ref(), &frame.pupil_center);
@@ -1857,12 +2178,17 @@ fn draw_3d_scene_into_fbo(
         ];
         gl.uniform_4_f32_slice(eye.u_style.as_ref(), &style_vec);
         gl.uniform_4_f32_slice(eye.u_expr_b.as_ref(), &frame.eye_expr_b);
+        gl.uniform_1_f32(eye.u_eyeliner_amt.as_ref(), bs.eyeliner_amt);
 
         gl.uniform_1_f32(eye.u_side.as_ref(), -1.0);
+        gl.uniform_3_f32_slice(eye.u_eye_top.as_ref(), &bs.eye_top);
+        gl.uniform_3_f32_slice(eye.u_eye_bottom.as_ref(), &bs.eye_bottom);
         gl.uniform_4_f32_slice(eye.u_expr_a.as_ref(), &frame.eye_expr_a_left);
         draw_mesh_range(gl, pipeline.static_mesh.eye_left);
 
         gl.uniform_1_f32(eye.u_side.as_ref(), 1.0);
+        gl.uniform_3_f32_slice(eye.u_eye_top.as_ref(), &bs.right_eye_top);
+        gl.uniform_3_f32_slice(eye.u_eye_bottom.as_ref(), &bs.right_eye_bottom);
         gl.uniform_4_f32_slice(eye.u_expr_a.as_ref(), &frame.eye_expr_a_right);
         draw_mesh_range(gl, pipeline.static_mesh.eye_right);
 
@@ -2127,11 +2453,15 @@ fn destroy_msaa_target(gl: &glow::Context, msaa: SurfaceMsaaTarget) {
     }
 }
 
-fn destroy_gl_pipeline(pipeline: GlPipelineState) {
+fn destroy_gl_pipeline(mut pipeline: GlPipelineState) {
     let gl = &pipeline.gl;
     // SAFETY: `pipeline` handles were created on `gl` and are deleted once on teardown.
     unsafe {
+        pipeline.fish_tag_cache.destroy(gl);
         gl.delete_vertex_array(pipeline.overlay_vao);
+        gl.delete_buffer(pipeline.plush_ibo);
+        gl.delete_buffer(pipeline.plush_vbo);
+        gl.delete_vertex_array(pipeline.plush_vao);
         gl.delete_buffer(pipeline.props_ibo);
         gl.delete_buffer(pipeline.props_vbo);
         gl.delete_vertex_array(pipeline.props_vao);
@@ -2149,6 +2479,7 @@ fn destroy_gl_pipeline(pipeline: GlPipelineState) {
         gl.delete_program(pipeline.prop.program);
         gl.delete_program(pipeline.solid.program);
         gl.delete_program(pipeline.eye.program);
+        gl.delete_program(pipeline.plush.program);
         gl.delete_program(pipeline.fur.program);
     }
 }
@@ -2181,6 +2512,8 @@ mod tests {
         for (name, src) in [
             ("FUR_VERT", FUR_VERT_SRC),
             ("FUR_FRAG", FUR_FRAG_SRC),
+            ("PLUSH_SHELL_VERT", PLUSH_SHELL_VERT_SRC),
+            ("PLUSH_SHELL_FRAG", PLUSH_SHELL_FRAG_SRC),
             ("EYE_VERT", EYE_VERT_SRC),
             ("EYE_FRAG", EYE_FRAG_SRC),
             ("SOLID_VERT", SOLID_VERT_SRC),
@@ -2917,7 +3250,7 @@ mod tests {
             ),
         );
         let chat_overlay = overlay_2d
-            .render_scene_overlays_borrowed(&chat_scene, 315, 330, 315, 330)
+            .render_3d_scene_overlays_borrowed(&chat_scene, 315, 330, 315, 330)
             .expect("inline chat must produce premultiplied Overlay Quad surface");
         let (px_no_chat, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &chat_scene);
         let (px_with_chat, _) = render_offscreen_with_overlay_rgba8(
@@ -2979,7 +3312,7 @@ mod tests {
         );
 
         let guest_overlay = overlay_2d
-            .render_scene_overlays_borrowed(&typing_guest_scene, 315, 330, 315, 330)
+            .render_3d_scene_overlays_borrowed(&typing_guest_scene, 315, 330, 315, 330)
             .expect("guest nickname + typing badge + chat bubble must emit Overlay Quad");
         let (px_guest_composited, _) = render_offscreen_with_overlay_rgba8(
             &mut pipeline,
@@ -3004,6 +3337,163 @@ mod tests {
         assert!(
             badge_diff > 50,
             "expected Guest Typing Feedback badge Overlay Quad to visibly render inside {badge_rect:?}, got {badge_diff} changed pixels"
+        );
+
+        destroy_gl_pipeline(pipeline);
+        unsafe {
+            let _ = (libs.egl_make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            let _ = (libs.egl_destroy_context)(dpy, ctx);
+            let _ = (libs.egl_terminate)(dpy);
+        }
+    }
+
+    #[test]
+    fn host_mesa_gles3_renders_engraved_fish_tags_zero_idle_overlay_plush_shells_blep_and_heterochromia(
+    ) {
+        let _guard = MESA_EGL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((libs, dpy, ctx)) = try_open_surfaceless_gles3() else {
+            return;
+        };
+
+        let mut pipeline = init_gl_pipeline_from_libs(&libs)
+            .expect("GLES 3.00 ES pipeline with PlushShells & engraved fish tag must initialize");
+        let mut overlay_2d = TinySkia2dRenderer::new();
+
+        // 1. UV-mapped engraved 3D fish name tag (ASCII + CJK + dark/light materials + diagonal glint)
+        //    AND 0% idle 2D Overlay Quad cost when only `name_tag` is active!
+        let ascii_tag_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("tuxedo"))
+                .with_collar_color(CollarColor::Red)
+                .with_name_tag("Mochi")
+                .with_name_tag_material(NameTagMaterial::Silver),
+        );
+        let cjk_tag_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("tuxedo"))
+                .with_collar_color(CollarColor::Red)
+                .with_name_tag("小黑猫")
+                .with_name_tag_material(NameTagMaterial::Silver),
+        );
+        let dark_tag_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("tuxedo"))
+                .with_collar_color(CollarColor::Red)
+                .with_name_tag("小黑猫")
+                .with_name_tag_material(NameTagMaterial::Obsidian),
+        );
+
+        assert!(
+            overlay_2d
+                .render_3d_scene_overlays_borrowed(&ascii_tag_scene, 315, 330, 315, 330)
+                .is_none()
+                && overlay_2d
+                    .render_3d_scene_overlays_borrowed(&cjk_tag_scene, 315, 330, 315, 330)
+                    .is_none(),
+            "3D scene with ONLY collar fish name_tag active must emit ZERO 2D Overlay Quad work"
+        );
+
+        let (px_ascii, _) = render_offscreen_rgba8(&mut pipeline, 420, 440, &ascii_tag_scene);
+        assert_eq!(pipeline.fish_tag_cache.cached_count(), 1);
+        assert_eq!(pipeline.fish_tag_cache.rasterize_count(), 1);
+
+        // Re-rendering the same `(name_tag, material)` reuses the cached GPU texture with zero re-rasterization
+        let (px_ascii_again, _) = render_offscreen_rgba8(&mut pipeline, 420, 440, &ascii_tag_scene);
+        assert_eq!(pipeline.fish_tag_cache.rasterize_count(), 1);
+        assert_eq!(px_ascii, px_ascii_again);
+
+        let (px_cjk, _) = render_offscreen_rgba8(&mut pipeline, 420, 440, &cjk_tag_scene);
+        let (px_dark, _) = render_offscreen_rgba8(&mut pipeline, 420, 440, &dark_tag_scene);
+        assert_eq!(pipeline.fish_tag_cache.cached_count(), 3);
+        assert_ne!(
+            px_ascii, px_cjk,
+            "3D fish plaque must visibly sample distinct ASCII vs CJK engraved textures"
+        );
+        assert_ne!(
+            px_cjk, px_dark,
+            "3D fish plaque must visibly render Silver vs dark Obsidian engraved plates"
+        );
+        assert_transparent_corners_and_premultiplied_gles(&px_cjk, 420, 440);
+
+        // Diagonal metallic glint sweeps across the swinging 3D plaque over elapsed time
+        let mut glint_pet = PetState::new("tuxedo");
+        for _ in 0..3 {
+            glint_pet.tick(0.25);
+        }
+        let glint_tag_scene = RenderScene::Main(
+            MainPetScene::new(glint_pet)
+                .with_collar_color(CollarColor::Red)
+                .with_name_tag("小黑猫")
+                .with_name_tag_material(NameTagMaterial::Silver),
+        );
+        let (px_glint_swept, _) = render_offscreen_rgba8(&mut pipeline, 420, 440, &glint_tag_scene);
+        assert_ne!(
+            px_cjk, px_glint_swept,
+            "animated diagonal metallic glint must visibly sweep across the 3D fish plaque"
+        );
+
+        // 2. Volumetric `PlushShells`: fluffy breeds (`gray`, `ragdoll`, `white`) render softer feathered
+        //    3D fur shells when enabled vs disabled, while smooth breeds incur zero shell draw difference!
+        for fluffy_id in ["gray", "ragdoll", "white"] {
+            let scene_plush_on = RenderScene::Main(
+                MainPetScene::new(PetState::new(fluffy_id)).with_plush_fur_3d(true),
+            );
+            let scene_plush_off = RenderScene::Main(
+                MainPetScene::new(PetState::new(fluffy_id)).with_plush_fur_3d(false),
+            );
+            let (px_on, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &scene_plush_on);
+            let (px_off, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &scene_plush_off);
+            assert_transparent_corners_and_premultiplied_gles(&px_on, 315, 330);
+            assert_transparent_corners_and_premultiplied_gles(&px_off, 315, 330);
+            assert_ne!(
+                px_on, px_off,
+                "fluffy breed `{fluffy_id}` must visibly render volumetric PlushShells when enabled"
+            );
+        }
+
+        let smooth_on =
+            RenderScene::Main(MainPetScene::new(PetState::new("black")).with_plush_fur_3d(true));
+        let smooth_off =
+            RenderScene::Main(MainPetScene::new(PetState::new("black")).with_plush_fur_3d(false));
+        let (px_smooth_on, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &smooth_on);
+        let (px_smooth_off, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &smooth_off);
+        assert_eq!(
+            px_smooth_on, px_smooth_off,
+            "smooth-coat breed `black` must execute zero PlushShells draw work regardless of toggle"
+        );
+
+        // 3. Playful 3D `blep` tongue visibly renders on playful Wink expression compared to Neutral
+        let wink_base = PetState::new("black");
+        let mut wink_blep = PetState::new("black");
+        wink_blep.set_expression(PetExpression::Wink);
+        let (px_no_blep, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(wink_base));
+        let (px_blep, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &RenderScene::main(wink_blep));
+        assert_ne!(px_no_blep, px_blep);
+
+        // 4. Snow White (`"white"`) odd-eyed heterochromia renders blue-dominant left iris and
+        //    amber-dominant right iris in the offscreen GLES 3.0 framebuffer!
+        let white_pure = RenderScene::Main(
+            MainPetScene::new(PetState::new("white")).with_desk_peripherals_hidden(true),
+        );
+        let (px_white, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &white_pure);
+        let mut found_blue_left = false;
+        let mut found_amber_right = false;
+        for y in 75..155 {
+            for x in 115..165 {
+                let [r, _g, b, a] = top_down_pixel_at(&px_white, 315, 330, x, y);
+                if a > 220 && b > r.saturating_add(45) {
+                    found_blue_left = true;
+                }
+            }
+            for x in 175..225 {
+                let [r, _g, b, a] = top_down_pixel_at(&px_white, 315, 330, x, y);
+                if a > 220 && r > b.saturating_add(45) {
+                    found_amber_right = true;
+                }
+            }
+        }
+        assert!(
+            found_blue_left && found_amber_right,
+            "expected Snow White heterochromia (sapphire-blue left eye={found_blue_left}, golden-amber right eye={found_amber_right})"
         );
 
         destroy_gl_pipeline(pipeline);
@@ -3409,7 +3899,7 @@ mod tests {
         let guest_scene = RenderScene::guest(guest_state);
 
         // 1. Present Main surface (315x330)
-        let main_ov = overlay_2d.render_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
+        let main_ov = overlay_2d.render_3d_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
         renderer
             .present_on_wayland(
                 WaylandEglHandles {
@@ -3429,7 +3919,7 @@ mod tests {
 
         // 2. Attach & present VisitGuest surface (315x330) sharing the SAME EglSharedContext!
         let guest_ov_1x =
-            overlay_2d.render_scene_overlays_borrowed(&guest_scene, 315, 330, 315, 330);
+            overlay_2d.render_3d_scene_overlays_borrowed(&guest_scene, 315, 330, 315, 330);
         renderer
             .present_on_wayland(
                 WaylandEglHandles {
@@ -3460,7 +3950,7 @@ mod tests {
 
         // 3. Resize VisitGuest independently to 630x660 (2.0x HiDPI) while Main stays 315x330!
         let guest_ov_2x =
-            overlay_2d.render_scene_overlays_borrowed(&guest_scene, 630, 660, 315, 330);
+            overlay_2d.render_3d_scene_overlays_borrowed(&guest_scene, 630, 660, 315, 330);
         renderer
             .present_on_wayland(
                 WaylandEglHandles {
@@ -3485,7 +3975,7 @@ mod tests {
         });
 
         // Switch back to Main and present while VisitGuest is still live, then release VisitGuest!
-        let main_ov = overlay_2d.render_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
+        let main_ov = overlay_2d.render_3d_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
         renderer
             .present_on_wayland(
                 WaylandEglHandles {
@@ -3530,7 +4020,7 @@ mod tests {
         });
 
         // 5. Present Main again after VisitGuest detach — must succeed seamlessly on the undisturbed Main surface!
-        let main_ov = overlay_2d.render_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
+        let main_ov = overlay_2d.render_3d_scene_overlays_borrowed(&main_scene, 315, 330, 315, 330);
         renderer
             .present_on_wayland(
                 WaylandEglHandles {
@@ -4024,10 +4514,10 @@ mod tests {
 
             FAULT_GL_TRACKER.with(|cell| {
                 let tracker = cell.borrow_mut().take().unwrap();
-                assert_eq!(tracker.programs_created, 6);
+                assert_eq!(tracker.programs_created, 7);
                 assert_eq!(
-                    tracker.programs_deleted, 6,
-                    "all 6 compiled shader programs must be deleted on partial failure"
+                    tracker.programs_deleted, 7,
+                    "all 7 compiled shader programs must be deleted on partial failure"
                 );
                 assert_eq!(tracker.vaos_created, 3);
                 assert_eq!(

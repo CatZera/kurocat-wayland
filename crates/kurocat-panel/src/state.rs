@@ -276,6 +276,7 @@ pub enum PanelMessage {
     TogglePureDeskMode(bool),
     ToggleShowKeyBubbles(bool),
     SelectRenderMode(RenderMode),
+    TogglePlushFur3d(bool),
     SelectKeyboardOrientation(KeyboardOrientation),
     SelectTailKeyMode(TailKeyMode),
     SelectCollarColor(CollarColor),
@@ -846,6 +847,16 @@ impl PanelModel {
                     self.emit_ipc(
                         &mut effects,
                         PanelToDaemon::Command(PanelCommand::SetRenderMode { mode }),
+                    );
+                }
+            }
+
+            PanelMessage::TogglePlushFur3d(enabled) => {
+                if self.snapshot.settings.plush_fur_3d_enabled() != enabled {
+                    self.snapshot.settings.set_plush_fur_3d_enabled(enabled);
+                    self.emit_ipc(
+                        &mut effects,
+                        PanelToDaemon::Command(PanelCommand::SetPlushFur3d { enabled }),
                     );
                 }
             }
@@ -2907,5 +2918,52 @@ mod tests {
         );
         assert!(model.snapshot.wardrobe.headset_enabled());
         let _ = render_panel(&model);
+    }
+
+    #[test]
+    fn settings_tab_toggles_3d_plush_fur_shells_and_preserves_unknown_profile_fields() {
+        use crate::ui::render_panel;
+        use serde_json::json;
+
+        let mut snap = DaemonSnapshot::default();
+        snap.settings
+            .extra
+            .insert("futureDesktopFlag".to_string(), json!("keep-me"));
+        assert!(snap.settings.plush_fur_3d_enabled());
+
+        let mut model = PanelModel::from_snapshot(snap);
+        let _ = render_panel(&model);
+
+        let fx_off = model.update(PanelMessage::TogglePlushFur3d(false));
+        assert_eq!(
+            fx_off,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetPlushFur3d { enabled: false }
+            ))]
+        );
+        assert!(!model.snapshot.settings.plush_fur_3d_enabled());
+        assert_eq!(
+            model.snapshot.settings.extra.get("futureDesktopFlag"),
+            Some(&json!("keep-me"))
+        );
+        // Idempotent duplicate toggle emits zero redundant IPC traffic
+        assert!(model
+            .update(PanelMessage::TogglePlushFur3d(false))
+            .is_empty());
+
+        let _ = render_panel(&model);
+
+        let fx_on = model.update(PanelMessage::TogglePlushFur3d(true));
+        assert_eq!(
+            fx_on,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetPlushFur3d { enabled: true }
+            ))]
+        );
+        assert!(model.snapshot.settings.plush_fur_3d_enabled());
+        assert_eq!(
+            model.snapshot.settings.extra.get("futureDesktopFlag"),
+            Some(&json!("keep-me"))
+        );
     }
 }

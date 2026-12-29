@@ -357,6 +357,9 @@ pub enum PanelCommand {
     SetRenderMode {
         mode: RenderMode,
     },
+    SetPlushFur3d {
+        enabled: bool,
+    },
     SetTailKeyMode {
         mode: TailKeyMode,
     },
@@ -481,6 +484,8 @@ mod tests {
             PanelCommand::SetRenderMode {
                 mode: RenderMode::ThreeD,
             },
+            PanelCommand::SetPlushFur3d { enabled: false },
+            PanelCommand::SetPlushFur3d { enabled: true },
             PanelCommand::SetTailKeyMode {
                 mode: TailKeyMode::Edge,
             },

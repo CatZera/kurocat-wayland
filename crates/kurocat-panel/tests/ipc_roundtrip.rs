@@ -1171,3 +1171,70 @@ async fn broadcast_focus_tab_switches_already_open_panel_over_unix_socket() {
     client.disconnect();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn plush_fur_3d_toggle_roundtrips_over_unix_socket_and_preserves_unknown_settings_fields() {
+    use kurocat_panel::PanelEffect;
+    use serde_json::json;
+
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-plush-fur.sock");
+
+    let mut initial = DaemonSnapshot::default();
+    initial
+        .settings
+        .extra
+        .insert("unknownOfficialKey".to_string(), json!({ "tier": 3 }));
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial).expect("bind IPC server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect IPC client");
+
+    let welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let PanelIpcEvent::Snapshot(snap) = welcome else {
+        panic!("expected initial welcome snapshot, got {welcome:?}");
+    };
+
+    let mut model = PanelModel::from_snapshot(*snap);
+    assert!(model.snapshot.settings.plush_fur_3d_enabled());
+
+    for fx in model.update(PanelMessage::TogglePlushFur3d(false)) {
+        if let PanelEffect::SendIpc(msg) = fx {
+            client.send(msg).expect("send SetPlushFur3d(false)");
+        }
+    }
+    // Follow immediately with ResetPosition to verify optimistic server snapshot preserves `plushFur3d: false`
+    // AND unknown `settings.json` fields!
+    client
+        .send(PanelToDaemon::ResetPosition)
+        .expect("send ResetPosition");
+
+    let cmd1 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cmd1, PanelCommand::SetPlushFur3d { enabled: false });
+
+    let cmd2 = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match cmd2 {
+        PanelCommand::UpdateSettings { settings } => {
+            assert!(!settings.plush_fur_3d_enabled());
+            assert_eq!(
+                settings.extra.get("unknownOfficialKey"),
+                Some(&json!({ "tier": 3 }))
+            );
+        }
+        other => panic!("expected UpdateSettings, got {other:?}"),
+    }
+
+    assert!(!server.latest_snapshot().settings.plush_fur_3d_enabled());
+    client.disconnect();
+    server.shutdown();
+}

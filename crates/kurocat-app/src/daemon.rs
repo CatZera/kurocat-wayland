@@ -22,7 +22,7 @@ use kurocat_core::profile::{
     normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path,
     sanitize_cat_name_tag, save_settings_in, sync_xdg_autostart_at, NameTagMaterial,
     ProfileSettings, RenderMode, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_NIRI_HIDE_APP_IDS,
-    EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
+    EXTRA_KEY_PLUSH_FUR_3D, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::wardrobe::{
@@ -625,7 +625,8 @@ impl DaemonCore {
                 .with_loadout(guest.wardrobe.clone())
                 .with_opacity(self.effective_guest_opacity())
                 .with_white_keyboard(self.settings.white_keyboard)
-                .with_keyboard_orientation(self.settings.keyboard_orientation_mode()),
+                .with_keyboard_orientation(self.settings.keyboard_orientation_mode())
+                .with_plush_fur_3d(self.settings.plush_fur_3d_enabled()),
         )
     }
 
@@ -1956,6 +1957,7 @@ impl DaemonCore {
                     EXTRA_KEY_NIRI_HIDE_APP_IDS,
                     EXTRA_KEY_TAIL_KEY_MODE,
                     EXTRA_KEY_TAIL_KEY_IDS,
+                    EXTRA_KEY_PLUSH_FUR_3D,
                 ] {
                     if !next.extra.contains_key(key) {
                         if let Some(existing) = self.settings.extra.get(key) {
@@ -2367,6 +2369,25 @@ impl DaemonCore {
                             appearance: self.local_visit_appearance(),
                         }));
                     }
+                    if self.effective_visible() {
+                        effects.push(self.update_main_scene_effect());
+                        if let Some(fx) = self.update_guest_scene_effect() {
+                            effects.push(fx);
+                        }
+                    }
+                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                }
+            }
+            PanelCommand::SetPlushFur3d { enabled } => {
+                let explicit_matches = self
+                    .settings
+                    .extra
+                    .get(EXTRA_KEY_PLUSH_FUR_3D)
+                    .and_then(Value::as_bool)
+                    == Some(enabled);
+                if self.settings.plush_fur_3d_enabled() != enabled || !explicit_matches {
+                    self.settings.set_plush_fur_3d_enabled(enabled);
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                         if let Some(fx) = self.update_guest_scene_effect() {
@@ -7498,5 +7519,112 @@ mod tests {
             Some("#1b1f2a")
         );
         assert!(!updated_guest.wardrobe.headset_enabled());
+    }
+
+    #[test]
+    fn daemon_core_plush_fur_3d_toggle_updates_main_and_guest_scenes_and_preserves_unknown_extra_fields(
+    ) {
+        use kurocat_visit::{VisitPeerProfile, VisitRoomInfo, VisitRoomRole};
+
+        let dir = tempfile::tempdir().expect("temp profile dir");
+        let mut settings = ProfileSettings {
+            cat_breed: "ragdoll".to_string(),
+            render_mode: "3d".to_string(),
+            ..Default::default()
+        };
+        settings
+            .extra
+            .insert("customUpstreamField".to_string(), json!([1, 2, 3]));
+
+        let mut core = DaemonCore::new(
+            settings,
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::NoDevices,
+        )
+        .with_profile_dir(dir.path());
+
+        // Attach a visiting fluffy Snow White guest
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room: VisitRoomInfo {
+                room_id: "room-plush-39".to_string(),
+                role: VisitRoomRole::Host,
+                mode: VisitHubMode::Desk,
+                peer: VisitPeerProfile {
+                    uid: "KC-2B4D6F8".to_string(),
+                    nick: "雪球".to_string(),
+                    breed: "white".to_string(),
+                },
+                matched: false,
+                anonymous: false,
+                free_chat_unlocked: true,
+                match_vibe: "chill".to_string(),
+                auto_start_vibe: None,
+                suggested_vibe: None,
+                suggested_by: None,
+            },
+            peer_appearance: None,
+        });
+
+        match core.build_main_scene() {
+            RenderScene::Main(main) => assert!(main.plush_fur_3d),
+            other => panic!("expected Main scene, got {other:?}"),
+        }
+        match core.build_guest_scene(core.guest.as_ref().unwrap()) {
+            RenderScene::Guest(gs) => assert!(gs.plush_fur_3d),
+            other => panic!("expected Guest scene, got {other:?}"),
+        }
+
+        // Disable 3D plush fur via PanelCommand::SetPlushFur3d
+        let fx = core.on_panel_command(PanelCommand::SetPlushFur3d { enabled: false });
+        assert!(!core.settings.plush_fur_3d_enabled());
+        assert!(fx.contains(&DaemonEffect::SaveSettings));
+        assert!(fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            DaemonEffect::Shell(cmd)
+                if matches!(
+                    cmd.as_ref(),
+                    ShellCommand::UpdateScene {
+                        surface: SurfaceId::Main,
+                        scene
+                    } if matches!(scene.as_ref(), RenderScene::Main(m) if !m.plush_fur_3d)
+                )
+        )));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            DaemonEffect::Shell(cmd)
+                if matches!(
+                    cmd.as_ref(),
+                    ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        scene
+                    } if matches!(scene.as_ref(), RenderScene::Guest(g) if !g.plush_fur_3d)
+                )
+        )));
+
+        // Persist to disk, reload, and verify lossless round-trip + preservation across UpdateSettings
+        save_settings_in(dir.path(), &core.settings).expect("save settings.json");
+        let reloaded = load_settings_or_default_in(dir.path());
+        assert!(!reloaded.plush_fur_3d_enabled());
+        assert_eq!(
+            reloaded.extra.get("customUpstreamField"),
+            Some(&json!([1, 2, 3]))
+        );
+
+        // An incoming UpdateSettings that omits `plushFur3d` from `extra` preserves daemon's `plushFur3d`
+        let mut partial = reloaded.clone();
+        partial.extra.remove(EXTRA_KEY_PLUSH_FUR_3D);
+        partial.scale = 1.15;
+        let _ = core.on_panel_command(PanelCommand::UpdateSettings {
+            settings: Box::new(partial),
+        });
+        assert!(
+            !core.settings.plush_fur_3d_enabled(),
+            "UpdateSettings omitting plushFur3d must preserve existing daemon plushFur3d setting"
+        );
+        assert_eq!(
+            core.settings.extra.get("customUpstreamField"),
+            Some(&json!([1, 2, 3]))
+        );
     }
 }

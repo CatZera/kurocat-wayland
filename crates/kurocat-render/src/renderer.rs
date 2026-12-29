@@ -376,6 +376,8 @@ pub struct MainPetScene {
     pub wardrobe: WardrobeState,
     /// Optional `~/.config/kuro-cat-pet/` directory for lazy `.glb` sidecar resolution (`wardrobe-accessories/`).
     pub profile_dir: Option<PathBuf>,
+    /// Enable volumetric multi-layer 3D plush fur shells (`PlushShells`, default `true`) for fluffy breeds.
+    pub plush_fur_3d: bool,
 }
 
 impl MainPetScene {
@@ -396,18 +398,20 @@ impl MainPetScene {
             inline_chat: None,
             wardrobe: WardrobeState::default(),
             profile_dir: None,
+            plush_fur_3d: true,
         }
     }
 
     /// Construct a `MainPetScene` populated from `ProfileSettings` (`whiteKeyboard`, `trackpadEnabled`,
-    /// `keyboardOrientation`, `deskPeripheralsHidden`, `showKeyBubbles`, `collarColor`, and optional
-    /// `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
+    /// `keyboardOrientation`, `deskPeripheralsHidden`, `showKeyBubbles`, `collarColor`, `plushFur3d`,
+    /// and optional `catNameTags.<breed>` preserved in `ProfileSettings::extra`).
     pub fn from_profile(mut pet: PetState, settings: &ProfileSettings) -> Self {
         let keyboard_orientation = settings.keyboard_orientation_mode();
         pet.keyboard_orientation = keyboard_orientation;
         let name_tag = settings.visible_cat_name_tag(&pet.breed);
         let name_tag_material = settings.cat_name_tag_material(&pet.breed);
         let collar_color = settings.collar_color();
+        let plush_fur_3d = settings.plush_fur_3d_enabled();
         Self {
             pet,
             white_keyboard: settings.white_keyboard,
@@ -421,6 +425,7 @@ impl MainPetScene {
             inline_chat: None,
             wardrobe: WardrobeState::default(),
             profile_dir: None,
+            plush_fur_3d,
         }
     }
 
@@ -502,6 +507,12 @@ impl MainPetScene {
         self
     }
 
+    /// Enable or disable volumetric 3D plush fur shells (`PlushShells`) for fluffy breeds.
+    pub fn with_plush_fur_3d(mut self, enabled: bool) -> Self {
+        self.plush_fur_3d = enabled;
+        self
+    }
+
     /// Hit-test a logical coordinate `(logical_x, logical_y)` inside `(logical_w, logical_h)`.
     pub fn hit_test(
         &self,
@@ -534,6 +545,8 @@ pub struct GuestPetScene {
     pub keyboard_orientation: KeyboardOrientation,
     /// Optional inline-chat compose overlay directly on the guest surface.
     pub inline_chat: Option<InlineChatCompose>,
+    /// Enable volumetric multi-layer 3D plush fur shells (`PlushShells`, default `true`) for fluffy guest breeds.
+    pub plush_fur_3d: bool,
 }
 
 impl GuestPetScene {
@@ -558,6 +571,7 @@ impl GuestPetScene {
             white_keyboard: false,
             keyboard_orientation: KeyboardOrientation::Cat,
             inline_chat: None,
+            plush_fur_3d: true,
         }
     }
 
@@ -629,6 +643,12 @@ impl GuestPetScene {
     /// Attach an active inline-chat compose bar (`zwp_text_input_v3`).
     pub fn with_inline_chat(mut self, compose: InlineChatCompose) -> Self {
         self.inline_chat = Some(compose);
+        self
+    }
+
+    /// Enable or disable volumetric 3D plush fur shells (`PlushShells`) on this visiting guest cat.
+    pub fn with_plush_fur_3d(mut self, enabled: bool) -> Self {
+        self.plush_fur_3d = enabled;
         self
     }
 

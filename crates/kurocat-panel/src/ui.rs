@@ -2402,6 +2402,12 @@ fn render_desk_appearance_card(
         column![
             section_heading("桌面外设与外观 · Desk & Appearance", pal),
             render_mode_section,
+            setting_toggle_row(
+                "3D 毛绒质感 · 3D Plush Fur Shells",
+                s.plush_fur_3d_enabled(),
+                PanelMessage::TogglePlushFur3d,
+                pal,
+            ),
             rule::horizontal(1),
             setting_toggle_row(
                 "纯净无外设模式 · Pure Desk Mode",

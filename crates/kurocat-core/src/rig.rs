@@ -52,6 +52,9 @@ pub const TAIL_PAT_DURATION_SECS: f32 = 0.16;
 /// Duration of shake-to-dizzy spiral eyes in seconds.
 pub const DIZZY_DURATION_SECS: f32 = 3.8;
 
+/// Duration of playful `blep` tongue lingering after petting or chin scratching in seconds.
+pub const BLEP_PETTING_DURATION_SECS: f32 = 1.85;
+
 /// Official KuroCat 11-slice continuous pear-shaped chubby mochi silhouette half-width profile (`(t, half_width)`),
 /// scaled `0.75x` from official `420 x 440` into canonical `315 x 330` design space
 /// (thighs ~`1.22x` cheeks, soft full neck ~`0.87x` cheeks).
@@ -320,6 +323,8 @@ pub struct CatPose {
     pub chin_scratch_amount: f32,
     pub head_pet_amount: f32,
     pub tail_yowl_amount: f32,
+    #[serde(default)]
+    pub blep_amount: f32,
     pub expression: PetExpression,
     pub left_paw_strike: f32,
     pub right_paw_strike: f32,
@@ -392,6 +397,7 @@ impl Default for CatPose {
             chin_scratch_amount: 0.0,
             head_pet_amount: 0.0,
             tail_yowl_amount: 0.0,
+            blep_amount: 0.0,
             expression: PetExpression::Neutral,
             left_paw_strike: 0.0,
             right_paw_strike: 0.0,
@@ -835,6 +841,8 @@ pub struct CatRig {
     pub chin_timer_secs: f32,
     pub tail_yowl_timer_secs: f32,
     pub head_pet_timer_secs: f32,
+    #[serde(default)]
+    pub blep_timer_secs: f32,
 
     // Scruff drag & rapid-shake dizzy spiral state
     pub is_dragging: bool,
@@ -929,6 +937,7 @@ impl CatRig {
             chin_timer_secs: 0.0,
             tail_yowl_timer_secs: 0.0,
             head_pet_timer_secs: 0.0,
+            blep_timer_secs: 0.0,
 
             is_dragging: false,
             scruff_drag_vel_x: 0.0,
@@ -1033,6 +1042,7 @@ impl CatRig {
             self.mouse_paw_hold_secs = 0.0;
             self.tail_key_hold_secs = 0.0;
             self.tail_pat_timer_secs = 0.0;
+            self.blep_timer_secs = 0.0;
         }
     }
 
@@ -1335,8 +1345,9 @@ impl CatRig {
                 self.ear_perk.kick(-3.0);
             }
             ClickTarget::Chin => {
-                // Chin scratch: blissful chin lift, happy eyes, floating hearts!
+                // Chin scratch: blissful chin lift, happy eyes, playful blep, floating hearts!
                 self.chin_timer_secs = 1.15;
+                self.blep_timer_secs = BLEP_PETTING_DURATION_SECS;
                 self.head_tilt.kick(-0.78);
                 self.ear_perk.kick(2.2);
                 self.squash.kick(-1.25);
@@ -1344,14 +1355,16 @@ impl CatRig {
             ClickTarget::Tail => {
                 // Tail poke yowl: startled tail whip recoil, airplane ears, open yowl mouth!
                 self.tail_yowl_timer_secs = CLICK_REACTION_DURATION_SECS;
+                self.blep_timer_secs = 0.0;
                 let dir = if self.next_rand_bit() { 1.0 } else { -1.0 };
                 self.tail_recoil.kick(dir * 23.5);
                 self.ear_perk.kick(-5.2);
                 self.squash.kick(-3.0);
             }
             ClickTarget::Head => {
-                // Head pet: happy squint, cozy head lean, warm purr bounce!
+                // Head pet: happy squint, cozy head lean, warm purr bounce + cute blep!
                 self.head_pet_timer_secs = 1.05;
+                self.blep_timer_secs = BLEP_PETTING_DURATION_SECS;
                 let dir = if self.next_rand_bit() { 1.0 } else { -1.0 };
                 self.head_tilt.kick(dir * 1.25);
                 self.squash.kick(2.5);
@@ -1377,6 +1390,7 @@ impl CatRig {
         self.wake_from_idle();
         self.sleep_amount = 0.0;
         self.tail_yowl_timer_secs = 0.0;
+        self.blep_timer_secs = 0.0;
         self.left_paw_release_secs = 0.0;
         self.right_paw_release_secs = 0.0;
         self.left_paw_hold_secs = 0.0;
@@ -1476,6 +1490,7 @@ impl CatRig {
         decay_timer(&mut self.chin_timer_secs, dt);
         decay_timer(&mut self.tail_yowl_timer_secs, dt);
         decay_timer(&mut self.head_pet_timer_secs, dt);
+        decay_timer(&mut self.blep_timer_secs, dt);
         decay_timer(&mut self.dizzy_timer_secs, dt);
 
         if paused || self.is_dragging {
@@ -1805,6 +1820,7 @@ impl CatRig {
 
         let mut slow_blink_close = 0.0_f32;
         let mut yawn_amount = 0.0_f32;
+        let mut fidget_blep = 0.0_f32;
         let mut l_flick = 0.0_f32;
         let mut r_flick = 0.0_f32;
         let mut tail_flick = 0.0_f32;
@@ -1813,6 +1829,7 @@ impl CatRig {
             match f.kind {
                 IdleFidgetKind::SlowBlink => {
                     slow_blink_close = 0.96 * (u * PI).sin();
+                    fidget_blep = 0.92 * (u * PI).sin().clamp(0.0, 1.0);
                 }
                 IdleFidgetKind::Yawn => {
                     yawn_amount = (u * PI).sin();
@@ -1828,6 +1845,7 @@ impl CatRig {
                 }
                 IdleFidgetKind::HeadTilt => {
                     tail_flick = f.side * (u * TAU).sin() * 0.52;
+                    fidget_blep = 0.85 * (u * PI).sin().clamp(0.0, 1.0);
                 }
             }
         }
@@ -1844,6 +1862,39 @@ impl CatRig {
         let tail_yowl_amount =
             (self.tail_yowl_timer_secs / CLICK_REACTION_DURATION_SECS).clamp(0.0, 1.0);
         let head_pet_amount = (self.head_pet_timer_secs / 1.05).clamp(0.0, 1.0);
+
+        let blep_from_petting = if self.blep_timer_secs > 0.0 {
+            let elapsed_blep = (BLEP_PETTING_DURATION_SECS - self.blep_timer_secs)
+                .clamp(0.0, BLEP_PETTING_DURATION_SECS);
+            let fade_in = (elapsed_blep / 0.14).clamp(0.0, 1.0);
+            let fade_out = (self.blep_timer_secs / 0.34).clamp(0.0, 1.0);
+            let fi = fade_in * fade_in * (3.0 - 2.0 * fade_in);
+            let fo = fade_out * fade_out * (3.0 - 2.0 * fade_out);
+            fi * fo
+        } else {
+            0.0
+        };
+        let blep_from_expr = match base_expression {
+            PetExpression::Wink => 0.90,
+            PetExpression::Love => 0.68,
+            _ => 0.0,
+        };
+        let raw_blep = blep_from_petting.max(fidget_blep).max(blep_from_expr);
+        let blep_amount = if raw_blep <= 0.0
+            || yawn_amount > 0.03
+            || tail_yowl_amount > 0.03
+            || matches!(
+                base_expression,
+                PetExpression::Angry | PetExpression::Surprised
+            ) {
+            0.0
+        } else {
+            let calm_gate = (1.0 - (boop_sneeze_amount / 0.35).clamp(0.0, 1.0))
+                * (1.0 - (scruff_clamped / 0.25).clamp(0.0, 1.0))
+                * (1.0 - (self.dizzy_amount / 0.25).clamp(0.0, 1.0))
+                * (1.0 - ((self.sleep_amount - 0.65) / 0.25).clamp(0.0, 1.0));
+            (raw_blep * calm_gate).clamp(0.0, 1.0)
+        };
 
         let chin_lift = (chin_scratch_amount * PI * 0.5).sin().clamp(0.0, 1.0);
         let pupil_dilation = self.pupil_dilation.clamp(0.5, 1.35);
@@ -1911,6 +1962,7 @@ impl CatRig {
             chin_scratch_amount,
             head_pet_amount,
             tail_yowl_amount,
+            blep_amount,
             expression: base_expression,
             left_paw_strike,
             right_paw_strike,
@@ -2644,6 +2696,77 @@ mod tests {
         assert!(
             (woken_pose.elapsed_secs - (frozen_elapsed + 0.05)).abs() < 1e-4,
             "elapsed_secs must resume monotonically upon waking from DeepSleepStatic"
+        );
+    }
+
+    #[test]
+    fn blep_tongue_triggers_on_petting_relaxed_idle_and_playful_moods_and_suppresses_on_open_mouth()
+    {
+        let mut rig = CatRig::new();
+        assert_eq!(rig.pose(PetExpression::Neutral).blep_amount, 0.0);
+
+        // 1. Head pet & chin scratch trigger playful blep that lingers and smoothly retracts
+        rig.trigger_hit_zone(ClickTarget::Head);
+        rig.tick(0.20, false, PetExpression::Neutral);
+        let pet_pose = rig.pose(PetExpression::Neutral);
+        assert!(
+            pet_pose.blep_amount > 0.80,
+            "expected cute blep during head petting, got {}",
+            pet_pose.blep_amount
+        );
+
+        // Startled tail yowl immediately retracts blep strictly to 0.0 (never overlaps open mouth!)
+        rig.trigger_hit_zone(ClickTarget::Tail);
+        rig.tick(0.05, false, PetExpression::Neutral);
+        let yowl_pose = rig.pose(PetExpression::Neutral);
+        assert!(yowl_pose.tail_yowl_amount > 0.6);
+        assert_eq!(
+            yowl_pose.blep_amount, 0.0,
+            "blep_amount must be strictly 0.0 during open tail-yowl mouth"
+        );
+
+        // Chin scratch triggers blep, then decays deterministically back to 0.0 after ~1.85s
+        rig.tail_yowl_timer_secs = 0.0;
+        rig.trigger_hit_zone(ClickTarget::Chin);
+        rig.tick(0.25, false, PetExpression::Neutral);
+        assert!(rig.pose(PetExpression::Neutral).blep_amount > 0.85);
+        for _ in 0..20 {
+            rig.tick(0.10, false, PetExpression::Neutral);
+        }
+        assert_eq!(
+            rig.pose(PetExpression::Neutral).blep_amount,
+            0.0,
+            "petting blep must retract cleanly back to 0.0"
+        );
+
+        // 2. Playful Wink/Love expressions show blep, whereas Angry/Surprised suppress it to 0.0
+        let fresh = CatRig::new();
+        assert!(fresh.pose(PetExpression::Wink).blep_amount > 0.80);
+        assert!(fresh.pose(PetExpression::Love).blep_amount > 0.50);
+        assert_eq!(fresh.pose(PetExpression::Angry).blep_amount, 0.0);
+        assert_eq!(fresh.pose(PetExpression::Surprised).blep_amount, 0.0);
+
+        // 3. Relaxed idle fidgets (SlowBlink / HeadTilt) show natural blep, while Yawn keeps blep == 0.0
+        let mut idle_rig = CatRig::new();
+        let mut saw_idle_blep = false;
+        let mut saw_yawn_suppressed = false;
+        for _ in 0..300 {
+            idle_rig.tick(0.1, false, PetExpression::Neutral);
+            let p = idle_rig.pose(PetExpression::Neutral);
+            if p.yawn_amount > 0.05 {
+                saw_yawn_suppressed = true;
+                assert_eq!(
+                    p.blep_amount, 0.0,
+                    "blep_amount must never overlap open yawn mouth"
+                );
+            } else if p.blep_amount > 0.50 {
+                saw_idle_blep = true;
+            }
+        }
+        assert!(saw_idle_blep, "expected natural blep during relaxed idle");
+        assert!(
+            saw_yawn_suppressed,
+            "expected yawn fidget to be exercised and keep blep suppressed"
         );
     }
 }

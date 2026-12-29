@@ -291,6 +291,9 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
                 snapshot.render_fallback_notice = None;
             }
         }
+        PanelToDaemon::Command(PanelCommand::SetPlushFur3d { enabled }) => {
+            snapshot.settings.set_plush_fur_3d_enabled(*enabled);
+        }
         PanelToDaemon::Command(PanelCommand::SetTailKeyMode { mode }) => {
             snapshot.settings.set_tail_key_mode(*mode);
         }

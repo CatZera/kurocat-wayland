@@ -1981,19 +1981,17 @@ fn emit_floating_key_bubbles_analytic(
     }
 }
 
-/// Returns `true` when `scene` has any visible 2D UI overlay (speech bubble, inline chat bar,
-/// floating keycap pop-up bubbles, name tag pill, or `Guest Typing Feedback` badge) requiring
-/// an on-demand **Overlay Quad** pass in 3D mode (ADR 0010).
-pub(crate) fn has_active_scene_overlays(scene: &RenderScene) -> bool {
+fn has_active_scene_overlays_inner(scene: &RenderScene, include_fish_name_tag: bool) -> bool {
     match scene {
         RenderScene::Main(main) => {
             (main.show_key_bubbles && !main.pet.key_bubbles.is_empty())
                 || main.pet.active_bubble.is_some()
                 || main.inline_chat.is_some()
-                || main
-                    .name_tag
-                    .as_deref()
-                    .is_some_and(|tag| !tag.trim().is_empty())
+                || (include_fish_name_tag
+                    && main
+                        .name_tag
+                        .as_deref()
+                        .is_some_and(|tag| !tag.trim().is_empty()))
         }
         RenderScene::Guest(guest_scene) => {
             let guest = &guest_scene.guest;
@@ -2001,16 +1999,31 @@ pub(crate) fn has_active_scene_overlays(scene: &RenderScene) -> bool {
                 || guest.chat_bubble.is_some()
                 || guest_scene.inline_chat.is_some()
                 || (guest_scene.show_name_tag && !guest.nick.trim().is_empty())
-                || guest_scene
-                    .name_tag
-                    .as_deref()
-                    .is_some_and(|tag| !tag.trim().is_empty())
+                || (include_fish_name_tag
+                    && guest_scene
+                        .name_tag
+                        .as_deref()
+                        .is_some_and(|tag| !tag.trim().is_empty()))
         }
     }
 }
 
-/// Draw the 5 shared 2D overlays (floating keycap bubbles, speech bubble, `zwp_text_input_v3`
-/// inline chat bar, name tag pill, and `Guest Typing Feedback` badge) into `pixmap`.
+/// Returns `true` when `scene` has any visible 2D UI overlay (including collar-hung fish name tag).
+pub(crate) fn has_active_scene_overlays(scene: &RenderScene) -> bool {
+    has_active_scene_overlays_inner(scene, true)
+}
+
+/// Returns `true` when `scene` has any visible 2D UI overlay requiring an on-demand 3D
+/// **Overlay Quad** pass (speech bubble, `zwp_text_input_v3` inline chat bar, floating keycap
+/// bubbles, guest nickname pill, or **Guest Typing Feedback** badge).
+///
+/// Collar-hung `name_tag`s are rendered natively on the UV-mapped engraved 3D fish plaque, so
+/// 3D scenes with only `name_tag` active return `false` and incur **0%** 2D Overlay Quad cost.
+pub fn has_active_3d_scene_overlays(scene: &RenderScene) -> bool {
+    has_active_scene_overlays_inner(scene, false)
+}
+
+/// Draw the shared 2D overlays into `pixmap` (optionally including the 2D fish name tag label).
 ///
 /// Returns `true` if at least one overlay element was painted.
 fn draw_scene_overlays(
@@ -2019,14 +2032,25 @@ fn draw_scene_overlays(
     scene: &RenderScene,
     layout: &SceneLayout,
     vp: &ViewportTransform,
+    include_fish_tag_label: bool,
 ) -> bool {
     match scene {
-        RenderScene::Main(main) => {
-            draw_main_scene_overlays(pixmap, text_engine, main, layout, vp, true)
-        }
-        RenderScene::Guest(guest_scene) => {
-            draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp, true)
-        }
+        RenderScene::Main(main) => draw_main_scene_overlays(
+            pixmap,
+            text_engine,
+            main,
+            layout,
+            vp,
+            include_fish_tag_label,
+        ),
+        RenderScene::Guest(guest_scene) => draw_guest_scene_overlays(
+            pixmap,
+            text_engine,
+            guest_scene,
+            layout,
+            vp,
+            include_fish_tag_label,
+        ),
     }
 }
 
@@ -2160,7 +2184,7 @@ fn draw_guest_scene_overlays(
 }
 
 /// Paint only the active 2D overlays for `scene` into a cleared transparent `pixmap` and apply
-/// scene opacity (`MainPetScene.pet.opacity` / `GuestPetScene.opacity`) for 3D **Overlay Quad** upload.
+/// scene opacity (`MainPetScene.pet.opacity` / `GuestPetScene.opacity`).
 pub(crate) fn render_scene_overlays_into(
     pixmap: &mut Pixmap,
     text_engine: &mut TextEngine,
@@ -2168,12 +2192,43 @@ pub(crate) fn render_scene_overlays_into(
     logical_w: f32,
     logical_h: f32,
 ) -> bool {
-    if !has_active_scene_overlays(scene) {
+    render_scene_overlays_into_inner(pixmap, text_engine, scene, logical_w, logical_h, true)
+}
+
+/// Paint only the active 3D **Overlay Quad** elements for `scene` (speech bubble, inline chat,
+/// floating keycap bubbles, guest nickname pill, and **Guest Typing Feedback** badge — excluding
+/// collar-hung `name_tag`, which is UV-engraved directly on the 3D fish plaque).
+pub(crate) fn render_3d_scene_overlays_into(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    scene: &RenderScene,
+    logical_w: f32,
+    logical_h: f32,
+) -> bool {
+    render_scene_overlays_into_inner(pixmap, text_engine, scene, logical_w, logical_h, false)
+}
+
+fn render_scene_overlays_into_inner(
+    pixmap: &mut Pixmap,
+    text_engine: &mut TextEngine,
+    scene: &RenderScene,
+    logical_w: f32,
+    logical_h: f32,
+    include_fish_name_tag: bool,
+) -> bool {
+    if !has_active_scene_overlays_inner(scene, include_fish_name_tag) {
         return false;
     }
     let vp = ViewportTransform::new(logical_w, logical_h, pixmap.width(), pixmap.height());
     let layout = SceneLayout::from_scene(scene);
-    if !draw_scene_overlays(pixmap, text_engine, scene, &layout, &vp) {
+    if !draw_scene_overlays(
+        pixmap,
+        text_engine,
+        scene,
+        &layout,
+        &vp,
+        include_fish_name_tag,
+    ) {
         return false;
     }
     let opacity = scene_effective_opacity(scene);

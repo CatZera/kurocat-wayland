@@ -3,7 +3,10 @@
 use kurocat_core::ContextMenuState;
 use tiny_skia::{Color, Pixmap};
 
-use crate::cat_draw::{draw_scene, has_active_scene_overlays, render_scene_overlays_into};
+use crate::cat_draw::{
+    draw_scene, has_active_3d_scene_overlays, has_active_scene_overlays,
+    render_3d_scene_overlays_into, render_scene_overlays_into,
+};
 use crate::context_menu::{draw_context_menu_into, render_context_menu};
 use crate::hit_mask::{compute_analytic_hit_mask_tiled, DEFAULT_HIT_TILE_LOGICAL_PX};
 use crate::renderer::{
@@ -71,15 +74,22 @@ impl TinySkia2dRenderer {
         self.text_engine.has_fonts()
     }
 
-    /// Returns `true` when `scene` has any visible 2D overlay requiring an **Overlay Quad** pass.
+    /// Returns `true` when `scene` has any visible 2D overlay (including 2D fish name tag).
     #[inline]
     pub fn has_active_overlays(&self, scene: &RenderScene) -> bool {
         has_active_scene_overlays(scene)
     }
 
+    /// Returns `true` when `scene` has any visible 2D overlay requiring a 3D **Overlay Quad** pass
+    /// (excluding collar-hung `name_tag`, which is UV-mapped natively on the 3D fish plaque).
+    #[inline]
+    pub fn has_active_3d_overlays(&self, scene: &RenderScene) -> bool {
+        has_active_3d_scene_overlays(scene)
+    }
+
     /// Render only the active 2D overlays (speech bubble, `zwp_text_input_v3` inline chat bar,
     /// floating keycap bubbles, name tag pill, and `Guest Typing Feedback` badge) onto a
-    /// transparent premultiplied RGBA8 [`RenderSurface`] for the 3D **Overlay Quad** (ADR 0010).
+    /// transparent premultiplied RGBA8 [`RenderSurface`].
     ///
     /// Returns `None` immediately (zero allocation, 0% CPU cost) when no overlays are active.
     pub fn render_scene_overlays(
@@ -112,10 +122,46 @@ impl TinySkia2dRenderer {
         ))
     }
 
-    /// Zero-allocation internal fast path rendering active overlays into `self.scratch_pixmap`
-    /// and borrowing the premultiplied RGBA8 byte slice for direct `glTexSubImage2D` upload.
+    /// Render only the active 3D **Overlay Quad** layers (speech bubble, `zwp_text_input_v3`
+    /// inline chat bar, floating keycap bubbles, guest nickname pill, and **Guest Typing Feedback**
+    /// badge — excluding collar-hung `name_tag`) onto a transparent premultiplied RGBA8 [`RenderSurface`].
+    ///
+    /// Returns `None` immediately (zero allocation, 0% CPU cost) when idle or when only `name_tag` is set.
+    pub fn render_3d_scene_overlays(
+        &mut self,
+        scene: &RenderScene,
+        physical_w: u32,
+        physical_h: u32,
+        scale: f32,
+    ) -> Option<RenderSurface> {
+        if physical_w == 0 || physical_h == 0 || !has_active_3d_scene_overlays(scene) {
+            return None;
+        }
+        let clean_scale = sanitize_scale(scale);
+        let (logical_w, logical_h) =
+            logical_size_from_physical(physical_w, physical_h, clean_scale);
+        let mut pixmap = Pixmap::new(physical_w, physical_h)?;
+        if !render_3d_scene_overlays_into(
+            &mut pixmap,
+            &mut self.text_engine,
+            scene,
+            logical_w as f32,
+            logical_h as f32,
+        ) {
+            return None;
+        }
+        Some(RenderSurface::from_premultiplied_rgba8(
+            physical_w,
+            physical_h,
+            pixmap.take(),
+        ))
+    }
+
+    /// Zero-allocation internal fast path rendering active 3D **Overlay Quad** layers into
+    /// `self.scratch_pixmap` (excluding collar `name_tag`, which renders natively on the 3D fish
+    /// plaque) and borrowing the premultiplied RGBA8 byte slice for direct `glTexSubImage2D` upload.
     #[cfg(feature = "renderer-3d")]
-    pub(crate) fn render_scene_overlays_borrowed(
+    pub(crate) fn render_3d_scene_overlays_borrowed(
         &mut self,
         scene: &RenderScene,
         physical_w: u32,
@@ -123,7 +169,7 @@ impl TinySkia2dRenderer {
         logical_w: i32,
         logical_h: i32,
     ) -> Option<&[u8]> {
-        if physical_w == 0 || physical_h == 0 || !has_active_scene_overlays(scene) {
+        if physical_w == 0 || physical_h == 0 || !has_active_3d_scene_overlays(scene) {
             return None;
         }
 
@@ -140,7 +186,7 @@ impl TinySkia2dRenderer {
         }
 
         let pixmap = self.scratch_pixmap.as_mut()?;
-        if !render_scene_overlays_into(
+        if !render_3d_scene_overlays_into(
             pixmap,
             &mut self.text_engine,
             scene,

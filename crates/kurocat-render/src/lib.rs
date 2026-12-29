@@ -13,7 +13,8 @@ pub mod sticker2d;
 pub mod text;
 
 pub use cat_draw::{
-    DesignRect, CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH, TYPING_BADGE_DESIGN_RECT,
+    has_active_3d_scene_overlays, DesignRect, CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH,
+    TYPING_BADGE_DESIGN_RECT,
 };
 pub use context_menu::{
     layout_context_menu, render_context_menu, ContextMenuLayout, ContextMenuRowLayout,
@@ -23,13 +24,18 @@ pub use context_menu::{
 };
 #[cfg(feature = "renderer-3d")]
 pub use egl3d::{
-    build_procedural_3d_for_slot, build_static_wardrobe_mesh_3d, build_sticker_quad_3d_for_slot,
-    cat_anchors_for_scene, cat_anchors_from_pose, evaluate_custom_sidecar_model_matrix_3d,
-    evaluate_glb_slot_model_matrix, evaluate_sidecar_anim_3d, evaluate_wardrobe_draws_3d,
-    keycap_world_target_3d, load_rigid_glb_for_slot, pointer_world_target_3d, slot_target_extent,
-    AccessoryMeshParts3d, CatAnchors3d, CustomSidecar3dKind, DecodedGlbTexture, DynamicEglLibs,
-    Egl3dRenderer, EglError, GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d, HeadsetMeshParts3d,
-    LoadedGlbAccessory, StaticWardrobeMesh3d, WardrobeDrawCall3d, GLB_VERTEX_FLOATS,
+    build_plush_shells_mesh_3d, build_procedural_3d_for_slot, build_static_wardrobe_mesh_3d,
+    build_sticker_quad_3d_for_slot, cat_anchors_for_scene, cat_anchors_from_pose,
+    evaluate_body_plush_fluff_mask, evaluate_custom_sidecar_model_matrix_3d,
+    evaluate_ear_plush_fluff_mask, evaluate_fish_tag_glint, evaluate_glb_slot_model_matrix,
+    evaluate_sidecar_anim_3d, evaluate_wardrobe_draws_3d, fish_tag_is_dark_face,
+    keycap_world_target_3d, load_rigid_glb_for_slot, pointer_world_target_3d,
+    rasterize_engraved_fish_tag_rgba8, slot_target_extent, AccessoryMeshParts3d, CatAnchors3d,
+    CustomSidecar3dKind, DecodedGlbTexture, DynamicEglLibs, Egl3dRenderer, EglError,
+    EngravedFishTagImage, FishTagGpuCache, GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d,
+    HeadsetMeshParts3d, LoadedGlbAccessory, PlushShellsMesh3d, StaticWardrobeMesh3d,
+    WardrobeDrawCall3d, BASE_PLUSH_SHELL_THICKNESS, BODY_PLUSH_SHELL_FRACS, EAR_PLUSH_SHELL_FRACS,
+    FISH_TAG_TEX_HEIGHT, FISH_TAG_TEX_WIDTH, GLB_VERTEX_FLOATS, MAX_CACHED_FISH_TAG_TEXTURES,
     MAX_PROCEDURAL_PRIMITIVES, MAX_PROCEDURAL_VERTICES,
 };
 pub use hit_mask::{
@@ -2122,5 +2128,133 @@ mod tests {
             "anim='spin' on sticker_2d must deterministically animate across elapsed_secs"
         );
         assert_transparent_corners_and_premultiplied(&f_t1.surface);
+    }
+
+    #[test]
+    fn three_d_overlay_quad_excludes_fish_name_tag_at_zero_idle_cost_while_preserving_2d_and_live_ui(
+    ) {
+        use kurocat_core::{CollarColor, GuestPetState, NameTagMaterial, RenderMode};
+
+        let mut skia = TinySkia2dRenderer::new();
+        let mut hybrid = HybridPetRenderer::new(RenderMode::ThreeD);
+
+        // 1. MainPetScene with ONLY a collar-hung fish name_tag active:
+        //    - 2D mode still draws the fish tag & reports active 2D overlays;
+        //    - 3D mode renders the engraved fish tag in GLES and reports ZERO active 3D Overlay Quad work!
+        let main_tag_only = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_collar_color(CollarColor::Blue)
+                .with_name_tag("糯米团")
+                .with_name_tag_material(NameTagMaterial::Gold),
+        );
+        assert!(
+            cat_draw::has_active_scene_overlays(&main_tag_only),
+            "2D overlay predicate must retain fish name_tag"
+        );
+        assert!(
+            !has_active_3d_scene_overlays(&main_tag_only),
+            "3D Overlay Quad predicate MUST return false when only collar fish name_tag is active"
+        );
+        assert!(!skia.has_active_3d_overlays(&main_tag_only));
+        assert!(skia
+            .render_3d_scene_overlays(&main_tag_only, 630, 660, 2.0)
+            .is_none());
+        assert!(!hybrid.has_active_3d_overlays(&main_tag_only));
+        assert!(hybrid
+            .render_3d_scene_overlays(&main_tag_only, 630, 660, 2.0)
+            .is_none());
+
+        // Verify 2D mode still renders the 2D fish name tag visibly
+        let main_no_tag = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll")).with_collar_color(CollarColor::Blue),
+        );
+        let f2d_tag = skia.render_frame(&main_tag_only, 315, 330, 1.0);
+        let f2d_bare = skia.render_frame(&main_no_tag, 315, 330, 1.0);
+        assert_ne!(
+            f2d_tag.surface.pixels, f2d_bare.surface.pixels,
+            "2D renderer must keep drawing the 2D fish name tag cleanly"
+        );
+
+        // 2. GuestPetScene with ONLY collar fish name_tag (`show_name_tag == false`, no bubble, no typing):
+        //    must also incur ZERO 3D Overlay Quad work!
+        let guest_fish_only = RenderScene::Guest(
+            GuestPetScene::new(GuestPetState::new("KC-7K9M3P2", "", "white", false))
+                .with_show_name_tag(false)
+                .with_name_tag("Mochi")
+                .with_name_tag_material(NameTagMaterial::Obsidian),
+        );
+        assert!(!has_active_3d_scene_overlays(&guest_fish_only));
+        assert!(skia
+            .render_3d_scene_overlays(&guest_fish_only, 630, 660, 2.0)
+            .is_none());
+
+        // 3. Active speech bubble, fcitx5 inline chat, floating key bubbles, guest nickname pill,
+        //    and Guest Typing Feedback MUST still activate the 3D Overlay Quad!
+        let mut pet_bubble = PetState::new("ragdoll");
+        pet_bubble.show_default_bubble("喵呜～");
+        let main_with_bubble = RenderScene::Main(
+            MainPetScene::new(pet_bubble)
+                .with_collar_color(CollarColor::Blue)
+                .with_name_tag("糯米团"),
+        );
+        assert!(has_active_3d_scene_overlays(&main_with_bubble));
+        let bubble_ov = hybrid
+            .render_3d_scene_overlays(&main_with_bubble, 630, 660, 2.0)
+            .expect("speech bubble must emit 3D Overlay Quad");
+        for (cx, cy) in [(0, 0), (629, 0), (0, 659), (629, 659), (328, 304)] {
+            assert_eq!(
+                bubble_ov.pixel_at(cx, cy),
+                Some([0, 0, 0, 0]),
+                "3D Overlay Quad must keep corners and collar fish-tag region ({cx}, {cy}) transparent"
+            );
+        }
+        let mut bubble_visible = 0_usize;
+        for &[r, g, b, a] in bubble_ov.as_bytes().as_chunks::<4>().0 {
+            assert!(r <= a && g <= a && b <= a);
+            if a > 0 {
+                bubble_visible += 1;
+            }
+        }
+        assert!(bubble_visible > 500);
+
+        let main_with_chat = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_name_tag("糯米团")
+                .with_inline_chat(
+                    InlineChatCompose::new("你好", "你好".len()).with_preedit("ma", Some(2)),
+                ),
+        );
+        assert!(has_active_3d_scene_overlays(&main_with_chat));
+        assert!(hybrid
+            .render_3d_scene_overlays(&main_with_chat, 315, 330, 1.0)
+            .is_some());
+
+        let mut pet_key_bubble = PetState::new("ragdoll");
+        pet_key_bubble.show_key_bubbles = true;
+        pet_key_bubble.on_key_down("KeyK", None);
+        let main_with_key_bubble = RenderScene::Main(
+            MainPetScene::new(pet_key_bubble)
+                .with_show_key_bubbles(true)
+                .with_name_tag("糯米团"),
+        );
+        assert!(has_active_3d_scene_overlays(&main_with_key_bubble));
+        assert!(hybrid
+            .render_3d_scene_overlays(&main_with_key_bubble, 315, 330, 1.0)
+            .is_some());
+
+        let mut guest_typing = GuestPetState::new("KC-7K9M3P2", "", "calico", true);
+        guest_typing.on_remote_key_pulse();
+        let guest_typing_scene = RenderScene::Guest(
+            GuestPetScene::new(guest_typing)
+                .with_show_name_tag(false)
+                .with_name_tag("Tuanzi"),
+        );
+        assert!(
+            has_active_3d_scene_overlays(&guest_typing_scene),
+            "Guest Typing Feedback badge must still activate 3D Overlay Quad"
+        );
+        assert!(hybrid
+            .render_3d_scene_overlays(&guest_typing_scene, 315, 330, 1.0)
+            .is_some());
     }
 }

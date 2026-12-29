@@ -301,6 +301,16 @@ pub fn next_breed_id(breed_id: &str) -> &'static str {
     catalog[(idx + 1) % catalog.len()].id
 }
 
+/// Returns `true` when `breed_id` resolves to one of the fluffy long-haired / plush-coated
+/// built-in breeds (`"gray"` / British Shorthair, `"ragdoll"`, or `"white"`) that activate
+/// volumetric 3D `PlushShells` by default.
+pub fn is_fluffy_plush_breed(breed_id: &str) -> bool {
+    if breed_id.trim().eq_ignore_ascii_case("dafeiyu") {
+        return false;
+    }
+    matches!(canonical_breed_id(breed_id), "gray" | "ragdoll" | "white")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +365,29 @@ mod tests {
             assert_eq!(b.eyes[3], 0xFF);
             assert_eq!(b.outline[3], 0xFF);
             assert_eq!(b.collar_accent[3], 0xFF);
+        }
+    }
+
+    #[test]
+    fn fluffy_plush_breeds_activate_only_for_gray_ragdoll_and_white() {
+        assert!(is_fluffy_plush_breed("gray"));
+        assert!(is_fluffy_plush_breed("british-shorthair"));
+        assert!(is_fluffy_plush_breed("ragdoll"));
+        assert!(is_fluffy_plush_breed("white"));
+
+        for smooth in [
+            "black",
+            "kuro",
+            "orange-tabby",
+            "calico",
+            "tuxedo",
+            "siamese",
+            "dafeiyu",
+        ] {
+            assert!(
+                !is_fluffy_plush_breed(smooth),
+                "expected smooth-coat breed `{smooth}` not to default-enable plush fur shells"
+            );
         }
     }
 }

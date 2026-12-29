@@ -16,8 +16,8 @@ pub mod wardrobe;
 
 pub use animation::{ClickTarget, FloatingKeyBubble, PawSide, PetExpression, SpeechBubble};
 pub use breeds::{
-    all_breeds, breed_palette, canonical_breed_id, next_breed_id, BreedPalette, BreedPattern,
-    CollarColor, Rgba,
+    all_breeds, breed_palette, canonical_breed_id, is_fluffy_plush_breed, next_breed_id,
+    BreedPalette, BreedPattern, CollarColor, Rgba,
 };
 pub use context_menu::{
     ContextMenuAction, ContextMenuActivation, ContextMenuEntry, ContextMenuItem, ContextMenuKey,
@@ -48,13 +48,13 @@ pub use profile::{
     ProfileError, ProfileSettings, RenderMode, TailKeyMode, AUTOSTART_DESKTOP_FILE_NAME,
     DEFAULT_TAIL_KEY_IDS, EXTRA_KEY_AUTOSTART, EXTRA_KEY_CAT_NAME_TAGS, EXTRA_KEY_COLLAR_COLOR,
     EXTRA_KEY_DESK_PERIPHERALS_HIDDEN, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_HOVER_FADE_MODE,
-    EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
-    MAX_CAT_NAME_TAG_CHARS,
+    EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_PLUSH_FUR_3D, EXTRA_KEY_TAIL_KEY_IDS,
+    EXTRA_KEY_TAIL_KEY_MODE, MAX_CAT_NAME_TAG_CHARS,
 };
 pub use rig::{
     paw_tap_envelope, CatPose, CatRig, FpsPacingTier, IdleFidgetKind, MochiSilhouette, Spring1D,
-    BODY_SLICES, CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y, KEYBOARD_PAW_HOLD_SECS,
-    MOUSE_PAW_HOLD_SECS, PAW_RELEASE_LIFT_SECS, TAIL_KEY_HOLD_SECS,
+    BLEP_PETTING_DURATION_SECS, BODY_SLICES, CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y,
+    KEYBOARD_PAW_HOLD_SECS, MOUSE_PAW_HOLD_SECS, PAW_RELEASE_LIFT_SECS, TAIL_KEY_HOLD_SECS,
 };
 pub use state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 pub use wardrobe::{

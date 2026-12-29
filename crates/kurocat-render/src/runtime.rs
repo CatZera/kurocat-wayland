@@ -186,6 +186,25 @@ impl HybridPetRenderer {
         self.skia_2d
             .render_scene_overlays(scene, physical_w, physical_h, scale)
     }
+
+    /// Returns `true` when `scene` has active 3D **Overlay Quad** elements (excluding collar `name_tag`).
+    #[inline]
+    pub fn has_active_3d_overlays(&self, scene: &RenderScene) -> bool {
+        self.skia_2d.has_active_3d_overlays(scene)
+    }
+
+    /// Render only the active 3D **Overlay Quad** elements for `scene` (returning `None` when idle
+    /// or when only `name_tag` is set).
+    pub fn render_3d_scene_overlays(
+        &mut self,
+        scene: &RenderScene,
+        physical_w: u32,
+        physical_h: u32,
+        scale: f32,
+    ) -> Option<RenderSurface> {
+        self.skia_2d
+            .render_3d_scene_overlays(scene, physical_w, physical_h, scale)
+    }
 }
 
 impl PetRenderer for HybridPetRenderer {
@@ -226,7 +245,7 @@ impl PetRenderer for HybridPetRenderer {
 
             let skia_2d = &mut self.skia_2d;
             let egl_3d = &mut self.egl_3d;
-            let overlay_slice = skia_2d.render_scene_overlays_borrowed(scene, pw, ph, lw, lh);
+            let overlay_slice = skia_2d.render_3d_scene_overlays_borrowed(scene, pw, ph, lw, lh);
 
             let egl_res = presenter.present_wayland_egl(pw, ph, &mut |handles| {
                 egl_3d

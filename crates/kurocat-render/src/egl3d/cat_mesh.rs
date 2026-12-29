@@ -8,13 +8,14 @@ use core::f32::consts::{PI, TAU};
 
 use kurocat_core::keyboard::resolve_65_key_spec;
 use kurocat_core::{
-    breed_palette, canonical_breed_id, CatPose, CollarColor, CompanionProp, NameTagMaterial,
-    PawSide, PetExpression,
+    breed_palette, canonical_breed_id, is_fluffy_plush_breed, CatPose, CollarColor, CompanionProp,
+    NameTagMaterial, PawSide, PetExpression,
 };
 
 use crate::cat_draw::scene_effective_opacity;
 use crate::renderer::RenderScene;
 
+use super::fish_tag::fish_tag_is_dark_face;
 use super::mesh::{
     add3, build_camera_view_proj, cross3, dot3, hex_rgb, length3, lerp, lerp3, mat3_mul_vec3,
     mat3_rotation_yxz, mat4_mul, mat4_transform_point3, mat4_translation, mat4_trs_yxz, normalize3,
@@ -62,11 +63,21 @@ pub const PART_TAIL: f32 = 5.0;
 pub const PART_PAW: f32 = 6.0;
 pub const PART_SOLID_OR_DECAL: f32 = 7.0;
 
-/// Maximum vertex budget for the complete procedural 3D chubby mochi cat (excluding desk props).
-pub const MAX_CAT_VERTEX_BUDGET: usize = 7_300;
+/// Maximum vertex budget for the complete procedural 3D chubby mochi cat (excluding desk props
+/// and optional toggleable `PlushShells`).
+pub const MAX_CAT_VERTEX_BUDGET: usize = 8_200;
 
 /// Minimum expected vertex count ensuring smooth curved 4x MSAA silhouettes.
 pub const MIN_CAT_VERTEX_BUDGET: usize = 4_500;
+
+/// Volumetric body fur shell layer fractions (`4` outer shells).
+pub const BODY_PLUSH_SHELL_FRACS: [f32; 4] = [0.25, 0.50, 0.75, 1.0];
+
+/// Volumetric ear fur shell layer fractions (`3` outer shells per ear).
+pub const EAR_PLUSH_SHELL_FRACS: [f32; 3] = [0.33, 0.67, 1.0];
+
+/// Canonical world-space normal extrusion thickness of the outermost `1.0` `PlushShells` layer.
+pub const BASE_PLUSH_SHELL_THICKNESS: f32 = 0.044;
 
 /// Official 14-point pear-shaped chubby mochi Lathe control profile `(radius, y)`.
 ///
@@ -124,11 +135,14 @@ pub struct StaticCatMesh3d {
     pub blush_right: MeshRange,
     pub nose: MeshRange,
     pub whiskers: MeshRange,
+    pub blep_tongue: MeshRange,
     pub yawn_cavity: MeshRange,
     pub yawn_tongue: MeshRange,
     pub forepaw_unit: MeshRange,
     pub forepaw_toes: MeshRange,
+    pub forepaw_pads: MeshRange,
     pub hindpaw_unit: MeshRange,
+    pub hindpaw_pads: MeshRange,
     pub collar_strap: MeshRange,
     pub bell_body: MeshRange,
     pub bell_loop: MeshRange,
@@ -140,8 +154,26 @@ pub struct StaticCatMesh3d {
     pub logical_cat_static_vertices: usize,
 }
 
+/// Volumetric multi-layer plush fur shells (`4` body shells + `3` shells per ear) extruded along
+/// surface normals with face-area clearing so eyes, nose, mouth, blep, and blush remain crisp.
+#[derive(Debug, Clone)]
+pub struct PlushShellsMesh3d {
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u16>,
+    pub body_shells: [MeshRange; 4],
+    pub ear_left_shells: [MeshRange; 3],
+    pub ear_right_shells: [MeshRange; 3],
+}
+
+impl PlushShellsMesh3d {
+    #[inline]
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len() / CAT_VERTEX_FLOATS
+    }
+}
+
 /// Dynamic per-frame 3D curved tube meshes (cubic-Bezier forelimbs, 6-point Catmull-Rom tail,
-/// and curved closed mouth) generated deterministically from [`CatPose`].
+/// curved closed mouth, and pose-driven left/right 3D eyebrows) generated deterministically from [`CatPose`].
 #[derive(Debug, Clone, Default)]
 pub struct DynamicCatMesh3d {
     pub vertices: Vec<f32>,
@@ -150,14 +182,16 @@ pub struct DynamicCatMesh3d {
     pub arm_right: MeshRange,
     pub tail: MeshRange,
     pub closed_mouth: MeshRange,
+    pub eyebrow_left: MeshRange,
+    pub eyebrow_right: MeshRange,
 }
 
 impl DynamicCatMesh3d {
     /// Pre-allocate scratch storage for zero per-frame heap allocations.
     pub fn with_capacity() -> Self {
         Self {
-            vertices: Vec::with_capacity(1_200 * CAT_VERTEX_FLOATS),
-            indices: Vec::with_capacity(7_200),
+            vertices: Vec::with_capacity(1_400 * CAT_VERTEX_FLOATS),
+            indices: Vec::with_capacity(8_400),
             ..Self::default()
         }
     }
@@ -196,6 +230,7 @@ pub struct BreedStyle3d {
     pub inner: [f32; 3],
     pub paw_color: [f32; 3],
     pub toe_color: [f32; 3],
+    pub paw_pad_rgb: [f32; 3],
     pub ear_outer: [f32; 3],
     pub tail_tip: [f32; 3],
     /// `(stripes, muzzle, bib, calico)`
@@ -210,13 +245,18 @@ pub struct BreedStyle3d {
 
     pub eye_top: [f32; 3],
     pub eye_bottom: [f32; 3],
+    pub right_eye_top: [f32; 3],
+    pub right_eye_bottom: [f32; 3],
     pub pupil_col: [f32; 3],
     pub lid_col: [f32; 3],
     /// `(round_pupil, catchlight_style, limbal_amt, upper_lash)`
     pub eye_style: [f32; 4],
+    pub eyeliner_amt: f32,
 
     pub nose_rgb: Option<[f32; 3]>,
     pub mouth_rgb: Option<[f32; 3]>,
+    pub eyebrow_rgb: [f32; 3],
+    pub eyebrow_alpha: f32,
     pub whisker_rgb: [f32; 3],
     pub whisker_alpha: f32,
     pub blush_rgb: [f32; 3],
@@ -281,6 +321,21 @@ pub struct EvaluatedCatFrame3d {
     pub open_mouth_amount: f32,
     pub open_mouth_model: [f32; 16],
 
+    /// `0.0..=1.0` playful pink `blep` tongue amount (strictly `0.0` when mouth is open)
+    pub blep_amount: f32,
+    pub blep_model: [f32; 16],
+
+    /// Pose-driven 3D eyebrow vertical raise, inward angry furrow (`0..=1`), and cheerful arch
+    pub brow_raise: f32,
+    pub brow_furrow: f32,
+    pub brow_arc: f32,
+
+    /// Volumetric `PlushShells` activation & draw parameters (`0` draw calls when disabled or smooth coat)
+    pub plush_shells_active: bool,
+    pub plush_shell_amount: f32,
+    pub plush_shell_scale: f32,
+    pub plush_shell_draw_calls: usize,
+
     pub show_collar: bool,
     pub collar_model: [f32; 16],
     pub collar_mat: StudioMaterial3d,
@@ -289,6 +344,8 @@ pub struct EvaluatedCatFrame3d {
     pub show_fish_tag: bool,
     pub fish_tag_model: [f32; 16],
     pub fish_tag_mat: StudioMaterial3d,
+    pub fish_tag_glint: f32,
+    pub fish_tag_dark_face: bool,
 
     pub show_desk: bool,
 }
@@ -308,6 +365,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: rgba_to_rgb_f32(pal.inner_ear),
             paw_color: rgba_to_rgb_f32(pal.nose_paw_pads),
             toe_color: hex_rgb(0xC9B4AE),
+            paw_pad_rgb: hex_rgb(0xF298A6),
             ear_outer: rgba_to_rgb_f32(pal.fur_primary),
             tail_tip: rgba_to_rgb_f32(pal.fur_patch_alt),
             flags_a: [0.0, 1.0, 1.0, 0.0],
@@ -317,11 +375,16 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0x2563EB),
             eye_bottom: hex_rgb(0x5CC8FF),
+            right_eye_top: hex_rgb(0x2563EB),
+            right_eye_bottom: hex_rgb(0x5CC8FF),
             pupil_col: hex_rgb(0x101B36),
             lid_col: hex_rgb(0x1E293B),
             eye_style: [1.0, 2.0, 0.26, 0.0],
+            eyeliner_amt: 0.18,
             nose_rgb: Some(hex_rgb(0xEE8E9E)),
             mouth_rgb: Some(hex_rgb(0x24304C)),
+            eyebrow_rgb: hex_rgb(0x1D3269),
+            eyebrow_alpha: 0.72,
             whisker_rgb: hex_rgb(0xDCE6F7),
             whisker_alpha: 0.60,
             blush_rgb: hex_rgb(0xFF6E94),
@@ -340,6 +403,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0x232530),
             paw_color: hex_rgb(0x0F0F13),
             toe_color: hex_rgb(0x2A2D37),
+            paw_pad_rgb: hex_rgb(0x3A2E35),
             ear_outer: hex_rgb(0x0D0D0F),
             tail_tip: hex_rgb(0x0D0D0F),
             flags_a: [0.0, 0.0, 0.0, 0.0],
@@ -349,11 +413,16 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0xD7F346),
             eye_bottom: hex_rgb(0xBDE62C),
+            right_eye_top: hex_rgb(0xD7F346),
+            right_eye_bottom: hex_rgb(0xBDE62C),
             pupil_col: hex_rgb(0x0C0D0F),
             lid_col: hex_rgb(0xD4F044),
             eye_style: [0.0, 0.0, 0.28, 0.0],
+            eyeliner_amt: 0.12,
             nose_rgb: Some(hex_rgb(0x2C282D)),
             mouth_rgb: Some(hex_rgb(0x363844)),
+            eyebrow_rgb: hex_rgb(0x3C404E),
+            eyebrow_alpha: 0.80,
             whisker_rgb: hex_rgb(0xD4D8E0),
             whisker_alpha: 0.56,
             blush_rgb: hex_rgb(0xF4889E),
@@ -369,20 +438,26 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0xECC2C6),
             paw_color: hex_rgb(0xF8F3EA),
             toe_color: hex_rgb(0xD4C2BA),
+            paw_pad_rgb: hex_rgb(0xEE8E9E),
             ear_outer: hex_rgb(0x948377),
             tail_tip: hex_rgb(0x8C7B6F),
             flags_a: [0.0, 1.0, 0.0, 0.0],
             flags_b: [1.0, 1.0, 0.92, 0.0],
             flags_c: [1.0, 0.0, 1.0, 1.0],
-            plush: [0.18, 0.45, 0.0],
+            plush: [0.22, 0.48, 0.0],
             plume_tail: true,
             eye_top: hex_rgb(0x244B8F),
             eye_bottom: hex_rgb(0x92D6FF),
+            right_eye_top: hex_rgb(0x244B8F),
+            right_eye_bottom: hex_rgb(0x92D6FF),
             pupil_col: hex_rgb(0x101624),
             lid_col: hex_rgb(0x2A2E3D),
             eye_style: [1.0, 1.0, 0.30, 1.0],
+            eyeliner_amt: 0.42,
             nose_rgb: Some(hex_rgb(0xEE8E9E)),
             mouth_rgb: Some(hex_rgb(0x5C524C)),
+            eyebrow_rgb: hex_rgb(0x6E5D52),
+            eyebrow_alpha: 0.76,
             whisker_rgb: hex_rgb(0x7E6F64),
             whisker_alpha: 0.56,
             blush_rgb: hex_rgb(0xF492A6),
@@ -398,6 +473,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0xF4B8AE),
             paw_color: hex_rgb(0xFFF5E4),
             toe_color: hex_rgb(0xD8AD84),
+            paw_pad_rgb: hex_rgb(0xEE8D98),
             ear_outer: hex_rgb(0xE38C38),
             tail_tip: hex_rgb(0xB75816),
             flags_a: [1.0, 1.0, 1.0, 0.0],
@@ -407,11 +483,16 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0xB96C14),
             eye_bottom: hex_rgb(0xFFD66B),
+            right_eye_top: hex_rgb(0xB96C14),
+            right_eye_bottom: hex_rgb(0xFFD66B),
             pupil_col: hex_rgb(0x15120E),
             lid_col: hex_rgb(0x6B3B15),
             eye_style: [0.0, 2.0, 0.28, 0.0],
+            eyeliner_amt: 0.24,
             nose_rgb: Some(hex_rgb(0xEE8D98)),
             mouth_rgb: Some(hex_rgb(0x86502D)),
+            eyebrow_rgb: hex_rgb(0xA65218),
+            eyebrow_alpha: 0.78,
             whisker_rgb: hex_rgb(0xFFF9EE),
             whisker_alpha: 0.68,
             blush_rgb: hex_rgb(0xF596A2),
@@ -427,6 +508,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0xF2BCC1),
             paw_color: hex_rgb(0xFCFAF4),
             toe_color: hex_rgb(0xD8C5BE),
+            paw_pad_rgb: hex_rgb(0xEF95A2),
             ear_outer: hex_rgb(0x3C3634),
             tail_tip: hex_rgb(0xEA9445),
             flags_a: [0.0, 0.0, 0.0, 1.0],
@@ -436,11 +518,16 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0x568D3A),
             eye_bottom: hex_rgb(0xCBE87A),
+            right_eye_top: hex_rgb(0x568D3A),
+            right_eye_bottom: hex_rgb(0xCBE87A),
             pupil_col: hex_rgb(0x101412),
             lid_col: hex_rgb(0x403632),
             eye_style: [0.0, 2.0, 0.28, 0.0],
+            eyeliner_amt: 0.32,
             nose_rgb: Some(hex_rgb(0xEF95A2)),
             mouth_rgb: Some(hex_rgb(0x6B5E57)),
+            eyebrow_rgb: hex_rgb(0x4A3D35),
+            eyebrow_alpha: 0.76,
             whisker_rgb: hex_rgb(0x85786F),
             whisker_alpha: 0.56,
             blush_rgb: hex_rgb(0xF498A8),
@@ -456,6 +543,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0xDFB1B8),
             paw_color: hex_rgb(0xFAF9F5),
             toe_color: hex_rgb(0xC7C0B8),
+            paw_pad_rgb: hex_rgb(0xD88795),
             ear_outer: hex_rgb(0x191A1F),
             tail_tip: hex_rgb(0xFAF9F5),
             flags_a: [0.0, 1.0, 1.0, 0.0],
@@ -465,11 +553,16 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0x6AB83D),
             eye_bottom: hex_rgb(0xDAF66A),
+            right_eye_top: hex_rgb(0x6AB83D),
+            right_eye_bottom: hex_rgb(0xDAF66A),
             pupil_col: hex_rgb(0x0D1014),
             lid_col: hex_rgb(0xC8F052),
             eye_style: [0.0, 2.0, 0.28, 0.0],
+            eyeliner_amt: 0.20,
             nose_rgb: Some(hex_rgb(0xEE9AA6)),
             mouth_rgb: Some(hex_rgb(0x6B6F7A)),
+            eyebrow_rgb: hex_rgb(0xECEAE2),
+            eyebrow_alpha: 0.78,
             whisker_rgb: hex_rgb(0xE6E9F0),
             whisker_alpha: 0.64,
             blush_rgb: hex_rgb(0xF492A6),
@@ -485,6 +578,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0x9A7E70),
             paw_color: hex_rgb(0x3D2C22),
             toe_color: hex_rgb(0x695244),
+            paw_pad_rgb: hex_rgb(0x4A342B),
             ear_outer: hex_rgb(0x3D2C22),
             tail_tip: hex_rgb(0x2C2018),
             flags_a: [0.0, 0.0, 0.0, 0.0],
@@ -494,11 +588,16 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0x2462BE),
             eye_bottom: hex_rgb(0x8ED6FF),
+            right_eye_top: hex_rgb(0x2462BE),
+            right_eye_bottom: hex_rgb(0x8ED6FF),
             pupil_col: hex_rgb(0x0C1220),
             lid_col: hex_rgb(0x2C2019),
             eye_style: [0.0, 2.0, 0.30, 0.0],
+            eyeliner_amt: 0.46,
             nose_rgb: Some(hex_rgb(0x2D201A)),
             mouth_rgb: Some(hex_rgb(0x5B453A)),
+            eyebrow_rgb: hex_rgb(0x2C1F18),
+            eyebrow_alpha: 0.80,
             whisker_rgb: hex_rgb(0x6C5A4F),
             whisker_alpha: 0.56,
             blush_rgb: hex_rgb(0xE89AA6),
@@ -514,20 +613,27 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0xF5C2C9),
             paw_color: hex_rgb(0xFFFFFF),
             toe_color: hex_rgb(0xE6B8C1),
+            paw_pad_rgb: hex_rgb(0xF49AA8),
             ear_outer: hex_rgb(0xFAF9F7),
             tail_tip: hex_rgb(0xFAF9F7),
             flags_a: [0.0, 0.45, 0.0, 0.0],
             flags_b: [0.0, 0.0, 0.94, 0.0],
             flags_c: [0.0, 0.0, 0.0, 0.0],
-            plush: [0.14, 0.35, 0.0],
+            plush: [0.18, 0.38, 0.0],
             plume_tail: false,
+            // Classic odd-eyed Snow White heterochromia: sapphire blue left eye + golden amber right eye
             eye_top: hex_rgb(0x3686DC),
             eye_bottom: hex_rgb(0x98DCFF),
+            right_eye_top: hex_rgb(0xCC7A16),
+            right_eye_bottom: hex_rgb(0xFFD86B),
             pupil_col: hex_rgb(0x0E1624),
             lid_col: hex_rgb(0x5C534E),
-            eye_style: [0.0, 2.0, 0.26, 0.0],
+            eye_style: [0.0, 2.0, 0.28, 0.0],
+            eyeliner_amt: 0.28,
             nose_rgb: Some(hex_rgb(0xF29AA7)),
             mouth_rgb: Some(hex_rgb(0x746862)),
+            eyebrow_rgb: hex_rgb(0xB8ADA6),
+            eyebrow_alpha: 0.72,
             whisker_rgb: hex_rgb(0x9A8F88),
             whisker_alpha: 0.50,
             blush_rgb: hex_rgb(0xF69EB0),
@@ -544,6 +650,7 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             inner: hex_rgb(0xD5A7B0),
             paw_color: hex_rgb(0x828B9B),
             toe_color: hex_rgb(0x5C525A),
+            paw_pad_rgb: hex_rgb(0x66545E),
             ear_outer: hex_rgb(0x6D7686),
             tail_tip: hex_rgb(0x5E6777),
             flags_a: [0.0, 0.55, 0.35, 0.0],
@@ -553,17 +660,76 @@ pub fn resolve_breed_3d_style(breed_id: &str) -> BreedStyle3d {
             plume_tail: false,
             eye_top: hex_rgb(0xC66E12),
             eye_bottom: hex_rgb(0xF9BA3E),
+            right_eye_top: hex_rgb(0xC66E12),
+            right_eye_bottom: hex_rgb(0xF9BA3E),
             pupil_col: hex_rgb(0x14110D),
             lid_col: hex_rgb(0x3D4350),
             eye_style: [1.0, 2.0, 0.32, 0.0],
+            eyeliner_amt: 0.72,
             nose_rgb: Some(hex_rgb(0x64545D)),
             mouth_rgb: Some(hex_rgb(0x404552)),
+            eyebrow_rgb: hex_rgb(0x485060),
+            eyebrow_alpha: 0.78,
             whisker_rgb: hex_rgb(0xDCE1EB),
             whisker_alpha: 0.58,
             blush_rgb: hex_rgb(0xE894A8),
             base_blush_alpha: 0.08,
         },
     }
+}
+
+/// Evaluate deterministic diagonal metallic glint sweep coordinate (`u_glint`) across the 3D fish
+/// name tag plaque from monotonic `elapsed_secs` and pendulum `tag_swing_angle`.
+pub fn evaluate_fish_tag_glint(elapsed_secs: f32, tag_swing_angle: f32) -> f32 {
+    let t = if elapsed_secs.is_finite() && elapsed_secs >= 0.0 {
+        elapsed_secs
+    } else {
+        0.0
+    };
+    let swing = if tag_swing_angle.is_finite() {
+        tag_swing_angle.clamp(-0.48, 0.48)
+    } else {
+        0.0
+    };
+    // Calm periodic diagonal sheen every ~4.0s plus live specular reflection when swinging
+    let cycle = (t * 0.25).rem_euclid(1.0);
+    if cycle < 0.36 {
+        let u = cycle / 0.36;
+        lerp(-0.35, 1.65, u) + swing * 0.45
+    } else if swing.abs() > 0.025 {
+        (0.62 + swing * 1.45).clamp(-0.25, 1.55)
+    } else {
+        -1.40
+    }
+}
+
+/// Evaluate the volumetric `PlushShells` normal-extrusion fluff mask (`0.0..=1.35`) at body-local
+/// rest position `rest`, clearing the central facial features (eyes, eyebrows, blush, nose, mouth,
+/// and `blep` tongue) to `0.0` so facial details stay razor-sharp.
+pub fn evaluate_body_plush_fluff_mask(rest: [f32; 3]) -> f32 {
+    let hp = [rest[0] / 0.62, (rest[1] - HEAD_CY) / 0.44, rest[2] / 0.50];
+    let h_zone = smoothstep(1.20, 1.38, rest[1]);
+    let face_dist = ((hp[0] / 0.78).powi(2) + ((hp[1] - 0.14) / 0.74).powi(2)).sqrt();
+    let face_clear =
+        (1.0 - smoothstep(0.84, 1.08, face_dist)) * smoothstep(0.18, 0.50, hp[2]) * h_zone;
+    let cheek_boost = (1.0 - smoothstep(0.15, 0.68, (hp[1] + 0.20).abs()))
+        * smoothstep(0.58, 0.95, hp[0].abs())
+        * h_zone;
+    let belly_boost = (1.0 - h_zone) * smoothstep(0.05, 0.24, rest[1]) * 0.26;
+    let base_clean = smoothstep(0.015, 0.095, rest[1]);
+    let raw = lerp(1.0 + belly_boost, 0.94 + cheek_boost * 0.40, h_zone);
+    (raw * (1.0 - face_clear) * base_clean).clamp(0.0, 1.35)
+}
+
+/// Evaluate the volumetric `PlushShells` normal-extrusion fluff mask (`0.0..=0.85`) at ear-local
+/// rest position `rest`, keeping the inner ear pinna scoop clear while fluffing the outer ear rim.
+pub fn evaluate_ear_plush_fluff_mask(rest: [f32; 3]) -> f32 {
+    let inner_clear = (1.0 - smoothstep(0.05, 0.13, rest[0].abs()))
+        * smoothstep(0.03, 0.09, rest[1])
+        * (1.0 - smoothstep(0.24, 0.29, rest[1]))
+        * smoothstep(0.0, 0.04, rest[2]);
+    let root_clean = smoothstep(-0.04, 0.05, rest[1]);
+    (0.68 * (1.0 - inner_clear * 0.92) * root_clean).clamp(0.0, 0.85)
 }
 
 /// Resolve the metallic / enamel `StudioMaterial3d` for a collar-hung fish name tag.
@@ -966,6 +1132,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         collar_color,
         has_fish_tag,
         name_tag_mat,
+        plush_fur_enabled,
         left_kb_world_base,
         right_kb_world_base,
         pointer_world_base,
@@ -1008,6 +1175,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
                 main.collar_color,
                 has_tag,
                 main.name_tag_material,
+                main.plush_fur_3d,
                 l_kb,
                 r_kb,
                 ptr_w,
@@ -1039,6 +1207,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
                 g.collar_color,
                 has_tag,
                 guest_scene.name_tag_material,
+                guest_scene.plush_fur_3d,
                 keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.30, 0.48),
                 keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.70, 0.48),
                 [GUEST_CAT_WORLD_X - 1.16, 0.10, 1.06],
@@ -1054,7 +1223,22 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         }
     };
 
-    let breed_style = resolve_breed_3d_style(breed_id);
+    let mut breed_style = resolve_breed_3d_style(breed_id);
+    let canonical_breed = canonical_breed_id(breed_id);
+    let plush_shells_active = plush_fur_enabled && is_fluffy_plush_breed(breed_id);
+    if !plush_fur_enabled {
+        breed_style.plush = [0.0, 0.0, 0.0];
+    }
+    let (plush_shell_amount, plush_shell_scale, plush_shell_draw_calls) = if plush_shells_active {
+        match canonical_breed {
+            "gray" => (0.82, 1.00, 10),
+            "ragdoll" => (0.64, 0.92, 10),
+            "white" => (0.56, 0.84, 10),
+            _ => (0.0, 0.0, 0),
+        }
+    } else {
+        (0.0, 0.0, 0)
+    };
     let (collar_model, u_bend, u_head_rot, u_torso_extra, anchors) =
         compute_pose_deform_channels(&pose, base_x);
 
@@ -1482,7 +1666,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         .max(pose.chin_scratch_amount * 0.30);
     let blush_alpha = (breed_style.base_blush_alpha + blush_boost).clamp(0.0, 0.52);
 
-    // 6. Closed mouth smile morph vs open yawn / tail-yowl mouth
+    // 6. Closed mouth smile morph, playful `blep` tongue, pose-driven eyebrows & open yawn/yowl mouth
     let mouth_smile_amount = happy_amt.max(love_amt * 0.85).clamp(0.0, 1.0);
     let open_mouth_amount = pose
         .yawn_amount
@@ -1506,6 +1690,40 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
             [0.85 + 0.15 * open_mouth_amount, open_scale, 1.0],
         ),
     );
+
+    let blep_amount = if open_mouth_amount > 0.03 {
+        0.0
+    } else {
+        pose.blep_amount.clamp(0.0, 1.0)
+    };
+    let blep_y = -0.076;
+    let blep_z = pear_surface_z(0.0, blep_y - 0.018) + 0.022;
+    let blep_sy = (0.18 + 0.82 * blep_amount).clamp(0.01, 1.0);
+    let blep_sx = (0.55 + 0.45 * blep_amount).clamp(0.01, 1.0);
+    let blep_model = mat4_mul(
+        anchors.head_mount,
+        mat4_trs_yxz(
+            [0.0, blep_y, blep_z],
+            0.14,
+            0.0,
+            0.0,
+            [blep_sx, blep_sy, 1.0],
+        ),
+    );
+
+    let surprise_amt = if expr == PetExpression::Surprised {
+        1.0
+    } else {
+        0.0_f32
+    };
+    let cheerful_amt = happy_amt.max(love_amt * 0.75);
+    let drowsy_amt = sleep.max(squint_amt * 0.65);
+    let brow_raise =
+        (surprise_amt * 0.034 + cheerful_amt * 0.016 - angry_amt * 0.024 - drowsy_amt * 0.012)
+            .clamp(-0.032, 0.040);
+    let brow_furrow = angry_amt.clamp(0.0, 1.0);
+    let brow_arc = (0.010 + surprise_amt * 0.016 + cheerful_amt * 0.012 - drowsy_amt * 0.005)
+        .clamp(0.0, 0.032);
 
     // 7. Collar strap, metallic gold bell & collar-hung fish-shaped pendulum name tag!
     let has_explicit_collar = collar_color != CollarColor::None;
@@ -1553,6 +1771,8 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         ),
     );
     let fish_tag_mat = resolve_name_tag_material_3d(name_tag_mat);
+    let fish_tag_glint = evaluate_fish_tag_glint(pose.elapsed_secs, pose.tag_swing_angle);
+    let fish_tag_dark_face = fish_tag_is_dark_face(name_tag_mat);
 
     EvaluatedCatFrame3d {
         view,
@@ -1586,6 +1806,15 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         mouth_smile_amount,
         open_mouth_amount,
         open_mouth_model,
+        blep_amount,
+        blep_model,
+        brow_raise,
+        brow_furrow,
+        brow_arc,
+        plush_shells_active,
+        plush_shell_amount,
+        plush_shell_scale,
+        plush_shell_draw_calls,
         show_collar,
         collar_model,
         collar_mat,
@@ -1594,6 +1823,8 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         show_fish_tag,
         fish_tag_model,
         fish_tag_mat,
+        fish_tag_glint,
+        fish_tag_dark_face,
         show_desk,
     }
 }
@@ -1731,6 +1962,11 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
     append_cheek_whiskers(&mut vertices, &mut indices);
     let whiskers = end_range(s, &vertices, &indices);
 
+    // 5b. Playful rounded pink 3D `blep` tongue tip
+    let s = begin_range(&vertices, &indices);
+    append_blep_tongue(&mut vertices, &mut indices);
+    let blep_tongue = end_range(s, &vertices, &indices);
+
     // 6. Expressive open yawn / tail-yowl mouth cavity + nested pink tongue
     let s = begin_range(&vertices, &indices);
     append_open_mouth_cavity(&mut vertices, &mut indices);
@@ -1740,7 +1976,8 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
     append_open_mouth_tongue(&mut vertices, &mut indices);
     let yawn_tongue = end_range(s, &vertices, &indices);
 
-    // 7. Sculpted plush forepaw unit sphere (flat-bottomed mochi paw) + twin toe-crease strips
+    // 7. Sculpted plush forepaw unit sphere (flat-bottomed mochi paw), twin toe-crease strips,
+    //    and sculpted underside paw pads (main metacarpal cushion + 3 oval toe beans)
     let s = begin_range(&vertices, &indices);
     append_plush_paw_unit(&mut vertices, &mut indices, 12, 16);
     let forepaw_unit = end_range(s, &vertices, &indices);
@@ -1749,10 +1986,18 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
     append_paw_toe_creases(&mut vertices, &mut indices);
     let forepaw_toes = end_range(s, &vertices, &indices);
 
-    // 8. Grounded plush hind paw unit mesh
+    let s = begin_range(&vertices, &indices);
+    append_underside_paw_pads(&mut vertices, &mut indices, 1.0);
+    let forepaw_pads = end_range(s, &vertices, &indices);
+
+    // 8. Grounded plush hind paw unit mesh + subtle underside toe beans
     let s = begin_range(&vertices, &indices);
     append_plush_paw_unit(&mut vertices, &mut indices, 10, 14);
     let hindpaw_unit = end_range(s, &vertices, &indices);
+
+    let s = begin_range(&vertices, &indices);
+    append_underside_paw_pads(&mut vertices, &mut indices, 0.88);
+    let hindpaw_pads = end_range(s, &vertices, &indices);
 
     // 9. Collar strap torus + tiny metallic bell + collar-hung fish-shaped pendulum name tag
     let collar_r = pear_radius_at_y(COLLAR_Y) + 0.014;
@@ -1807,12 +2052,14 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
     let (fish_plaque, fish_ring, fish_detail) =
         append_fish_pendulum_tag(&mut vertices, &mut indices);
 
-    // Count all cat vertices (forepaw_unit, forepaw_toes, and hindpaw_unit are drawn twice: left & right)
+    // Count all cat vertices (forepaw/hindpaw unit, toes, and underside pads are drawn twice: left & right)
     let cat_buffer_verts = vertices.len() / CAT_VERTEX_FLOATS;
     let logical_cat_static_vertices = cat_buffer_verts
         + forepaw_unit.vertex_count
         + forepaw_toes.vertex_count
-        + hindpaw_unit.vertex_count;
+        + forepaw_pads.vertex_count
+        + hindpaw_unit.vertex_count
+        + hindpaw_pads.vertex_count;
 
     StaticCatMesh3d {
         vertices,
@@ -1826,11 +2073,14 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
         blush_right,
         nose,
         whiskers,
+        blep_tongue,
         yawn_cavity,
         yawn_tongue,
         forepaw_unit,
         forepaw_toes,
+        forepaw_pads,
         hindpaw_unit,
+        hindpaw_pads,
         collar_strap,
         bell_body,
         bell_loop,
@@ -1839,6 +2089,153 @@ pub fn build_static_cat_mesh_3d() -> StaticCatMesh3d {
         fish_ring,
         fish_detail,
         logical_cat_static_vertices,
+    }
+}
+
+/// Build the static multi-layer volumetric `PlushShells` mesh (`4` body shells at `[0.25, 0.50, 0.75, 1.0]`
+/// and `3` ear shells per ear at `[0.33, 0.67, 1.0]`), extruding vertices gently along unit surface normals
+/// with subtle downward fur droop and culling face-cleared triangles so eyes, nose, mouth, and blush
+/// are never obscured.
+pub fn build_plush_shells_mesh_3d() -> PlushShellsMesh3d {
+    let mut vertices = Vec::with_capacity(6_800 * CAT_VERTEX_FLOATS);
+    let mut indices = Vec::with_capacity(36_000);
+
+    let body_profile = sample_catmull_rom_2d(&PEAR_PROFILE_CTRL, 33);
+    let mut body_shells = [MeshRange::default(); 4];
+    for (idx, &frac) in BODY_PLUSH_SHELL_FRACS.iter().enumerate() {
+        let s = begin_range(&vertices, &indices);
+        append_plush_lathe_shell(
+            &mut vertices,
+            &mut indices,
+            &body_profile,
+            40,
+            Z_SCALE,
+            PART_BODY,
+            frac,
+            evaluate_body_plush_fluff_mask,
+        );
+        body_shells[idx] = end_range(s, &vertices, &indices);
+    }
+
+    let ear_profile = sample_catmull_rom_2d(&EAR_PROFILE_CTRL, 14);
+    let mut ear_left_shells = [MeshRange::default(); 3];
+    for (idx, &frac) in EAR_PLUSH_SHELL_FRACS.iter().enumerate() {
+        let s = begin_range(&vertices, &indices);
+        append_plush_lathe_shell(
+            &mut vertices,
+            &mut indices,
+            &ear_profile,
+            20,
+            0.56,
+            PART_EAR_LEFT,
+            frac,
+            evaluate_ear_plush_fluff_mask,
+        );
+        ear_left_shells[idx] = end_range(s, &vertices, &indices);
+    }
+
+    let mut ear_right_shells = [MeshRange::default(); 3];
+    for (idx, &frac) in EAR_PLUSH_SHELL_FRACS.iter().enumerate() {
+        let s = begin_range(&vertices, &indices);
+        append_plush_lathe_shell(
+            &mut vertices,
+            &mut indices,
+            &ear_profile,
+            20,
+            0.56,
+            PART_EAR_RIGHT,
+            frac,
+            evaluate_ear_plush_fluff_mask,
+        );
+        ear_right_shells[idx] = end_range(s, &vertices, &indices);
+    }
+
+    PlushShellsMesh3d {
+        vertices,
+        indices,
+        body_shells,
+        ear_left_shells,
+        ear_right_shells,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_plush_lathe_shell<F>(
+    vertices: &mut Vec<f32>,
+    indices: &mut Vec<u16>,
+    profile: &[(f32, f32)],
+    sectors: u16,
+    z_scale: f32,
+    part_id: f32,
+    shell_frac: f32,
+    mask_fn: F,
+) where
+    F: Fn([f32; 3]) -> f32,
+{
+    let rings = profile.len();
+    if rings < 2 || sectors < 3 {
+        return;
+    }
+
+    let base = (vertices.len() / CAT_VERTEX_FLOATS) as u16;
+    let stride = sectors + 1;
+    let mut masks = Vec::with_capacity(rings * (stride as usize));
+
+    for (r_idx, &(rad, y)) in profile.iter().enumerate() {
+        let prev = profile[r_idx.saturating_sub(1)];
+        let next = profile[(r_idx + 1).min(rings - 1)];
+        let dr = next.0 - prev.0;
+        let dy = next.1 - prev.1;
+        let is_bottom_pole = r_idx == 0 && rad <= 1e-5;
+        let is_top_pole = r_idx + 1 == rings && rad <= 1e-5;
+
+        for s_idx in 0..=sectors {
+            let theta = (f32::from(s_idx) / f32::from(sectors)) * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+
+            let rest = [rad * sin_t, y, rad * cos_t * z_scale];
+            let normal = if is_bottom_pole {
+                [0.0, -1.0, 0.0]
+            } else if is_top_pole {
+                [0.0, 1.0, 0.0]
+            } else {
+                normalize3([dy * sin_t, -dr, (dy * cos_t) / z_scale.max(0.1)])
+            };
+            let fluff_mask = mask_fn(rest);
+            let push = BASE_PLUSH_SHELL_THICKNESS * shell_frac * fluff_mask;
+            let droop = 0.008 * shell_frac * shell_frac * fluff_mask;
+            let extruded = [
+                rest[0] + normal[0] * push,
+                rest[1] + normal[1] * push - droop,
+                rest[2] + normal[2] * push,
+            ];
+            push_cat_vertex(vertices, extruded, normal, rest, fluff_mask, part_id);
+            masks.push(fluff_mask);
+        }
+    }
+
+    for r in 0..((rings - 1) as u16) {
+        for s in 0..sectors {
+            let o00 = (r * stride + s) as usize;
+            let o01 = o00 + 1;
+            let o10 = o00 + (stride as usize);
+            let o11 = o10 + 1;
+
+            if masks[o00].max(masks[o01]).max(masks[o10]) >= 0.04 {
+                indices.extend_from_slice(&[
+                    base + o00 as u16,
+                    base + o01 as u16,
+                    base + o10 as u16,
+                ]);
+            }
+            if masks[o01].max(masks[o11]).max(masks[o10]) >= 0.04 {
+                indices.extend_from_slice(&[
+                    base + o01 as u16,
+                    base + o11 as u16,
+                    base + o10 as u16,
+                ]);
+            }
+        }
     }
 }
 
@@ -1940,6 +2337,39 @@ pub fn update_dynamic_cat_mesh_3d(frame: &EvaluatedCatFrame3d, out: &mut Dynamic
         PART_SOLID_OR_DECAL,
     );
     out.closed_mouth = end_range(s, &out.vertices, &out.indices);
+
+    // 4. Expressive curved surface-conforming 3D eyebrows above left & right eyes
+    let build_brow = |side: f32, out_v: &mut Vec<f32>, out_i: &mut Vec<u16>| -> MeshRange {
+        let start = begin_range(out_v, out_i);
+        let cx = side * 0.228;
+        let base_y = 0.286 + frame.brow_raise;
+        let furrow = frame.brow_furrow;
+        let arc = frame.brow_arc;
+        let steps = 9;
+        let mut brow_pts = Vec::with_capacity(steps);
+        for i in 0..steps {
+            // `u = 0` at inner nasal end -> `u = 1` at outer temple end
+            let u = (i as f32) / ((steps - 1) as f32);
+            let x = cx + side * lerp(-0.072, 0.076, u);
+            let angry_slant = lerp(-0.032, 0.022, u) * furrow;
+            let gentle_arch = (u * PI).sin() * arc * (1.0 - 0.55 * furrow);
+            let y = base_y + gentle_arch + angry_slant;
+            let z = pear_surface_z(x, y) + 0.023;
+            brow_pts.push([x, y, z]);
+        }
+        append_taper_tube(
+            out_v,
+            out_i,
+            &brow_pts,
+            4,
+            |t| 0.0062 * (0.52 + 0.48 * (t * PI).sin()),
+            false,
+            PART_SOLID_OR_DECAL,
+        );
+        end_range(start, out_v, out_i)
+    };
+    out.eyebrow_left = build_brow(-1.0, &mut out.vertices, &mut out.indices);
+    out.eyebrow_right = build_brow(1.0, &mut out.vertices, &mut out.indices);
 }
 
 fn append_lathe_mesh(
@@ -2243,6 +2673,134 @@ fn append_paw_toe_creases(vertices: &mut Vec<f32>, indices: &mut Vec<u16>) {
     }
 }
 
+/// Cute rounded 3D droplet `blep` tongue peeking slightly below the closed `w` mouth apex.
+fn append_blep_tongue(vertices: &mut Vec<f32>, indices: &mut Vec<u16>) {
+    let rings = 5_u16;
+    let sectors = 10_u16;
+    let base = (vertices.len() / CAT_VERTEX_FLOATS) as u16;
+    let stride = sectors + 1;
+
+    for r in 0..=rings {
+        let v = f32::from(r) / f32::from(rings);
+        let phi = v * PI * 0.52;
+        let (sin_p, cos_p) = phi.sin_cos();
+        for s in 0..=sectors {
+            let theta = (f32::from(s) / f32::from(sectors)) * TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let ux = sin_p * cos_t;
+            let uy = sin_p * sin_t;
+            let uz = cos_p;
+            // Plump rounded lower tongue tip (`uy < 0`) + subtle central vertical dimple groove
+            let x = ux * 0.025 * (1.0 - 0.14 * uy.max(0.0));
+            let y = -0.022 + uy * (if uy < 0.0 { 0.025 } else { 0.018 });
+            let groove = 0.0022 * (1.0 - (ux.abs() / 0.38).clamp(0.0, 1.0)) * (1.0 - v * 0.5);
+            let z = (uz * 0.0085 - groove).max(0.0);
+            let nrm = normalize3([ux * 0.55, uy * 0.60, uz.max(0.25)]);
+            push_cat_vertex(
+                vertices,
+                [x, y, z],
+                nrm,
+                [x, y, z],
+                0.0,
+                PART_SOLID_OR_DECAL,
+            );
+        }
+    }
+
+    for r in 0..rings {
+        for s in 0..sectors {
+            let i00 = base + r * stride + s;
+            let i01 = i00 + 1;
+            let i10 = i00 + stride;
+            let i11 = i10 + 1;
+            indices.extend_from_slice(&[i00, i10, i01, i01, i10, i11]);
+        }
+    }
+}
+
+/// Sculpted 3D underside paw pads (1 bilobed main metacarpal palm cushion + 3 oval toe beans)
+/// placed on the front-lower sole of the unit paw so toe beans stay tucked when resting flat and
+/// peek naturally when paws lift, strike keycaps, or dangle during scruff drag.
+fn append_underside_paw_pads(vertices: &mut Vec<f32>, indices: &mut Vec<u16>, scale: f32) {
+    // 1. Plump heart-lobed main metacarpal palm cushion on the underside sole (`y ≈ -0.46`)
+    {
+        let rings = 4_u16;
+        let sectors = 8_u16;
+        let base = (vertices.len() / CAT_VERTEX_FLOATS) as u16;
+        let stride = sectors + 1;
+        for r in 0..=rings {
+            let phi = (f32::from(r) / f32::from(rings)) * PI;
+            let (sin_p, cos_p) = phi.sin_cos();
+            for s in 0..=sectors {
+                let theta = (f32::from(s) / f32::from(sectors)) * TAU;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let ux = sin_p * sin_t;
+                let uy = cos_p;
+                let uz = sin_p * cos_t;
+                let lobe = 1.0 + 0.14 * (2.0 * theta).cos();
+                let pos = [
+                    ux * 0.31 * scale * lobe,
+                    -0.445 + uy * 0.085 * scale,
+                    0.10 + uz * 0.24 * scale,
+                ];
+                let nrm = normalize3([ux * 0.45, uy * 1.35, uz * 0.55]);
+                push_cat_vertex(vertices, pos, nrm, pos, 1.0, PART_SOLID_OR_DECAL);
+            }
+        }
+        for r in 0..rings {
+            for s in 0..sectors {
+                let i00 = base + r * stride + s;
+                let i01 = i00 + 1;
+                let i10 = i00 + stride;
+                let i11 = i10 + 1;
+                indices.extend_from_slice(&[i00, i01, i10, i01, i11, i10]);
+            }
+        }
+    }
+
+    // 2. Three sculpted oval toe beans curved along the front-underside toe line
+    let beans: [([f32; 3], [f32; 3], f32); 3] = [
+        ([-0.36, -0.345, 0.58], [0.125, 0.088, 0.155], -0.28),
+        ([0.00, -0.355, 0.69], [0.132, 0.090, 0.165], 0.00),
+        ([0.36, -0.345, 0.58], [0.125, 0.088, 0.155], 0.28),
+    ];
+    for (center, radii, yaw) in beans {
+        let (sy, cy) = yaw.sin_cos();
+        let rings = 4_u16;
+        let sectors = 6_u16;
+        let base = (vertices.len() / CAT_VERTEX_FLOATS) as u16;
+        let stride = sectors + 1;
+        for r in 0..=rings {
+            let phi = (f32::from(r) / f32::from(rings)) * PI;
+            let (sin_p, cos_p) = phi.sin_cos();
+            for s in 0..=sectors {
+                let theta = (f32::from(s) / f32::from(sectors)) * TAU;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let lx = sin_p * sin_t * radii[0] * scale;
+                let ly = cos_p * radii[1] * scale;
+                let lz = sin_p * cos_t * radii[2] * scale;
+                let rx = lx * cy + lz * sy;
+                let rz = -lx * sy + lz * cy;
+                let pos = [center[0] + rx, center[1] + ly, center[2] + rz];
+                let nx0 = sin_p * sin_t / radii[0];
+                let ny0 = cos_p / radii[1];
+                let nz0 = sin_p * cos_t / radii[2];
+                let nrm = normalize3([nx0 * cy + nz0 * sy, ny0, -nx0 * sy + nz0 * cy]);
+                push_cat_vertex(vertices, pos, nrm, pos, 1.0, PART_SOLID_OR_DECAL);
+            }
+        }
+        for r in 0..rings {
+            for s in 0..sectors {
+                let i00 = base + r * stride + s;
+                let i01 = i00 + 1;
+                let i10 = i00 + stride;
+                let i11 = i10 + 1;
+                indices.extend_from_slice(&[i00, i01, i10, i01, i11, i10]);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_elliptical_torus(
     vertices: &mut Vec<f32>,
@@ -2444,13 +3002,28 @@ fn append_fish_pendulum_tag(
     let s_plaque = begin_range(vertices, indices);
     let body_center = [-0.04 * sx, y_shift];
     let tail_center = [0.215 * sx, y_shift];
+    let uv_min_x = -0.270 * sx;
+    let uv_span_x = (0.545 * sx).max(1e-4);
+    let uv_max_y = y_shift + 0.150 * sy;
+    let uv_span_y = (0.300 * sy).max(1e-4);
+    let front_uv = |x: f32, y: f32| -> [f32; 3] {
+        [
+            ((x - uv_min_x) / uv_span_x).clamp(0.0, 1.0),
+            ((uv_max_y - y) / uv_span_y).clamp(0.0, 1.0),
+            1.0,
+        ]
+    };
+    let back_uv = |x: f32, y: f32| -> [f32; 3] {
+        let f = front_uv(x, y);
+        [(1.0 - f[0]).clamp(0.0, 1.0), f[1], 1.0]
+    };
 
-    // Front face (+Z)
+    // Front face (+Z, UV-mapped for engraved inscription texture + diagonal glint)
     let f_body_c = push_cat_vertex(
         vertices,
         [body_center[0], body_center[1], half_t],
         [0.0, 0.0, 1.0],
-        [body_center[0], body_center[1], half_t],
+        front_uv(body_center[0], body_center[1]),
         0.0,
         PART_SOLID_OR_DECAL,
     );
@@ -2458,7 +3031,7 @@ fn append_fish_pendulum_tag(
         vertices,
         [tail_center[0], tail_center[1], half_t],
         [0.0, 0.0, 1.0],
-        [tail_center[0], tail_center[1], half_t],
+        front_uv(tail_center[0], tail_center[1]),
         0.0,
         PART_SOLID_OR_DECAL,
     );
@@ -2468,7 +3041,7 @@ fn append_fish_pendulum_tag(
             vertices,
             [ox, oy, half_t],
             [0.0, 0.0, 1.0],
-            [ox, oy, half_t],
+            front_uv(ox, oy),
             0.0,
             PART_SOLID_OR_DECAL,
         );
@@ -2490,12 +3063,12 @@ fn append_fish_pendulum_tag(
         f_tail_c,
     ]);
 
-    // Back face (-Z)
+    // Back face (-Z, mirrored U so `-Z` views also read left-to-right with clean UVs)
     let b_body_c = push_cat_vertex(
         vertices,
         [body_center[0], body_center[1], -half_t],
         [0.0, 0.0, -1.0],
-        [body_center[0], body_center[1], -half_t],
+        back_uv(body_center[0], body_center[1]),
         0.0,
         PART_SOLID_OR_DECAL,
     );
@@ -2503,7 +3076,7 @@ fn append_fish_pendulum_tag(
         vertices,
         [tail_center[0], tail_center[1], -half_t],
         [0.0, 0.0, -1.0],
-        [tail_center[0], tail_center[1], -half_t],
+        back_uv(tail_center[0], tail_center[1]),
         0.0,
         PART_SOLID_OR_DECAL,
     );
@@ -2513,7 +3086,7 @@ fn append_fish_pendulum_tag(
             vertices,
             [ox, oy, -half_t],
             [0.0, 0.0, -1.0],
-            [ox, oy, -half_t],
+            back_uv(ox, oy),
             0.0,
             PART_SOLID_OR_DECAL,
         );
@@ -2533,7 +3106,7 @@ fn append_fish_pendulum_tag(
         b_ring_start + 30,
     ]);
 
-    // Extruded perimeter rim wall with smooth outward bevel normals
+    // Extruded perimeter rim wall (`a_rest.z = 0.0` so shader shades rim as brushed metal)
     let wall_start = (vertices.len() / CAT_VERTEX_FLOATS) as u16;
     for i in 0..n {
         let prev = outline[(i + n - 1) % n];
@@ -2543,11 +3116,12 @@ fn append_fish_pendulum_tag(
         // CW tangent `(tx, ty)` -> outward 2D normal is `(-ty, tx)`
         let nrm = normalize3([-ty, tx, 0.0]);
         let (ox, oy) = outline[i];
+        let rim_uv = [front_uv(ox, oy)[0], front_uv(ox, oy)[1], 0.0];
         push_cat_vertex(
             vertices,
             [ox, oy, half_t],
             nrm,
-            [ox, oy, half_t],
+            rim_uv,
             0.0,
             PART_SOLID_OR_DECAL,
         );
@@ -2555,7 +3129,7 @@ fn append_fish_pendulum_tag(
             vertices,
             [ox, oy, -half_t],
             nrm,
-            [ox, oy, -half_t],
+            rim_uv,
             0.0,
             PART_SOLID_OR_DECAL,
         );
@@ -2584,13 +3158,13 @@ fn append_fish_pendulum_tag(
     );
     let fish_ring = end_range(s_ring, vertices, indices);
 
-    // Cute engraved front fish eye dot on the fish head (`-X`)
+    // Cute engraved front fish eye dot near the left fish nose (`u ≈ 0.12`, clear of centered text)
     let s_detail = begin_range(vertices, indices);
     append_uv_sphere(
         vertices,
         indices,
-        [-0.165 * sx, y_shift + 0.022 * sy, half_t + 0.002],
-        [0.016, 0.016, 0.006],
+        [-0.205 * sx, y_shift + 0.010 * sy, half_t + 0.0012],
+        [0.011, 0.011, 0.004],
         6,
         8,
     );
@@ -2785,11 +3359,14 @@ mod tests {
             ("blush_right", static_mesh.blush_right),
             ("nose", static_mesh.nose),
             ("whiskers", static_mesh.whiskers),
+            ("blep_tongue", static_mesh.blep_tongue),
             ("yawn_cavity", static_mesh.yawn_cavity),
             ("yawn_tongue", static_mesh.yawn_tongue),
             ("forepaw_unit", static_mesh.forepaw_unit),
             ("forepaw_toes", static_mesh.forepaw_toes),
+            ("forepaw_pads", static_mesh.forepaw_pads),
             ("hindpaw_unit", static_mesh.hindpaw_unit),
+            ("hindpaw_pads", static_mesh.hindpaw_pads),
             ("collar_strap", static_mesh.collar_strap),
             ("bell_body", static_mesh.bell_body),
             ("bell_loop", static_mesh.bell_loop),
@@ -2848,6 +3425,8 @@ mod tests {
                 ("arm_right", dyn_mesh.arm_right),
                 ("tail", dyn_mesh.tail),
                 ("closed_mouth", dyn_mesh.closed_mouth),
+                ("eyebrow_left", dyn_mesh.eyebrow_left),
+                ("eyebrow_right", dyn_mesh.eyebrow_right),
             ];
             assert_mesh_buffer_topology_valid(
                 breed.id,
@@ -2860,7 +3439,7 @@ mod tests {
                 static_mesh.logical_cat_static_vertices + dyn_mesh.vertex_count();
             assert!(
                 (MIN_CAT_VERTEX_BUDGET..=MAX_CAT_VERTEX_BUDGET).contains(&total_cat_vertices),
-                "breed {} total 3D cat vertices {} outside 4.5k..=7.3k budget (static={}, dynamic={})",
+                "breed {} total 3D cat vertices {} outside 4.5k..=8.2k budget (static={}, dynamic={})",
                 breed.id,
                 total_cat_vertices,
                 static_mesh.logical_cat_static_vertices,
@@ -3028,6 +3607,416 @@ mod tests {
         assert_ne!(
             lean_frame.fish_tag_model, idle_frame.fish_tag_model,
             "fish pendulum name tag matrix must swing dynamically with CatPose"
+        );
+    }
+
+    #[test]
+    fn engraved_fish_tag_textures_uvs_and_glint_cover_ascii_cjk_and_all_7_materials() {
+        use crate::egl3d::fish_tag::{
+            fish_tag_is_dark_face, rasterize_engraved_fish_tag_rgba8, FISH_TAG_TEX_HEIGHT,
+            FISH_TAG_TEX_WIDTH,
+        };
+        use crate::text::TextEngine;
+
+        let mut sys_fonts = TextEngine::new();
+        let mut headless_fonts = TextEngine::new_headless_empty();
+
+        // 1. Both system-font and zero-font headless engines produce valid opaque 256x144 RGBA8 plates
+        //    with distinct pixels across ASCII ("Mochi") and CJK ("小黑", "糯米团") and all 7 materials!
+        for engine in [&mut sys_fonts, &mut headless_fonts] {
+            let ascii_silver =
+                rasterize_engraved_fish_tag_rgba8(engine, "Mochi", NameTagMaterial::Silver);
+            let cjk_silver =
+                rasterize_engraved_fish_tag_rgba8(engine, "小黑", NameTagMaterial::Silver);
+            let cjk2_gold =
+                rasterize_engraved_fish_tag_rgba8(engine, "糯米团", NameTagMaterial::Gold);
+
+            for img in [&ascii_silver, &cjk_silver, &cjk2_gold] {
+                assert_eq!(img.width, FISH_TAG_TEX_WIDTH);
+                assert_eq!(img.height, FISH_TAG_TEX_HEIGHT);
+                assert_eq!(
+                    img.rgba8.len(),
+                    (FISH_TAG_TEX_WIDTH * FISH_TAG_TEX_HEIGHT * 4) as usize
+                );
+                assert!(
+                    img.rgba8.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                    "engraved fish tag plate texture must be 100% opaque RGBA8"
+                );
+            }
+            assert_ne!(
+                ascii_silver.rgba8, cjk_silver.rgba8,
+                "ASCII and CJK inscriptions must rasterize distinct engraved glyph pixels"
+            );
+            assert_ne!(cjk_silver.rgba8, cjk2_gold.rgba8);
+
+            let all_materials = [
+                NameTagMaterial::Silver,
+                NameTagMaterial::Gold,
+                NameTagMaterial::Rose,
+                NameTagMaterial::Cobalt,
+                NameTagMaterial::Obsidian,
+                NameTagMaterial::Cream,
+                NameTagMaterial::Crimson,
+            ];
+            let mut material_plates = Vec::with_capacity(all_materials.len());
+            for mat in all_materials {
+                let img = rasterize_engraved_fish_tag_rgba8(engine, "Kuro小黑", mat);
+                assert_eq!(img.is_dark_face, fish_tag_is_dark_face(mat));
+                for (prev_mat, prev_rgba) in &material_plates {
+                    assert_ne!(
+                        &img.rgba8, prev_rgba,
+                        "fish tag material {mat:?} must differ visually from {prev_mat:?}"
+                    );
+                }
+                material_plates.push((mat, img.rgba8));
+            }
+        }
+
+        // 2. Verify StaticCatMesh3d::fish_plaque carries normalized [0..=1] UVs + mask=1.0 on front/back
+        //    faces and mask=0.0 on extruded metallic rim faces!
+        let static_mesh = build_static_cat_mesh_3d();
+        let plaque = static_mesh.fish_plaque;
+        let mut front_uv_verts = 0_usize;
+        let mut back_uv_verts = 0_usize;
+        let mut rim_verts = 0_usize;
+        let mut u_min = 1.0_f32;
+        let mut u_max = 0.0_f32;
+        let mut v_min = 1.0_f32;
+        let mut v_max = 0.0_f32;
+
+        for v_idx in plaque.first_vertex..(plaque.first_vertex + plaque.vertex_count) {
+            let base = v_idx * CAT_VERTEX_FLOATS;
+            let nz = static_mesh.vertices[base + 5];
+            let u = static_mesh.vertices[base + 6];
+            let v = static_mesh.vertices[base + 7];
+            let mask = static_mesh.vertices[base + 8];
+            if mask > 0.5 {
+                assert!(
+                    (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v),
+                    "fish_plaque UV out of [0, 1]: ({u}, {v})"
+                );
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+                v_min = v_min.min(v);
+                v_max = v_max.max(v);
+                if nz > 0.5 {
+                    front_uv_verts += 1;
+                } else if nz < -0.5 {
+                    back_uv_verts += 1;
+                }
+            } else {
+                rim_verts += 1;
+            }
+        }
+        assert!(front_uv_verts >= 40 && back_uv_verts >= 40 && rim_verts >= 80);
+        assert!(
+            u_min < 0.05 && u_max > 0.95 && v_min < 0.05 && v_max > 0.95,
+            "fish_plaque UVs must span full plaque bounds: u=[{u_min}, {u_max}], v=[{v_min}, {v_max}]"
+        );
+
+        // 3. Verify diagonal glint sweeps smoothly across elapsed time & pendulum swing
+        let g0 = evaluate_fish_tag_glint(0.0, 0.0);
+        let g1 = evaluate_fish_tag_glint(0.75, 0.12);
+        let g_nan = evaluate_fish_tag_glint(f32::NAN, f32::INFINITY);
+        assert!(g0.is_finite() && g1.is_finite() && g_nan.is_finite());
+        assert!(
+            (g0 - g1).abs() > 0.15,
+            "expected glint sweep to advance across time, got g0={g0}, g1={g1}"
+        );
+    }
+
+    #[test]
+    fn plush_shells_mesh_topology_face_clearing_and_fluffy_breed_activation() {
+        use crate::renderer::GuestPetScene;
+        use kurocat_core::{all_breeds, is_fluffy_plush_breed, GuestPetState};
+
+        let shells = build_plush_shells_mesh_3d();
+        let total_verts = shells.vertex_count();
+        assert!(
+            total_verts > 2_000 && total_verts <= u16::MAX as usize,
+            "unexpected PlushShells vertex count: {total_verts}"
+        );
+        assert_eq!(shells.indices.len() % 3, 0);
+
+        // 1. Finite vertices, unit normals, and valid non-degenerate triangle indices across all 10 shell layers
+        for v_idx in 0..total_verts {
+            let base = v_idx * CAT_VERTEX_FLOATS;
+            let slice = &shells.vertices[base..base + CAT_VERTEX_FLOATS];
+            assert!(
+                slice.iter().all(|v| v.is_finite()),
+                "non-finite PlushShells vertex {v_idx}: {slice:?}"
+            );
+            let nrm = [slice[3], slice[4], slice[5]];
+            let n_len = length3(nrm);
+            assert!(
+                (n_len - 1.0).abs() < 1e-3,
+                "non-unit PlushShells normal at {v_idx}: len={n_len}"
+            );
+            let mask = slice[9];
+            assert!((0.0..=1.35).contains(&mask), "invalid fluff_mask={mask}");
+        }
+
+        let all_ranges = [
+            shells.body_shells[0],
+            shells.body_shells[1],
+            shells.body_shells[2],
+            shells.body_shells[3],
+            shells.ear_left_shells[0],
+            shells.ear_left_shells[1],
+            shells.ear_left_shells[2],
+            shells.ear_right_shells[0],
+            shells.ear_right_shells[1],
+            shells.ear_right_shells[2],
+        ];
+        for (layer_idx, range) in all_ranges.into_iter().enumerate() {
+            assert!(
+                range.index_count > 0 && range.index_count % 3 == 0,
+                "empty/unaligned shell range {layer_idx}: {range:?}"
+            );
+            let start = range.first_index as usize;
+            let end = start + range.index_count as usize;
+            for tri in shells.indices[start..end].chunks_exact(3) {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                assert!(a < total_verts && b < total_verts && c < total_verts);
+                assert!(a != b && b != c && a != c);
+            }
+        }
+
+        // Progressive outward extrusion along normals across the 4 body shell layers
+        assert_eq!(
+            shells.body_shells[0].vertex_count,
+            shells.body_shells[3].vertex_count
+        );
+        let mut max_inner_disp = 0.0_f32;
+        let mut max_outer_disp = 0.0_f32;
+        for local_i in 0..shells.body_shells[0].vertex_count {
+            let b0 = (shells.body_shells[0].first_vertex + local_i) * CAT_VERTEX_FLOATS;
+            let b3 = (shells.body_shells[3].first_vertex + local_i) * CAT_VERTEX_FLOATS;
+            let p0 = [
+                shells.vertices[b0],
+                shells.vertices[b0 + 1],
+                shells.vertices[b0 + 2],
+            ];
+            let r0 = [
+                shells.vertices[b0 + 6],
+                shells.vertices[b0 + 7],
+                shells.vertices[b0 + 8],
+            ];
+            let p3 = [
+                shells.vertices[b3],
+                shells.vertices[b3 + 1],
+                shells.vertices[b3 + 2],
+            ];
+            max_inner_disp = max_inner_disp.max(length3(sub3(p0, r0)));
+            max_outer_disp = max_outer_disp.max(length3(sub3(p3, r0)));
+        }
+        assert!(
+            max_outer_disp > max_inner_disp * 3.2 && max_inner_disp > 0.008,
+            "outer PlushShells layer must extrude further than inner layer: inner={max_inner_disp}, outer={max_outer_disp}"
+        );
+
+        // 2. Face-area clearing: eyes, nose, mouth/blep, and cheek blush centers MUST have mask == 0.0!
+        for (label, pt) in [
+            ("eye_left", [-0.23, HEAD_CY + 0.09, 0.45]),
+            ("eye_right", [0.23, HEAD_CY + 0.09, 0.45]),
+            ("nose", [0.0, HEAD_CY - 0.042, 0.48]),
+            ("mouth_blep", [0.0, HEAD_CY - 0.082, 0.47]),
+            ("blush_left", [-0.33, HEAD_CY - 0.04, 0.38]),
+            ("blush_right", [0.33, HEAD_CY - 0.04, 0.38]),
+        ] {
+            let m = evaluate_body_plush_fluff_mask(pt);
+            assert_eq!(
+                m, 0.0,
+                "PlushShells face clearing MUST zero fluff_mask at {label} ({pt:?}), got {m}"
+            );
+        }
+        assert!(
+            evaluate_body_plush_fluff_mask([0.0, 0.65, -0.55]) > 0.85,
+            "back/torso fluff mask must remain full strength"
+        );
+        assert!(
+            evaluate_ear_plush_fluff_mask([0.0, 0.14, -0.08]) > 0.60,
+            "outer ear back fluff mask must be active"
+        );
+
+        // 3. Default activation ONLY for fluffy breeds (`gray`, `ragdoll`, `white`) and ZERO draw cost when disabled!
+        for breed in all_breeds() {
+            let expect_fluffy = matches!(breed.id, "gray" | "ragdoll" | "white");
+            assert_eq!(is_fluffy_plush_breed(breed.id), expect_fluffy);
+
+            let on_main = RenderScene::Main(
+                MainPetScene::new(PetState::new(breed.id)).with_plush_fur_3d(true),
+            );
+            let off_main = RenderScene::Main(
+                MainPetScene::new(PetState::new(breed.id)).with_plush_fur_3d(false),
+            );
+            let f_on = evaluate_cat_frame_3d(&on_main, 315.0 / 330.0);
+            let f_off = evaluate_cat_frame_3d(&off_main, 315.0 / 330.0);
+
+            if expect_fluffy {
+                assert!(
+                    f_on.plush_shells_active
+                        && f_on.plush_shell_draw_calls == 10
+                        && f_on.plush_shell_amount > 0.4,
+                    "fluffy breed `{}` must activate 10 PlushShells layers by default",
+                    breed.id
+                );
+            } else {
+                assert!(
+                    !f_on.plush_shells_active && f_on.plush_shell_draw_calls == 0,
+                    "smooth breed `{}` must incur 0 PlushShells draw calls",
+                    breed.id
+                );
+            }
+            assert!(
+                !f_off.plush_shells_active
+                    && f_off.plush_shell_draw_calls == 0
+                    && f_off.plush_shell_amount == 0.0,
+                "disabling plush_fur_3d on `{}` must drop PlushShells to 0 draw calls",
+                breed.id
+            );
+
+            // Guest scene parity
+            let g_on = RenderScene::Guest(
+                GuestPetScene::new(GuestPetState::new("KC-7K9M3P2", "Guest", breed.id, false))
+                    .with_plush_fur_3d(true),
+            );
+            let g_off = RenderScene::Guest(
+                GuestPetScene::new(GuestPetState::new("KC-7K9M3P2", "Guest", breed.id, false))
+                    .with_plush_fur_3d(false),
+            );
+            assert_eq!(
+                evaluate_cat_frame_3d(&g_on, 1.0).plush_shells_active,
+                expect_fluffy
+            );
+            assert_eq!(evaluate_cat_frame_3d(&g_off, 1.0).plush_shell_draw_calls, 0);
+        }
+    }
+
+    #[test]
+    fn breed_and_pose_driven_3d_paw_pads_eyebrows_blep_eyeliner_and_heterochromia() {
+        use kurocat_core::{all_breeds, ClickTarget, PetExpression};
+
+        let static_mesh = build_static_cat_mesh_3d();
+        assert!(static_mesh.forepaw_pads.index_count >= 120);
+        assert!(static_mesh.hindpaw_pads.index_count >= 120);
+        assert!(static_mesh.blep_tongue.index_count >= 90);
+
+        // 1. All 8 built-in breeds carry valid paw-pad tints, subtle eyeliner, eyebrows,
+        //    and Snow White (`white`) exhibits odd-eyed sapphire-blue / golden-amber heterochromia!
+        for breed in all_breeds() {
+            let style = resolve_breed_3d_style(breed.id);
+            assert!(
+                style.paw_pad_rgb.iter().all(|&c| (0.05..=1.0).contains(&c)),
+                "invalid paw_pad_rgb for `{}`: {:?}",
+                breed.id,
+                style.paw_pad_rgb
+            );
+            assert!(
+                (0.10..=0.80).contains(&style.eyeliner_amt),
+                "expected subtle breed eyeliner on `{}`, got {}",
+                breed.id,
+                style.eyeliner_amt
+            );
+            assert!(
+                (0.25..=0.85).contains(&style.eyebrow_alpha),
+                "expected subtle eyebrow alpha on `{}`, got {}",
+                breed.id,
+                style.eyebrow_alpha
+            );
+
+            if breed.id == "white" {
+                assert_ne!(
+                    style.eye_top, style.right_eye_top,
+                    "Snow White (`white`) must exhibit odd-eyed heterochromia"
+                );
+                assert!(
+                    style.eye_top[2] > style.eye_top[0]
+                        && style.right_eye_top[0] > style.right_eye_top[2],
+                    "expected sapphire-blue left iris and golden-amber right iris on `white`"
+                );
+            } else {
+                assert_eq!(
+                    style.eye_top, style.right_eye_top,
+                    "symmetric breed `{}` should share left/right iris palette",
+                    breed.id
+                );
+            }
+        }
+        // Light-coat ragdoll pink toe beans vs dark-coat black cat dusty charcoal/rose toe beans
+        let ragdoll_pads = resolve_breed_3d_style("ragdoll").paw_pad_rgb;
+        let black_pads = resolve_breed_3d_style("black").paw_pad_rgb;
+        assert!(
+            ragdoll_pads[0] > black_pads[0] + 0.30,
+            "pink ragdoll toe beans ({ragdoll_pads:?}) must be brighter than black cat dusty pads ({black_pads:?})"
+        );
+
+        // 2. Pose-driven 3D eyebrows respond to Surprised (raised), Angry (furrowed), Happy (arched), and Sleepy
+        let mut dyn_neutral = DynamicCatMesh3d::with_capacity();
+        let mut dyn_surprised = DynamicCatMesh3d::with_capacity();
+        let mut dyn_angry = DynamicCatMesh3d::with_capacity();
+
+        let neutral_pet = PetState::new("calico");
+        let mut surprised_pet = PetState::new("calico");
+        surprised_pet.set_expression(PetExpression::Surprised);
+        let mut angry_pet = PetState::new("calico");
+        angry_pet.set_expression(PetExpression::Angry);
+
+        let f_neutral = evaluate_cat_frame_3d(&RenderScene::main(neutral_pet), 1.0);
+        let f_surprised = evaluate_cat_frame_3d(&RenderScene::main(surprised_pet), 1.0);
+        let f_angry = evaluate_cat_frame_3d(&RenderScene::main(angry_pet), 1.0);
+
+        assert!(
+            f_surprised.brow_raise > f_neutral.brow_raise + 0.015,
+            "Surprised expression must raise 3D eyebrows"
+        );
+        assert!(
+            f_angry.brow_furrow > 0.70 && f_neutral.brow_furrow < 0.05,
+            "Angry expression must furrow 3D eyebrows"
+        );
+
+        update_dynamic_cat_mesh_3d(&f_neutral, &mut dyn_neutral);
+        update_dynamic_cat_mesh_3d(&f_surprised, &mut dyn_surprised);
+        update_dynamic_cat_mesh_3d(&f_angry, &mut dyn_angry);
+        assert!(
+            dyn_neutral.eyebrow_left.index_count > 0 && dyn_neutral.eyebrow_right.index_count > 0
+        );
+        let total_cat_verts = static_mesh.logical_cat_static_vertices + dyn_neutral.vertex_count();
+        assert!(
+            (MIN_CAT_VERTEX_BUDGET..=MAX_CAT_VERTEX_BUDGET).contains(&total_cat_verts),
+            "base 3D cat vertex count {total_cat_verts} outside [{MIN_CAT_VERTEX_BUDGET}, {MAX_CAT_VERTEX_BUDGET}]"
+        );
+        let brow_start = dyn_neutral.eyebrow_left.first_vertex * CAT_VERTEX_FLOATS;
+        let brow_end = (dyn_neutral.eyebrow_right.first_vertex
+            + dyn_neutral.eyebrow_right.vertex_count)
+            * CAT_VERTEX_FLOATS;
+        assert_ne!(
+            &dyn_neutral.vertices[brow_start..brow_end],
+            &dyn_surprised.vertices[brow_start..brow_end]
+        );
+        assert_ne!(
+            &dyn_neutral.vertices[brow_start..brow_end],
+            &dyn_angry.vertices[brow_start..brow_end]
+        );
+
+        // 3. Playful `blep` tongue activates on chin-scratch / playful Wink and suppresses to 0.0 during open yowl!
+        assert_eq!(f_neutral.blep_amount, 0.0);
+        let mut petted = PetState::new("ragdoll");
+        petted.trigger_click_reaction(ClickTarget::Chin);
+        petted.tick(0.18);
+        let f_blep = evaluate_cat_frame_3d(&RenderScene::main(petted.clone()), 1.0);
+        assert!(
+            f_blep.blep_amount > 0.5 && f_blep.open_mouth_amount == 0.0,
+            "chin petting must trigger playful 3D blep tongue, got blep={}",
+            f_blep.blep_amount
+        );
+
+        petted.trigger_click_reaction(ClickTarget::Tail);
+        petted.tick(0.05);
+        let f_yowl = evaluate_cat_frame_3d(&RenderScene::main(petted), 1.0);
+        assert!(
+            f_yowl.open_mouth_amount > 0.3 && f_yowl.blep_amount == 0.0,
+            "open tail-yowl mouth must strictly suppress blep_amount to 0.0"
         );
     }
 }

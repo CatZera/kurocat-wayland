@@ -236,6 +236,9 @@ pub const EXTRA_KEY_HOVER_FADE_MODE: &str = "hoverFadeMode";
 /// Official `settings.json` extra key controlling login autostart (`bool`).
 pub const EXTRA_KEY_AUTOSTART: &str = "autostart";
 
+/// Local/shared `settings.json` extra key toggling volumetric 3D plush fur shells (`PlushShells`, default `true`).
+pub const EXTRA_KEY_PLUSH_FUR_3D: &str = "plushFur3d";
+
 /// Standard XDG autostart desktop entry filename inside `<XDG_CONFIG_HOME or ~/.config>/autostart/`.
 pub const AUTOSTART_DESKTOP_FILE_NAME: &str = "com.kurocat.pet.desktop";
 
@@ -938,6 +941,28 @@ impl ProfileSettings {
     pub fn set_autostart_enabled(&mut self, enabled: bool) {
         self.extra.insert(
             EXTRA_KEY_AUTOSTART.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+    }
+
+    /// Returns `true` when volumetric 3D plush fur shells (`PlushShells`) are enabled
+    /// (`settings.json` `extra["plushFur3d"]`, default `true`).
+    pub fn plush_fur_3d_enabled(&self) -> bool {
+        match self.extra.get(EXTRA_KEY_PLUSH_FUR_3D) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "off" | "no"
+            ),
+            _ => true,
+        }
+    }
+
+    /// Persist `plushFur3d` (`bool`) inside `ProfileSettings.extra` losslessly without disturbing
+    /// any unknown or official fields.
+    pub fn set_plush_fur_3d_enabled(&mut self, enabled: bool) {
+        self.extra.insert(
+            EXTRA_KEY_PLUSH_FUR_3D.to_string(),
             serde_json::Value::Bool(enabled),
         );
     }
@@ -2191,5 +2216,48 @@ mod tests {
             serde_json::from_value(encoded).expect("deserialize ProfileSettings");
         assert_eq!(decoded.render_mode, "3d");
         assert_eq!(decoded.render_mode_enum(), RenderMode::ThreeD);
+    }
+
+    #[test]
+    fn plush_fur_3d_defaults_to_true_and_round_trips_losslessly_in_extra() {
+        let dir = tempdir().expect("create temp dir");
+        let settings_path = settings_path_in(dir.path());
+
+        let raw = json!({
+            "catBreed": "gray",
+            "renderMode": "3d",
+            "unknownUpstreamField": { "nested": [1, 2, 3], "active": true }
+        });
+        fs::write(&settings_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let mut loaded = load_settings_from_path(&settings_path).expect("load settings");
+        assert!(
+            loaded.plush_fur_3d_enabled(),
+            "plushFur3d must default to true when omitted"
+        );
+
+        loaded.set_plush_fur_3d_enabled(false);
+        assert!(!loaded.plush_fur_3d_enabled());
+        save_settings_to_path(&settings_path, &loaded).expect("save disabled plushFur3d");
+
+        let reloaded_off = load_settings_from_path(&settings_path).expect("reload disabled");
+        assert!(!reloaded_off.plush_fur_3d_enabled());
+        assert_eq!(reloaded_off.extra.get("plushFur3d"), Some(&json!(false)));
+        assert_eq!(
+            reloaded_off.extra.get("unknownUpstreamField"),
+            Some(&json!({ "nested": [1, 2, 3], "active": true }))
+        );
+
+        let mut reenabled = reloaded_off;
+        reenabled.set_plush_fur_3d_enabled(true);
+        save_settings_to_path(&settings_path, &reenabled).expect("save re-enabled plushFur3d");
+
+        let reloaded_on = load_settings_from_path(&settings_path).expect("reload enabled");
+        assert!(reloaded_on.plush_fur_3d_enabled());
+        assert_eq!(reloaded_on.extra.get("plushFur3d"), Some(&json!(true)));
+        assert_eq!(
+            reloaded_on.extra.get("unknownUpstreamField"),
+            Some(&json!({ "nested": [1, 2, 3], "active": true }))
+        );
     }
 }
