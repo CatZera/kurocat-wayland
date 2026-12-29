@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 
-use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand};
+use kurocat_core::ipc::{default_ipc_socket_path, DaemonSnapshot, PanelCommand, PanelTabTarget};
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
     normalize_scale, normalize_sound_volume, ProfileSettings, RenderMode,
@@ -130,6 +130,8 @@ impl DoorPolicy {
 pub enum DaemonToPanel {
     /// Full daemon state snapshot pushed upon connection and whenever state changes.
     Snapshot(Box<DaemonSnapshot>),
+    /// Switch the active top-level tab of an already-running `--panel` `Panel Process`.
+    FocusTab(PanelTabTarget),
     /// Signal instructing the `--panel` process to close its window and exit cleanly.
     Close,
 }
@@ -370,6 +372,8 @@ fn apply_optimistic_mutation(snapshot: &mut DaemonSnapshot, msg: &PanelToDaemon)
 pub enum PanelIpcEvent {
     /// Fresh [`DaemonSnapshot`] pushed by the daemon.
     Snapshot(Box<DaemonSnapshot>),
+    /// Daemon requested focusing a specific top-level tab (`Settings` / `Wardrobe` / `Visit`).
+    FocusTab(PanelTabTarget),
     /// Daemon asked the `--panel` child process to close cleanly.
     CloseRequested,
     /// Socket connection to the daemon closed or broke.
@@ -714,6 +718,11 @@ impl PanelIpcServer {
             *guard = snapshot.clone();
         }
         let _ = self.outbound_tx.send(DaemonToPanel::snapshot(snapshot));
+    }
+
+    /// Broadcast [`DaemonToPanel::FocusTab`] to switch the active tab of any open `--panel` process.
+    pub fn broadcast_focus_tab(&self, tab: PanelTabTarget) {
+        let _ = self.outbound_tx.send(DaemonToPanel::FocusTab(tab));
     }
 
     /// Broadcast [`DaemonToPanel::Close`] to ask any open `--panel` process(es) to exit cleanly.
@@ -1189,6 +1198,12 @@ async fn run_client_io_loop(
                         match serde_json::from_str::<DaemonToPanel>(&line) {
                             Ok(DaemonToPanel::Snapshot(snapshot)) => {
                                 if event_tx.send(PanelIpcEvent::Snapshot(snapshot)).is_err() {
+                                    intentional_shutdown = true;
+                                    break;
+                                }
+                            }
+                            Ok(DaemonToPanel::FocusTab(tab)) => {
+                                if event_tx.send(PanelIpcEvent::FocusTab(tab)).is_err() {
                                     intentional_shutdown = true;
                                     break;
                                 }

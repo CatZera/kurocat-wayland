@@ -13,19 +13,20 @@ use calloop::{
     EventLoop, LoopHandle,
 };
 use kurocat_core::{
-    normalize_display_id, ConnectedOutput, GrabCoordinateMode, GuestDockMode, OverlayMode,
-    PetState, ProfileSettings,
+    normalize_display_id, ConnectedOutput, ContextMenuKey, ContextMenuState, GrabCoordinateMode,
+    GuestDockMode, OverlayMode, PetState, ProfileSettings,
 };
 use kurocat_render::{
-    HitZone, InlineChatCompose, LogicalRect, PetRenderer, PresentError, PresentGeometry,
-    PresentSurfaceId, RenderScene, SurfacePresenter, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
+    layout_context_menu, HitZone, InlineChatCompose, LogicalRect, PetRenderer, PresentError,
+    PresentGeometry, PresentSurfaceId, RenderScene, SurfacePresenter, DEFAULT_LOGICAL_HEIGHT,
+    DEFAULT_LOGICAL_WIDTH,
 };
 use smithay_client_toolkit::{
     activation::{ActivationHandler, ActivationState, RequestData},
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_activation, delegate_compositor, delegate_keyboard, delegate_layer, delegate_output,
-    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell,
-    delegate_xdg_window,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup,
+    delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::calloop_wayland_source::WaylandSource,
     registry::{ProvidesRegistryState, RegistryState},
@@ -43,8 +44,9 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
         xdg::{
+            popup::{ConfigureKind, Popup, PopupConfigure, PopupHandler},
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
-            XdgShell, XdgSurface,
+            XdgPositioner, XdgShell, XdgSurface,
         },
         WaylandSurface,
     },
@@ -91,6 +93,10 @@ use crate::geometry::{
 use crate::output::{
     derive_output_logical_size_and_scale, should_rebind_layer_surface, OutputAffinityTracker,
     OutputBinding, TrackedOutput,
+};
+use crate::popup::{
+    apply_popup_positioner_spec, compute_popup_positioner_spec, coordinate_popup_present,
+    PopupParentKind, PopupSlotController, PopupUpdatePlan, WaylandPopupPresentTarget,
 };
 use crate::text_input::{InlineChatAction, InlineChatController, WaylandTextInput};
 
@@ -239,6 +245,19 @@ pub enum ShellCommand {
     SetClickThroughLocked { locked: bool },
     /// Open or close native `zwp_text_input_v3` inline chat on `surface`.
     SetInlineChat { surface: SurfaceId, active: bool },
+    /// Open (or replace) the single daemon-owned `xdg_popup` **Pet Context Menu** anchored at
+    /// surface-local logical coordinates `(x, y)` on `surface` using pointer press `serial`.
+    OpenContextMenu {
+        surface: SurfaceId,
+        x: f64,
+        y: f64,
+        serial: u32,
+        menu: Box<ContextMenuState>,
+    },
+    /// Update the open **Pet Context Menu** (hover/focus/checkmarks or inline accordion resize).
+    UpdateContextMenu { menu: Box<ContextMenuState> },
+    /// Close and destroy the active `xdg_popup` **Pet Context Menu**, if any.
+    CloseContextMenu,
     /// Force a redraw of `surface` on the next presentation pass.
     RequestRedraw { surface: SurfaceId },
     /// Request clean termination of the Wayland shell loop.
@@ -281,8 +300,24 @@ pub enum WaylandEvent {
     },
     /// Pointer left `surface`.
     PointerLeft { surface: SurfaceId },
-    /// Right-click on `surface` requesting the on-demand `Panel Process` (`--panel`).
-    OpenPanelRequested { surface: SurfaceId },
+    /// Right-click (`BTN_RIGHT` press) on `surface` requesting the in-daemon `xdg_popup`
+    /// **Pet Context Menu** anchored at surface-local logical `(x, y)` with input `serial`.
+    ContextMenuRequested {
+        surface: SurfaceId,
+        x: f64,
+        y: f64,
+        serial: u32,
+    },
+    /// Pointer entered or moved inside the active **Pet Context Menu** popup in popup-local logical coordinates.
+    ContextMenuPointerMove { x: f64, y: f64 },
+    /// Pointer left the active **Pet Context Menu** popup surface.
+    ContextMenuPointerLeave,
+    /// Pointer clicked (`BTN_LEFT` or `BTN_RIGHT` press+release) inside the active **Pet Context Menu** popup.
+    ContextMenuPointerClick { x: f64, y: f64 },
+    /// Keyboard navigation key (`Up`/`Down`/`Enter`/`Space`/`Escape`) while **Pet Context Menu** is open.
+    ContextMenuKey { key: ContextMenuKey },
+    /// Active **Pet Context Menu** `xdg_popup` was dismissed (outside click, compositor `Esc`, or surface close).
+    ContextMenuDismissed,
     /// User submitted non-empty inline chat text via `Return`.
     InlineChatSubmitted { surface: SurfaceId, text: String },
     /// Inline chat closed or was cancelled (`Escape` / `SetInlineChat { active: false }`).
@@ -478,6 +513,53 @@ fn reap_unmapped_surfaces<S, R: PetRenderer + ?Sized>(
     }
 }
 
+fn present_shm_on_wl_surface(
+    pool: &mut SlotPool,
+    buffers: &mut Vec<CachedShmBuffer>,
+    wl_surface: &WlSurface,
+    physical_w: u32,
+    physical_h: u32,
+    fill_argb_le: &mut dyn FnMut(&mut [u8]),
+) -> Result<(), PresentError> {
+    buffers.retain(|b| b.width == physical_w && b.height == physical_h);
+
+    if let Some(free_idx) = buffers
+        .iter()
+        .position(|b| pool.canvas(&b.buffer).is_some())
+    {
+        if let Some(canvas) = pool.canvas(&buffers[free_idx].buffer) {
+            fill_argb_le(canvas);
+        }
+        let _ = buffers[free_idx].buffer.attach_to(wl_surface);
+    } else {
+        let stride = (physical_w as i32) * 4;
+        let (buffer, canvas) = pool
+            .create_buffer(
+                physical_w as i32,
+                physical_h as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            )
+            .map_err(PresentError::new)?;
+        fill_argb_le(canvas);
+        let _ = buffer.attach_to(wl_surface);
+        buffers.push(CachedShmBuffer {
+            buffer,
+            width: physical_w,
+            height: physical_h,
+        });
+    }
+
+    if wl_surface.version() >= 4 {
+        wl_surface.damage_buffer(0, 0, physical_w as i32, physical_h as i32);
+    } else {
+        wl_surface.damage(0, 0, i32::MAX, i32::MAX);
+    }
+
+    wl_surface.commit();
+    Ok(())
+}
+
 struct ShmWaylandSurfaceAdapter<'a> {
     #[cfg(feature = "renderer-3d")]
     conn: &'a Connection,
@@ -499,47 +581,15 @@ impl SurfacePresenter for ShmWaylandSurfaceAdapter<'_> {
         physical_h: u32,
         fill_argb_le: &mut dyn FnMut(&mut [u8]),
     ) -> Result<(), PresentError> {
-        self.buffers
-            .retain(|b| b.width == physical_w && b.height == physical_h);
-
         let wl_surface = self.role.wl_surface().clone();
-        if let Some(free_idx) = self
-            .buffers
-            .iter()
-            .position(|b| self.pool.canvas(&b.buffer).is_some())
-        {
-            if let Some(canvas) = self.pool.canvas(&self.buffers[free_idx].buffer) {
-                fill_argb_le(canvas);
-            }
-            let _ = self.buffers[free_idx].buffer.attach_to(&wl_surface);
-        } else {
-            let stride = (physical_w as i32) * 4;
-            let (buffer, canvas) = self
-                .pool
-                .create_buffer(
-                    physical_w as i32,
-                    physical_h as i32,
-                    stride,
-                    wl_shm::Format::Argb8888,
-                )
-                .map_err(PresentError::new)?;
-            fill_argb_le(canvas);
-            let _ = buffer.attach_to(&wl_surface);
-            self.buffers.push(CachedShmBuffer {
-                buffer,
-                width: physical_w,
-                height: physical_h,
-            });
-        }
-
-        if wl_surface.version() >= 4 {
-            wl_surface.damage_buffer(0, 0, physical_w as i32, physical_h as i32);
-        } else {
-            wl_surface.damage(0, 0, i32::MAX, i32::MAX);
-        }
-
-        wl_surface.commit();
-        Ok(())
+        present_shm_on_wl_surface(
+            self.pool,
+            self.buffers,
+            &wl_surface,
+            physical_w,
+            physical_h,
+            fill_argb_le,
+        )
     }
 
     #[cfg(feature = "renderer-3d")]
@@ -948,6 +998,119 @@ fn upsert_guest_entry<M>(
 }
 
 #[derive(Debug, Clone, Copy)]
+struct PopupScaleTag {
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct MappedPopup {
+    popup: Popup,
+    present_id: PresentSurfaceId,
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    preferred_scale_120: Option<u32>,
+    integer_scale: i32,
+    applied_input_size: Option<(u32, u32)>,
+    buffers: Vec<CachedShmBuffer>,
+}
+
+impl MappedPopup {
+    #[inline]
+    fn wl_surface(&self) -> &WlSurface {
+        self.popup.wl_surface()
+    }
+
+    #[inline]
+    fn effective_scale_120(&self) -> u32 {
+        if self.viewport.is_some() {
+            if let Some(s120) = self.preferred_scale_120 {
+                return s120.max(1);
+            }
+        }
+        (self.integer_scale.max(1) as u32).saturating_mul(FRACTIONAL_SCALE_DENOMINATOR)
+    }
+}
+
+impl Drop for MappedPopup {
+    fn drop(&mut self) {
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.buffers.clear();
+    }
+}
+
+struct ShmPopupSurfaceAdapter<'a> {
+    compositor: &'a CompositorState,
+    qh: &'a QueueHandle<ShellState>,
+    pool: &'a mut SlotPool,
+    mapped: &'a mut MappedPopup,
+}
+
+impl SurfacePresenter for ShmPopupSurfaceAdapter<'_> {
+    fn present_shm_argb8888(
+        &mut self,
+        physical_w: u32,
+        physical_h: u32,
+        fill_argb_le: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), PresentError> {
+        let wl_surface = self.mapped.wl_surface().clone();
+        present_shm_on_wl_surface(
+            self.pool,
+            &mut self.mapped.buffers,
+            &wl_surface,
+            physical_w,
+            physical_h,
+            fill_argb_le,
+        )
+    }
+}
+
+impl WaylandPopupPresentTarget for ShmPopupSurfaceAdapter<'_> {
+    fn stage_full_input_region(&mut self, logical_w: u32, logical_h: u32) {
+        if self.mapped.applied_input_size == Some((logical_w, logical_h)) {
+            return;
+        }
+        if let Ok(region) = Region::new(self.compositor) {
+            region.add(0, 0, logical_w as i32, logical_h as i32);
+            self.mapped
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+            self.mapped.applied_input_size = Some((logical_w, logical_h));
+        }
+    }
+
+    fn stage_viewport_and_scale(&mut self, logical_w: u32, logical_h: u32) {
+        let wl_surface = self.mapped.wl_surface();
+        if let Some(vp) = &self.mapped.viewport {
+            if wl_surface.version() >= 3 {
+                wl_surface.set_buffer_scale(1);
+            }
+            vp.set_destination(logical_w as i32, logical_h as i32);
+        } else if wl_surface.version() >= 3 {
+            wl_surface.set_buffer_scale(self.mapped.integer_scale.max(1));
+        }
+    }
+
+    fn stage_popup_window_geometry(&mut self, logical_w: u32, logical_h: u32) {
+        self.mapped.popup.xdg_surface().set_window_geometry(
+            0,
+            0,
+            logical_w as i32,
+            logical_h as i32,
+        );
+    }
+
+    fn stage_frame_callback(&mut self) {
+        let wl_surface = self.mapped.wl_surface().clone();
+        wl_surface.frame(self.qh, wl_surface.clone());
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct PendingTap {
     surface: SurfaceId,
     logical_x: f64,
@@ -976,9 +1139,11 @@ struct ShellState {
     keyboard: Option<WlKeyboard>,
     keyboard_seat: Option<WlSeat>,
     keyboard_focus_surface: Option<SurfaceId>,
+    popup_keyboard_focused: bool,
     modifiers: Modifiers,
     pointer: Option<WlPointer>,
     pointer_seat: Option<WlSeat>,
+    last_pointer_seat: Option<WlSeat>,
     hovered_surface: Option<SurfaceId>,
 
     overlay_mode: OverlayMode,
@@ -1000,6 +1165,7 @@ struct ShellState {
 
     active_drag: Option<ActiveDrag>,
     inline_chat: InlineChatController,
+    popup_controller: PopupSlotController<MappedPopup>,
 
     pending_taps: VecDeque<PendingTap>,
     events: VecDeque<WaylandEvent>,
@@ -1047,6 +1213,264 @@ impl ShellState {
 
     fn surface_id_for_window(&self, window: &Window) -> Option<SurfaceId> {
         self.surface_id_for_wl(window.wl_surface())
+    }
+
+    #[inline]
+    fn is_active_popup_wl_surface(&self, surface: &WlSurface) -> bool {
+        self.popup_controller
+            .active()
+            .is_some_and(|slot| slot.handle.wl_surface() == surface)
+    }
+
+    #[inline]
+    fn popup_generation_for(&self, popup: &Popup) -> Option<u64> {
+        self.popup_controller
+            .active()
+            .and_then(|slot| (&slot.handle.popup == popup).then_some(slot.generation))
+    }
+
+    fn restore_parent_keyboard_after_popup(&mut self, parent_id: SurfaceId) {
+        if !self.inline_chat.is_active_on(parent_id) {
+            self.set_surface_keyboard_interactivity(parent_id, false);
+            if let Some(mapped) = self.entry(parent_id).and_then(|e| e.mapped.as_ref()) {
+                if matches!(mapped.role, SurfaceRole::Layer(_)) && mapped.tracking.configured {
+                    mapped.wl_surface().commit();
+                }
+            }
+        }
+    }
+
+    fn close_active_popup(&mut self, emit_dismissed: bool) {
+        if let Some(slot) = self.popup_controller.take_active() {
+            let parent_id = slot.parent_surface;
+            self.popup_keyboard_focused = false;
+            drop(slot);
+            self.restore_parent_keyboard_after_popup(parent_id);
+            if emit_dismissed {
+                self.events.push_back(WaylandEvent::ContextMenuDismissed);
+            }
+        }
+    }
+
+    fn dismiss_popup_by_generation(&mut self, generation: u64, emit_dismissed: bool) {
+        if let Some(slot) = self.popup_controller.on_done(generation) {
+            let parent_id = slot.parent_surface;
+            self.popup_keyboard_focused = false;
+            drop(slot);
+            self.restore_parent_keyboard_after_popup(parent_id);
+            if emit_dismissed {
+                self.events.push_back(WaylandEvent::ContextMenuDismissed);
+            }
+        }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        parent_id: SurfaceId,
+        x: f64,
+        y: f64,
+        serial: u32,
+        menu: ContextMenuState,
+    ) {
+        // Enforce single-popup invariant: tear down any existing popup before creating a new one.
+        self.close_active_popup(false);
+
+        // Automatically dismiss any active unsubmitted inline chat cleanly.
+        if let Some(chat_surface) = self.inline_chat.active_surface() {
+            self.set_inline_chat(chat_surface, false, true);
+        }
+
+        if self.click_through_locked || self.xdg_shell.is_none() {
+            return;
+        }
+
+        let Some((parent_size, parent_pref_scale_120, parent_int_scale)) =
+            self.entry(parent_id).and_then(|entry| {
+                if !entry.visible {
+                    return None;
+                }
+                let mapped = entry.mapped.as_ref()?;
+                if !mapped.tracking.configured {
+                    return None;
+                }
+                Some((
+                    (entry.logical_width.max(1), entry.logical_height.max(1)),
+                    mapped.preferred_scale_120,
+                    mapped.integer_scale,
+                ))
+            })
+        else {
+            return;
+        };
+
+        // Ensure parent LayerSurface permits keyboard interactivity so child xdg_popup receives arrow/Enter/Esc keys.
+        self.set_surface_keyboard_interactivity(parent_id, true);
+        if let Some(mapped) = self.entry(parent_id).and_then(|e| e.mapped.as_ref()) {
+            if matches!(mapped.role, SurfaceRole::Layer(_)) && mapped.tracking.configured {
+                mapped.wl_surface().commit();
+            }
+        }
+
+        let popup_size = layout_context_menu(&menu).logical_size();
+        let generation = self.popup_controller.allocate_generation();
+        let present_id = PresentSurfaceId(self.next_present_surface_id);
+        self.next_present_surface_id = self.next_present_surface_id.saturating_add(1);
+
+        let wl_surface = self.compositor.create_surface(&self.qh);
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+        let fractional_scale = self.fractional_scale_manager.as_ref().map(|mgr| {
+            mgr.get_fractional_scale(&wl_surface, &self.qh, PopupScaleTag { generation })
+        });
+
+        let grab_seat = self
+            .last_pointer_seat
+            .clone()
+            .or_else(|| self.pointer_seat.clone())
+            .or_else(|| self.keyboard_seat.clone())
+            .or_else(|| self.seat_state.seats().next());
+
+        let attached = (|| -> Option<(Popup, PopupParentKind)> {
+            let xdg_shell = self.xdg_shell.as_ref()?;
+            let wm_base_ver = xdg_shell.xdg_wm_base().version();
+            let spec = compute_popup_positioner_spec(x, y, parent_size, popup_size, wm_base_ver);
+            let positioner = XdgPositioner::new(xdg_shell).ok()?;
+            apply_popup_positioner_spec(&positioner, &spec);
+
+            let parent_entry = match parent_id {
+                SurfaceId::Main => Some(&self.main),
+                SurfaceId::VisitGuest => self.guest.as_ref(),
+            }?;
+            let parent_mapped = parent_entry.mapped.as_ref()?;
+
+            match &parent_mapped.role {
+                SurfaceRole::Layer(layer_surface) => {
+                    let popup =
+                        Popup::from_surface(None, &positioner, &self.qh, wl_surface, xdg_shell)
+                            .ok()?;
+                    layer_surface.get_popup(popup.xdg_popup());
+                    Some((popup, PopupParentKind::LayerSurface))
+                }
+                SurfaceRole::Toplevel(window) => {
+                    let popup = Popup::from_surface(
+                        Some(window.xdg_surface()),
+                        &positioner,
+                        &self.qh,
+                        wl_surface,
+                        xdg_shell,
+                    )
+                    .ok()?;
+                    Some((popup, PopupParentKind::XdgToplevel))
+                }
+            }
+        })();
+
+        let Some((popup, parent_kind)) = attached else {
+            if let Some(fs) = fractional_scale {
+                fs.destroy();
+            }
+            if let Some(vp) = viewport {
+                vp.destroy();
+            }
+            self.restore_parent_keyboard_after_popup(parent_id);
+            return;
+        };
+
+        if let Some(seat) = grab_seat.as_ref() {
+            popup.xdg_popup().grab(seat, serial);
+        }
+        popup.wl_surface().commit();
+
+        let _ = self.popup_controller.install_opened(
+            generation,
+            parent_id,
+            parent_kind,
+            (x, y),
+            popup_size,
+            menu,
+            MappedPopup {
+                popup,
+                present_id,
+                viewport,
+                fractional_scale,
+                preferred_scale_120: parent_pref_scale_120,
+                integer_scale: parent_int_scale,
+                applied_input_size: None,
+                buffers: Vec::with_capacity(2),
+            },
+        );
+    }
+
+    fn update_context_menu(&mut self, menu: ContextMenuState) {
+        let Some(parent_id) = self.popup_controller.parent_surface() else {
+            return;
+        };
+        let Some(parent_size) = self
+            .entry(parent_id)
+            .map(|e| (e.logical_width.max(1), e.logical_height.max(1)))
+        else {
+            return;
+        };
+        let wm_base_ver = self
+            .xdg_shell
+            .as_ref()
+            .map_or(1, |x| x.xdg_wm_base().version());
+        let popup_ver = self
+            .popup_controller
+            .active()
+            .map_or(1, |s| s.handle.popup.xdg_popup().version());
+
+        let plan = self
+            .popup_controller
+            .update_menu(menu, parent_size, wm_base_ver, popup_ver);
+        if let PopupUpdatePlan::RepositionAndResize {
+            spec,
+            token,
+            wait_for_configure: true,
+        } = plan
+        {
+            if let (Some(xdg_shell), Some(slot)) =
+                (self.xdg_shell.as_ref(), self.popup_controller.active())
+            {
+                if let Ok(positioner) = XdgPositioner::new(xdg_shell) {
+                    apply_popup_positioner_spec(&positioner, &spec);
+                    slot.handle.popup.reposition(&positioner, token);
+                }
+            }
+        }
+    }
+
+    fn present_context_menu_popup(
+        &mut self,
+        renderer: &mut dyn PetRenderer,
+    ) -> Result<(), WaylandError> {
+        let Some(slot) = self.popup_controller.active_mut() else {
+            return Ok(());
+        };
+        let qh = self.qh.clone();
+        let compositor = &self.compositor;
+        let pool = &mut self.pool;
+        let present_id = slot.handle.present_id;
+        let scale_120 = slot.handle.effective_scale_120();
+
+        let mut adapter = ShmPopupSurfaceAdapter {
+            compositor,
+            qh: &qh,
+            pool,
+            mapped: &mut slot.handle,
+        };
+
+        coordinate_popup_present(
+            &slot.menu,
+            &mut slot.present,
+            present_id,
+            scale_120,
+            renderer,
+            &mut adapter,
+        )?;
+        Ok(())
     }
 
     fn is_dragging_surface(&self, id: SurfaceId) -> bool {
@@ -1121,8 +1545,12 @@ impl ShellState {
             .as_ref()
             .map(|mgr| mgr.get_fractional_scale(&wl_surface, &self.qh, id));
 
-        let inline_active = self.inline_chat.is_active_on(id);
-        let role = if let Some(layer_shell) = &self.layer_shell {
+        let wants_keyboard =
+            self.inline_chat.is_active_on(id) || self.popup_controller.parent_surface() == Some(id);
+        let role = if self.overlay_mode == OverlayMode::OverlaySurface {
+            let Some(layer_shell) = &self.layer_shell else {
+                return;
+            };
             let ls = layer_shell.create_layer_surface(
                 &self.qh,
                 wl_surface,
@@ -1132,7 +1560,7 @@ impl ShellState {
             );
             ls.set_anchor(Anchor::TOP | Anchor::LEFT);
             ls.set_exclusive_zone(-1);
-            ls.set_keyboard_interactivity(if inline_active {
+            ls.set_keyboard_interactivity(if wants_keyboard {
                 KeyboardInteractivity::OnDemand
             } else {
                 KeyboardInteractivity::None
@@ -1194,6 +1622,9 @@ impl ShellState {
     }
 
     fn unmap_surface(&mut self, id: SurfaceId) {
+        if self.popup_controller.parent_surface() == Some(id) {
+            self.close_active_popup(true);
+        }
         if id == SurfaceId::Main {
             self.output_affinity.clear_main_surface_enter();
         }
@@ -1212,11 +1643,17 @@ impl ShellState {
     }
 
     fn unmap_all_for_shutdown(&mut self) {
+        self.close_active_popup(false);
         self.unmap_surface(SurfaceId::VisitGuest);
         self.unmap_surface(SurfaceId::Main);
     }
 
     fn release_all_surfaces<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
+        if let Some(slot) = self.popup_controller.active_mut() {
+            slot.handle.buffers.clear();
+            slot.present.needs_redraw = true;
+            slot.present.force_immediate_present = true;
+        }
         release_all_surface_slots(
             &mut self.main,
             &mut self.guest,
@@ -1234,6 +1671,7 @@ impl ShellState {
     fn shutdown<R: PetRenderer + ?Sized>(&mut self, renderer: &mut R) {
         self.should_exit = true;
         self.pending_taps.clear();
+        self.close_active_popup(false);
         self.output_affinity.clear_main_surface_enter();
         for id in [SurfaceId::VisitGuest, SurfaceId::Main] {
             if self.inline_chat.is_active_on(id) {
@@ -1811,6 +2249,9 @@ impl ShellState {
                     return;
                 }
                 self.click_through_locked = locked;
+                if locked {
+                    self.close_active_popup(true);
+                }
                 for id in [SurfaceId::Main, SurfaceId::VisitGuest] {
                     if self.sync_surface_input_region(id) {
                         if let Some(mapped) = self.entry(id).and_then(|e| e.mapped.as_ref()) {
@@ -1822,7 +2263,25 @@ impl ShellState {
                 }
             }
             ShellCommand::SetInlineChat { surface, active } => {
+                if active {
+                    self.close_active_popup(true);
+                }
                 self.set_inline_chat(surface, active, true);
+            }
+            ShellCommand::OpenContextMenu {
+                surface,
+                x,
+                y,
+                serial,
+                menu,
+            } => {
+                self.open_context_menu(surface, x, y, serial, *menu);
+            }
+            ShellCommand::UpdateContextMenu { menu } => {
+                self.update_context_menu(*menu);
+            }
+            ShellCommand::CloseContextMenu => {
+                self.close_active_popup(false);
             }
             ShellCommand::RequestRedraw { surface } => {
                 if let Some(mapped) = self.entry_mut(surface).and_then(|e| e.mapped.as_mut()) {
@@ -1911,6 +2370,7 @@ impl ShellState {
         for id in [SurfaceId::Main, SurfaceId::VisitGuest] {
             self.present_single_surface(id, renderer)?;
         }
+        self.present_context_menu_popup(renderer)?;
         Ok(())
     }
 
@@ -2187,6 +2647,33 @@ impl ShellState {
     }
 
     fn handle_keyboard_press(&mut self, event: KeyEvent, is_repeat: bool) {
+        if self.popup_controller.is_open() {
+            match event.keysym {
+                Keysym::Up | Keysym::KP_Up => {
+                    self.events.push_back(WaylandEvent::ContextMenuKey {
+                        key: ContextMenuKey::Up,
+                    });
+                }
+                Keysym::Down | Keysym::KP_Down => {
+                    self.events.push_back(WaylandEvent::ContextMenuKey {
+                        key: ContextMenuKey::Down,
+                    });
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space if !is_repeat => {
+                    self.events.push_back(WaylandEvent::ContextMenuKey {
+                        key: ContextMenuKey::Activate,
+                    });
+                }
+                Keysym::Escape if !is_repeat => {
+                    self.events.push_back(WaylandEvent::ContextMenuKey {
+                        key: ContextMenuKey::Escape,
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let Some(active_surface) = self.inline_chat.active_surface() else {
             return;
         };
@@ -2237,6 +2724,19 @@ impl CompositorHandler for ShellState {
         surface: &WlSurface,
         new_factor: i32,
     ) {
+        if self.is_active_popup_wl_surface(surface) {
+            if let Some(slot) = self.popup_controller.active_mut() {
+                let clean = new_factor.max(1);
+                if slot.handle.integer_scale != clean {
+                    slot.handle.integer_scale = clean;
+                    if slot.handle.preferred_scale_120.is_none() || slot.handle.viewport.is_none() {
+                        slot.present.needs_redraw = true;
+                        slot.present.force_immediate_present = true;
+                    }
+                }
+            }
+            return;
+        }
         let Some(id) = self.surface_id_for_wl(surface) else {
             return;
         };
@@ -2268,6 +2768,12 @@ impl CompositorHandler for ShellState {
         surface: &WlSurface,
         _time: u32,
     ) {
+        if self.is_active_popup_wl_surface(surface) {
+            if let Some(slot) = self.popup_controller.active_mut() {
+                slot.present.frame_callback_pending = false;
+            }
+            return;
+        }
         let Some(id) = self.surface_id_for_wl(surface) else {
             return;
         };
@@ -2515,6 +3021,12 @@ impl SeatHandler for ShellState {
                 self.finish_or_cancel_active_drag(drag_surface);
             }
         }
+        if self.last_pointer_seat.as_ref() == Some(&seat) {
+            self.last_pointer_seat = None;
+            if self.popup_controller.is_open() {
+                self.close_active_popup(true);
+            }
+        }
         if self.pointer_seat.as_ref() == Some(&seat) {
             if let Some(hovered_id) = self.hovered_surface.take() {
                 self.events.push_back(WaylandEvent::PointerLeft {
@@ -2532,6 +3044,7 @@ impl SeatHandler for ShellState {
             }
             self.keyboard_seat = None;
             self.keyboard_focus_surface = None;
+            self.popup_keyboard_focused = false;
             self.modifiers = Modifiers::default();
         }
         if self.text_input.owns_seat(&seat) {
@@ -2552,7 +3065,11 @@ impl KeyboardHandler for ShellState {
         _raw: &[u32],
         _keysyms: &[Keysym],
     ) {
-        self.keyboard_focus_surface = self.surface_id_for_wl(surface);
+        if self.is_active_popup_wl_surface(surface) {
+            self.popup_keyboard_focused = true;
+        } else {
+            self.keyboard_focus_surface = self.surface_id_for_wl(surface);
+        }
     }
 
     fn leave(
@@ -2563,7 +3080,9 @@ impl KeyboardHandler for ShellState {
         surface: &WlSurface,
         _serial: u32,
     ) {
-        if self.surface_id_for_wl(surface) == self.keyboard_focus_surface {
+        if self.is_active_popup_wl_surface(surface) {
+            self.popup_keyboard_focused = false;
+        } else if self.surface_id_for_wl(surface) == self.keyboard_focus_surface {
             self.keyboard_focus_surface = None;
         }
     }
@@ -2613,8 +3132,54 @@ impl PointerHandler for ShellState {
         let seat = pointer
             .data::<smithay_client_toolkit::seat::pointer::PointerData>()
             .map(|d| d.pointer_data().seat().clone());
+        if let Some(ref s) = seat {
+            self.last_pointer_seat = Some(s.clone());
+        }
 
         for event in events {
+            if self.is_active_popup_wl_surface(&event.surface) {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.events.push_back(WaylandEvent::ContextMenuPointerMove {
+                            x: event.position.0,
+                            y: event.position.1,
+                        });
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(slot) = self.popup_controller.active_mut() {
+                            slot.pressed_button = None;
+                        }
+                        self.events.push_back(WaylandEvent::ContextMenuPointerLeave);
+                    }
+                    PointerEventKind::Press { button, .. } => {
+                        if matches!(button, BTN_LEFT | BTN_RIGHT) {
+                            if let Some(slot) = self.popup_controller.active_mut() {
+                                slot.pressed_button = Some(button);
+                            }
+                        }
+                    }
+                    PointerEventKind::Release { button, .. } => {
+                        let matched = self.popup_controller.active_mut().is_some_and(|slot| {
+                            if slot.pressed_button == Some(button) {
+                                slot.pressed_button = None;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if matched {
+                            self.events
+                                .push_back(WaylandEvent::ContextMenuPointerClick {
+                                    x: event.position.0,
+                                    y: event.position.1,
+                                });
+                        }
+                    }
+                    PointerEventKind::Axis { .. } => {}
+                }
+                continue;
+            }
+
             let Some(surface_id) = self.surface_id_for_wl(&event.surface) else {
                 continue;
             };
@@ -2653,7 +3218,13 @@ impl PointerHandler for ShellState {
                     }
                 }
                 PointerEventKind::Press { button, serial, .. } => {
+                    if self.click_through_locked {
+                        continue;
+                    }
                     if button == BTN_LEFT {
+                        if self.popup_controller.is_open() {
+                            self.close_active_popup(true);
+                        }
                         let start_pos = self.entry(surface_id).map_or((0, 0), |e| e.position);
                         self.active_drag = Some(ActiveDrag {
                             surface: surface_id,
@@ -2666,8 +3237,14 @@ impl PointerHandler for ShellState {
                             session: LayerDragSession::new(start_pos, event.position),
                         });
                     } else if button == BTN_RIGHT {
-                        self.events.push_back(WaylandEvent::OpenPanelRequested {
+                        if let Some(drag_surface) = self.active_drag.as_ref().map(|d| d.surface) {
+                            self.finish_or_cancel_active_drag(drag_surface);
+                        }
+                        self.events.push_back(WaylandEvent::ContextMenuRequested {
                             surface: surface_id,
+                            x: event.position.0,
+                            y: event.position.1,
+                            serial,
                         });
                     }
                 }
@@ -2712,6 +3289,32 @@ impl PointerHandler for ShellState {
     }
 }
 
+impl PopupHandler for ShellState {
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        popup: &Popup,
+        config: PopupConfigure,
+    ) {
+        let Some(gen) = self.popup_generation_for(popup) else {
+            return;
+        };
+        let token = match config.kind {
+            ConfigureKind::Reposition { token } => Some(token),
+            _ => None,
+        };
+        self.popup_controller.on_configure(gen, token);
+    }
+
+    fn done(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, popup: &Popup) {
+        let Some(gen) = self.popup_generation_for(popup) else {
+            return;
+        };
+        self.dismiss_popup_by_generation(gen, true);
+    }
+}
+
 delegate_compositor!(ShellState);
 delegate_output!(ShellState);
 delegate_shm!(ShellState);
@@ -2721,6 +3324,7 @@ delegate_pointer!(ShellState);
 delegate_layer!(ShellState);
 delegate_xdg_shell!(ShellState);
 delegate_xdg_window!(ShellState);
+delegate_xdg_popup!(ShellState);
 delegate_activation!(ShellState);
 delegate_registry!(ShellState);
 
@@ -2784,6 +3388,30 @@ impl Dispatch<WpFractionalScaleV1, SurfaceId> for ShellState {
                     mapped.preferred_scale_120 = Some(clean);
                     mapped.tracking.needs_redraw = true;
                     mapped.tracking.force_immediate_present = true;
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, PopupScaleTag> for ShellState {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        tag: &PopupScaleTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let clean = scale.max(1);
+            if let Some(slot) = state.popup_controller.active_mut() {
+                if slot.generation == tag.generation
+                    && slot.handle.preferred_scale_120 != Some(clean)
+                {
+                    slot.handle.preferred_scale_120 = Some(clean);
+                    slot.present.needs_redraw = true;
+                    slot.present.force_immediate_present = true;
                 }
             }
         }
@@ -2940,8 +3568,11 @@ impl WaylandShell {
         };
 
         let (xdg_shell, overlay_mode, grab_coordinate_mode) = if layer_shell.is_some() {
+            // Bind XdgShell alongside LayerShell so daemon-owned xdg_popup Pet Context Menus
+            // attach cleanly via LayerSurface::get_popup (ADR 0011).
+            let xdg = XdgShell::bind(&globals, &qh).ok();
             (
-                None,
+                xdg,
                 OverlayMode::OverlaySurface,
                 GrabCoordinateMode::Unprobed,
             )
@@ -2992,9 +3623,11 @@ impl WaylandShell {
             keyboard: None,
             keyboard_seat: None,
             keyboard_focus_surface: None,
+            popup_keyboard_focused: false,
             modifiers: Modifiers::default(),
             pointer: None,
             pointer_seat: None,
+            last_pointer_seat: None,
             hovered_surface: None,
             overlay_mode,
             grab_coordinate_mode,
@@ -3026,6 +3659,7 @@ impl WaylandShell {
             unmapped_surfaces: Vec::new(),
             active_drag: None,
             inline_chat: InlineChatController::new(),
+            popup_controller: PopupSlotController::new(),
             pending_taps: VecDeque::new(),
             events: VecDeque::new(),
             should_exit: false,
@@ -3177,6 +3811,18 @@ impl WaylandShell {
     #[inline]
     pub fn inline_chat_compose(&self, surface: SurfaceId) -> Option<&InlineChatCompose> {
         self.state.inline_chat.compose_for(surface)
+    }
+
+    /// Returns `true` when the single-surface `xdg_popup` **Pet Context Menu** is currently open.
+    #[inline]
+    pub fn is_context_menu_open(&self) -> bool {
+        self.state.popup_controller.is_open()
+    }
+
+    /// Inspect the live [`ContextMenuState`] if the **Pet Context Menu** popup is currently open.
+    #[inline]
+    pub fn active_context_menu(&self) -> Option<&ContextMenuState> {
+        self.state.popup_controller.active().map(|s| &s.menu)
     }
 
     /// Returns `true` once shutdown has been requested or the primary surface closed.

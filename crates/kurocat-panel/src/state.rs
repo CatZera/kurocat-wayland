@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use kurocat_core::animation::PetExpression;
 use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
 use kurocat_core::ipc::{
-    DaemonSnapshot, OverlayMode, PanelCommand, VisitConnectionState, VisitSessionPhase,
+    DaemonSnapshot, OverlayMode, PanelCommand, PanelTabTarget, VisitConnectionState,
+    VisitSessionPhase,
 };
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
@@ -139,6 +140,26 @@ pub enum PanelTab {
 
 impl PanelTab {
     pub const ALL: [Self; 3] = [Self::Settings, Self::Wardrobe, Self::Visit];
+}
+
+impl From<PanelTabTarget> for PanelTab {
+    fn from(target: PanelTabTarget) -> Self {
+        match target {
+            PanelTabTarget::Settings => Self::Settings,
+            PanelTabTarget::Wardrobe => Self::Wardrobe,
+            PanelTabTarget::Visit => Self::Visit,
+        }
+    }
+}
+
+impl From<PanelTab> for PanelTabTarget {
+    fn from(tab: PanelTab) -> Self {
+        match tab {
+            PanelTab::Settings => Self::Settings,
+            PanelTab::Wardrobe => Self::Wardrobe,
+            PanelTab::Visit => Self::Visit,
+        }
+    }
 }
 
 /// Active color scheme of the `Panel Process` UI.
@@ -339,6 +360,7 @@ pub enum PanelMessage {
 
     // IPC events from daemon
     IpcSnapshotReceived(Box<DaemonSnapshot>),
+    IpcFocusTabReceived(PanelTabTarget),
     IpcCloseRequested,
     IpcDisconnected,
 }
@@ -418,6 +440,14 @@ impl PanelModel {
     pub fn with_runtime_launch_defaults(mut self, theme_mode: PanelThemeMode) -> Self {
         self.theme_mode = theme_mode;
         self.has_focused = false;
+        self
+    }
+
+    /// Deep-link initial startup tab (`--panel --tab <settings|wardrobe|visit>`).
+    pub fn with_initial_tab(mut self, initial_tab: Option<PanelTabTarget>) -> Self {
+        if let Some(target) = initial_tab {
+            self.active_tab = PanelTab::from(target);
+        }
         self
     }
 
@@ -1424,6 +1454,11 @@ impl PanelModel {
 
             PanelMessage::WindowCloseRequested | PanelMessage::IpcCloseRequested => {
                 effects.push(PanelEffect::ExitPanel);
+            }
+
+            PanelMessage::IpcFocusTabReceived(target) => {
+                self.active_tab = PanelTab::from(target);
+                self.uid_copied_feedback = false;
             }
 
             PanelMessage::WindowFileHovered(_path) => {
@@ -2709,5 +2744,44 @@ mod tests {
             model.snapshot.wardrobe.equipped_slot(WardrobeSlot::Neck),
             None
         );
+    }
+
+    #[test]
+    fn initial_tab_deep_linking_and_live_ipc_focus_tab_switch_active_tab_cleanly() {
+        let snap = DaemonSnapshot::default();
+
+        // 1. Default launch opens Settings
+        let default_model = PanelModel::from_snapshot(snap.clone()).with_initial_tab(None);
+        assert_eq!(default_model.active_tab, PanelTab::Settings);
+
+        // 2. `--tab` startup targeting opens directly on requested tab
+        for (target, expected_tab) in [
+            (PanelTabTarget::Settings, PanelTab::Settings),
+            (PanelTabTarget::Wardrobe, PanelTab::Wardrobe),
+            (PanelTabTarget::Visit, PanelTab::Visit),
+        ] {
+            let booted = PanelModel::from_snapshot(snap.clone()).with_initial_tab(Some(target));
+            assert_eq!(booted.active_tab, expected_tab);
+            assert_eq!(PanelTabTarget::from(booted.active_tab), target);
+        }
+
+        // 3. Live `IpcFocusTabReceived` switches active tab and clears transient uid_copied_feedback
+        let mut live = PanelModel::from_snapshot(snap);
+        live.uid_copied_feedback = true;
+        assert!(live
+            .update(PanelMessage::IpcFocusTabReceived(PanelTabTarget::Wardrobe))
+            .is_empty());
+        assert_eq!(live.active_tab, PanelTab::Wardrobe);
+        assert!(!live.uid_copied_feedback);
+
+        assert!(live
+            .update(PanelMessage::IpcFocusTabReceived(PanelTabTarget::Visit))
+            .is_empty());
+        assert_eq!(live.active_tab, PanelTab::Visit);
+
+        assert!(live
+            .update(PanelMessage::IpcFocusTabReceived(PanelTabTarget::Settings))
+            .is_empty());
+        assert_eq!(live.active_tab, PanelTab::Settings);
     }
 }

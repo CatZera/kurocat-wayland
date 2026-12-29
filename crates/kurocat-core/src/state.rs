@@ -656,6 +656,32 @@ impl GuestDockMode {
             Self::EdgeRight => "edge-right",
         }
     }
+
+    /// Localized Chinese display name.
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::Beside => "并排",
+            Self::Free => "自由",
+            Self::Stack => "叠猫猫",
+            Self::StackHostTop => "主猫在上",
+            Self::CoType => "共敲键盘",
+            Self::EdgeLeft => "靠左边缘",
+            Self::EdgeRight => "靠右边缘",
+        }
+    }
+
+    /// English display name.
+    pub const fn name_en(self) -> &'static str {
+        match self {
+            Self::Beside => "Beside",
+            Self::Free => "Free",
+            Self::Stack => "Stack",
+            Self::StackHostTop => "Host Top",
+            Self::CoType => "Co-Type",
+            Self::EdgeLeft => "Edge Left",
+            Self::EdgeRight => "Edge Right",
+        }
+    }
 }
 
 /// Companion stage prop displayed with a visiting friend's cat.
@@ -702,6 +728,30 @@ impl CompanionProp {
             Self::Book => "book",
             Self::Cafe => "cafe",
             Self::Scratcher => "scratcher",
+        }
+    }
+
+    /// Localized Chinese display name.
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::Pure => "纯猫无道具",
+            Self::Cushion => "软垫",
+            Self::Keyboard => "小键盘",
+            Self::Book => "阅读书本",
+            Self::Cafe => "咖啡下午茶",
+            Self::Scratcher => "猫抓板",
+        }
+    }
+
+    /// English display name.
+    pub const fn name_en(self) -> &'static str {
+        match self {
+            Self::Pure => "Pure",
+            Self::Cushion => "Cushion",
+            Self::Keyboard => "Keyboard",
+            Self::Book => "Book",
+            Self::Cafe => "Cafe",
+            Self::Scratcher => "Scratcher",
         }
     }
 }

@@ -28,4 +28,4 @@ pub use state::{
     PANEL_DOCK_MODES, PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_RENDER_MODES,
     PANEL_TAIL_KEY_MODES, PANEL_WARDROBE_SLOTS, RESIZE_PERSIST_THRESHOLD_PX,
 };
-pub use ui::{render_panel, run_panel_process, PanelError};
+pub use ui::{render_panel, run_panel_process, run_panel_process_with_tab, PanelError};

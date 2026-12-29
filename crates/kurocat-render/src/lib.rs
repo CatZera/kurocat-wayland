@@ -2,6 +2,7 @@
 //! and CPU `Analytic Hit-Mask` generation (ADR 0007).
 
 pub mod cat_draw;
+pub mod context_menu;
 #[cfg(feature = "renderer-3d")]
 pub mod egl3d;
 pub mod hit_mask;
@@ -12,6 +13,12 @@ pub mod text;
 
 pub use cat_draw::{
     DesignRect, CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH, TYPING_BADGE_DESIGN_RECT,
+};
+pub use context_menu::{
+    layout_context_menu, render_context_menu, ContextMenuLayout, ContextMenuRowLayout,
+    CONTEXT_MENU_CORNER_RADIUS_LOGICAL, CONTEXT_MENU_ITEM_HEIGHT_LOGICAL,
+    CONTEXT_MENU_PAD_X_LOGICAL, CONTEXT_MENU_PAD_Y_LOGICAL, CONTEXT_MENU_SEPARATOR_HEIGHT_LOGICAL,
+    CONTEXT_MENU_SUBITEM_HEIGHT_LOGICAL, CONTEXT_MENU_WIDTH_LOGICAL,
 };
 #[cfg(feature = "renderer-3d")]
 pub use egl3d::{

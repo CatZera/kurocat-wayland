@@ -1117,3 +1117,48 @@ async fn panel_glb_path_and_file_drop_import_remove_round_trip_over_unix_ipc() {
     client.disconnect();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn broadcast_focus_tab_switches_already_open_panel_over_unix_socket() {
+    use kurocat_core::PanelTabTarget;
+
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-focus-tab.sock");
+
+    let mut server =
+        PanelIpcServer::bind_at(&sock_path, DaemonSnapshot::default()).expect("bind IPC server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect IPC client");
+
+    // Drain initial welcome snapshot
+    let welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let PanelIpcEvent::Snapshot(snap) = welcome else {
+        panic!("expected initial welcome snapshot, got {welcome:?}");
+    };
+    let mut model = PanelModel::from_snapshot(*snap);
+    assert_eq!(model.active_tab, PanelTab::Settings);
+
+    for (target, expected_tab) in [
+        (PanelTabTarget::Wardrobe, PanelTab::Wardrobe),
+        (PanelTabTarget::Visit, PanelTab::Visit),
+        (PanelTabTarget::Settings, PanelTab::Settings),
+    ] {
+        server.broadcast_focus_tab(target);
+        let ev = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .expect("receive FocusTab event in time")
+            .expect("FocusTab event");
+        assert_eq!(ev, PanelIpcEvent::FocusTab(target));
+
+        let fx = model.update(PanelMessage::IpcFocusTabReceived(target));
+        assert!(fx.is_empty());
+        assert_eq!(model.active_tab, expected_tab);
+    }
+
+    client.disconnect();
+    server.shutdown();
+}

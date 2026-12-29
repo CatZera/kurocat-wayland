@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use kurocat_core::{
-    CollarColor, GuestPetState, KeyboardOrientation, NameTagMaterial, PetState, ProfileSettings,
-    WardrobeState,
+    CollarColor, ContextMenuState, GuestPetState, KeyboardOrientation, NameTagMaterial, PetState,
+    ProfileSettings, WardrobeState,
 };
 use thiserror::Error;
 
@@ -16,7 +16,9 @@ use crate::cat_draw::{
     guest_typing_badge_logical_rect, hit_test_guest, hit_test_main, hit_test_scene,
     CANONICAL_LOGICAL_HEIGHT, CANONICAL_LOGICAL_WIDTH,
 };
+use crate::context_menu::render_context_menu;
 use crate::hit_mask::compute_analytic_hit_mask;
+use crate::text::TextEngine;
 
 /// Fade-out window (seconds) at the end of a `Guest Typing Feedback` badge pulse.
 pub const GUEST_TYPING_BADGE_FADE_OUT_SECS: f32 = 0.35;
@@ -838,6 +840,34 @@ pub trait PetRenderer {
             geometry.physical_height,
             &mut |dst| {
                 copy_rgba_to_argb8888_le(frame.surface.as_bytes(), dst);
+            },
+        )
+    }
+
+    /// Render and present the single-surface `xdg_popup` **Pet Context Menu** onto `presenter`
+    /// via `tiny-skia` + `cosmic-text` `wl_shm` (`WL_SHM_FORMAT_ARGB8888`).
+    fn present_context_menu(
+        &mut self,
+        menu: &ContextMenuState,
+        geometry: PresentGeometry,
+        presenter: &mut dyn SurfacePresenter,
+    ) -> Result<(), PresentError> {
+        if geometry.physical_width == 0 || geometry.physical_height == 0 {
+            return Ok(());
+        }
+        let mut text_engine = TextEngine::new();
+        let surface = render_context_menu(
+            &mut text_engine,
+            menu,
+            geometry.physical_width,
+            geometry.physical_height,
+            geometry.scale,
+        );
+        presenter.present_shm_argb8888(
+            geometry.physical_width,
+            geometry.physical_height,
+            &mut |dst| {
+                copy_rgba_to_argb8888_le(surface.as_bytes(), dst);
             },
         )
     }

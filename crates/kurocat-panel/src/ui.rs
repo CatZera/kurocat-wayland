@@ -16,7 +16,8 @@ use iced::{
 };
 use kurocat_core::breeds::{all_breeds, breed_palette, BreedPalette, CollarColor};
 use kurocat_core::ipc::{
-    OverlayMode, PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
+    OverlayMode, PanelTabTarget, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
+    VisitSessionPhase,
 };
 use kurocat_core::profile::{
     KeyboardOrientation, RenderMode, TailKeyMode, MENU_HEIGHT_MAX, MENU_HEIGHT_MIN, MENU_WIDTH_MAX,
@@ -59,6 +60,15 @@ pub enum PanelError {
 /// Launch the on-demand `--panel` `Panel Process`, connecting to `socket_path`
 /// (or `$XDG_RUNTIME_DIR/kurocat-wayland.sock` when `None`) and exiting cleanly when closed.
 pub fn run_panel_process(socket_path: Option<PathBuf>) -> Result<(), PanelError> {
+    run_panel_process_with_tab(socket_path, None)
+}
+
+/// Launch the on-demand `--panel` `Panel Process` targeting an optional deep-linked
+/// `initial_tab` (`--tab <settings|wardrobe|visit>`).
+pub fn run_panel_process_with_tab(
+    socket_path: Option<PathBuf>,
+    initial_tab: Option<PanelTabTarget>,
+) -> Result<(), PanelError> {
     let resolved_path = socket_path.unwrap_or_else(default_socket_path);
     let mut client = PanelIpcClient::connect_at(&resolved_path)?;
 
@@ -66,11 +76,15 @@ pub fn run_panel_process(socket_path: Option<PathBuf>) -> Result<(), PanelError>
     // and pinned state match settings.json from the very first Wayland configure.
     let deadline = Instant::now() + INITIAL_SNAPSHOT_WAIT;
     let mut initial_snapshot = None;
+    let mut ipc_focus_tab = None;
     while Instant::now() < deadline {
         match client.try_recv() {
             Some(PanelIpcEvent::Snapshot(snap)) => {
                 initial_snapshot = Some(*snap);
                 break;
+            }
+            Some(PanelIpcEvent::FocusTab(tab)) => {
+                ipc_focus_tab = Some(tab);
             }
             Some(PanelIpcEvent::CloseRequested) => {
                 return Ok(());
@@ -89,8 +103,9 @@ pub fn run_panel_process(socket_path: Option<PathBuf>) -> Result<(), PanelError>
     let snapshot = initial_snapshot.unwrap_or_default();
     let (init_w, init_h) = initial_panel_size(&snapshot);
     let theme_mode = PanelThemeMode::detect_from_env();
-    let initial_model =
-        PanelModel::from_snapshot(snapshot).with_runtime_launch_defaults(theme_mode);
+    let initial_model = PanelModel::from_snapshot(snapshot)
+        .with_runtime_launch_defaults(theme_mode)
+        .with_initial_tab(ipc_focus_tab.or(initial_tab));
 
     let (ipc_sender, ipc_rx, ipc_guard) = client.into_parts();
     let shared_rx = Arc::new(Mutex::new(ipc_rx));
@@ -181,6 +196,9 @@ fn build_ipc_stream(
             let msg = match event {
                 PanelIpcEvent::Snapshot(snap) => {
                     RuntimeMessage::Ui(PanelMessage::IpcSnapshotReceived(snap))
+                }
+                PanelIpcEvent::FocusTab(tab) => {
+                    RuntimeMessage::Ui(PanelMessage::IpcFocusTabReceived(tab))
                 }
                 PanelIpcEvent::CloseRequested => {
                     let _ = output

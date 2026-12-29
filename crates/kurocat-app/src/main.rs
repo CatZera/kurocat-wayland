@@ -55,9 +55,12 @@ fn main() -> ExitCode {
             println!("{}", version_text());
             ExitCode::SUCCESS
         }
-        AppCommand::RunPanel { socket_path } => {
+        AppCommand::RunPanel {
+            socket_path,
+            initial_tab,
+        } => {
             init_tracing();
-            match kurocat_panel::run_panel_process(socket_path) {
+            match kurocat_panel::run_panel_process_with_tab(socket_path, initial_tab) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("kurocat-wayland --panel error: {err}");

@@ -263,6 +263,18 @@ impl TextEngine {
         metrics_design: (f32, f32),
         params: TextDrawParams,
     ) {
+        self.draw_single_line_weighted(pixmap, text, metrics_design, true, params);
+    }
+
+    /// Draw a single-line label with selectable font weight (`SEMIBOLD` vs `MEDIUM`) clipped to `params.clip`.
+    pub(crate) fn draw_single_line_weighted(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        text: &str,
+        metrics_design: (f32, f32),
+        semibold: bool,
+        params: TextDrawParams,
+    ) {
         let (font_size_design, line_height_design) = metrics_design;
         let trimmed = text.trim();
         if !self.has_fonts || trimmed.is_empty() || params.rgba[3] == 0 {
@@ -275,9 +287,11 @@ impl TextEngine {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
             borrowed.set_wrap(Wrap::None);
             borrowed.set_size(None, Some(line_height_design * 1.4));
-            let attrs = Attrs::new()
-                .family(Family::SansSerif)
-                .weight(Weight::SEMIBOLD);
+            let attrs = Attrs::new().family(Family::SansSerif).weight(if semibold {
+                Weight::SEMIBOLD
+            } else {
+                Weight::MEDIUM
+            });
             borrowed.set_text(trimmed, &attrs, Shaping::Advanced, None);
             borrowed.shape_until_scroll(false);
         }

@@ -43,6 +43,57 @@ pub fn default_ipc_socket_path() -> PathBuf {
     )
 }
 
+/// Target top-level tab when spawning `--panel --tab <tab>` or switching an active
+/// `Panel Process` tab over Unix socket IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelTabTarget {
+    #[default]
+    Settings,
+    Wardrobe,
+    Visit,
+}
+
+impl PanelTabTarget {
+    /// All selectable top-level `Panel Process` tabs in UI order.
+    pub const ALL: [Self; 3] = [Self::Settings, Self::Wardrobe, Self::Visit];
+
+    /// Canonical CLI / wire identifier (`"settings" | "wardrobe" | "visit"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Wardrobe => "wardrobe",
+            Self::Visit => "visit",
+        }
+    }
+
+    /// Parse a case-insensitive CLI / wire tab string (`"settings"`, `"wardrobe"`, `"visit"`).
+    pub fn from_arg_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "settings" => Some(Self::Settings),
+            "wardrobe" => Some(Self::Wardrobe),
+            "visit" => Some(Self::Visit),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for PanelTabTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PanelTabTarget {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_arg_str(s).ok_or_else(|| {
+            format!("invalid panel tab `{s}` (expected `settings`, `wardrobe`, or `visit`)")
+        })
+    }
+}
+
 /// Active Wayland presentation mode of the pet window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -569,5 +620,27 @@ mod tests {
             resolve_ipc_socket_path(Some("   "), 1001),
             PathBuf::from("/tmp/kurocat-wayland-1001.sock")
         );
+    }
+
+    #[test]
+    fn panel_tab_target_parses_cli_strings_and_round_trips_json() {
+        for (raw, expected) in [
+            ("settings", PanelTabTarget::Settings),
+            ("  SETTINGS ", PanelTabTarget::Settings),
+            ("wardrobe", PanelTabTarget::Wardrobe),
+            ("Wardrobe", PanelTabTarget::Wardrobe),
+            ("visit", PanelTabTarget::Visit),
+            ("VISIT", PanelTabTarget::Visit),
+        ] {
+            assert_eq!(PanelTabTarget::from_arg_str(raw), Some(expected));
+            assert_eq!(raw.parse::<PanelTabTarget>(), Ok(expected));
+            let json = serde_json::to_string(&expected).expect("serialize tab");
+            assert_eq!(json, format!("\"{}\"", expected.as_str()));
+            let decoded: PanelTabTarget = serde_json::from_str(&json).expect("deserialize tab");
+            assert_eq!(decoded, expected);
+        }
+        assert_eq!(PanelTabTarget::from_arg_str(""), None);
+        assert_eq!(PanelTabTarget::from_arg_str("unknown"), None);
+        assert!("unknown".parse::<PanelTabTarget>().is_err());
     }
 }

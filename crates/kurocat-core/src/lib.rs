@@ -6,6 +6,7 @@
 
 pub mod animation;
 pub mod breeds;
+pub mod context_menu;
 pub mod ipc;
 pub mod keyboard;
 pub mod profile;
@@ -18,9 +19,14 @@ pub use breeds::{
     all_breeds, breed_palette, canonical_breed_id, next_breed_id, BreedPalette, BreedPattern,
     CollarColor, Rgba,
 };
+pub use context_menu::{
+    ContextMenuAction, ContextMenuActivation, ContextMenuEntry, ContextMenuItem, ContextMenuKey,
+    ContextMenuKeyOutcome, ContextMenuRowTone, ContextMenuSection, ContextMenuState,
+    ContextMenuTarget,
+};
 pub use ipc::{
     default_ipc_socket_path, ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode,
-    PanelCommand, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
+    PanelCommand, PanelTabTarget, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
     VisitSessionPhase, VisitStatusSummary,
 };
 pub use keyboard::{

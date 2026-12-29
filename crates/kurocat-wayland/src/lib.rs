@@ -4,6 +4,7 @@
 pub mod geometry;
 pub mod niri;
 pub mod output;
+pub mod popup;
 pub mod shell;
 pub mod text_input;
 
@@ -27,6 +28,10 @@ pub use geometry::{
 pub use output::{
     derive_output_logical_size_and_scale, should_rebind_layer_surface, OutputAffinityTracker,
     OutputBinding, ResolvedOutputAffinity, TrackedOutput,
+};
+pub use popup::{
+    apply_popup_positioner_spec, compute_popup_positioner_spec, ActivePopupSlot, PopupParentKind,
+    PopupPositionerSpec, PopupSlotController, PopupUpdatePlan,
 };
 pub use shell::{
     ShellCommand, ShellCommandSender, ShellWaker, WaylandError, WaylandEvent, WaylandShell,

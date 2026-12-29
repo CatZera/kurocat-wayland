@@ -1,7 +1,7 @@
 //! `HybridPetRenderer`: runtime-switchable `2D (tiny-skia) <-> 3D (EGL/GLES 3.0)` `PetRenderer`
 //! with automatic silent fallback to 2D when `dlopen` or EGL/GLES 3.0 initialization fails (ADR 0007, ADR 0010).
 
-use kurocat_core::RenderMode;
+use kurocat_core::{ContextMenuState, RenderMode};
 
 #[cfg(feature = "renderer-3d")]
 use crate::egl3d::Egl3dRenderer;
@@ -262,6 +262,15 @@ impl PetRenderer for HybridPetRenderer {
         }
 
         self.skia_2d.present_frame(scene, geometry, presenter)
+    }
+
+    fn present_context_menu(
+        &mut self,
+        menu: &ContextMenuState,
+        geometry: PresentGeometry,
+        presenter: &mut dyn SurfacePresenter,
+    ) -> Result<(), PresentError> {
+        self.skia_2d.present_context_menu(menu, geometry, presenter)
     }
 
     fn release_surface(&mut self, surface_id: PresentSurfaceId) {

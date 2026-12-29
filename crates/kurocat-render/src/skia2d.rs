@@ -1,8 +1,10 @@
 //! `TinySkia2dRenderer`: procedural 2D `PetRenderer` backend using `tiny-skia` and `cosmic-text` (ADR 0007).
 
+use kurocat_core::ContextMenuState;
 use tiny_skia::{Color, Pixmap};
 
 use crate::cat_draw::{draw_scene, has_active_scene_overlays, render_scene_overlays_into};
+use crate::context_menu::{draw_context_menu_into, render_context_menu};
 use crate::hit_mask::{compute_analytic_hit_mask_tiled, DEFAULT_HIT_TILE_LOGICAL_PX};
 use crate::renderer::{
     copy_rgba_to_argb8888_le, logical_size_from_physical, sanitize_scale, LogicalRect, PetRenderer,
@@ -139,6 +141,18 @@ impl TinySkia2dRenderer {
         }
         Some(pixmap.data())
     }
+
+    /// Render `menu` onto a standalone premultiplied RGBA8 [`RenderSurface`] using the cached
+    /// `cosmic-text` font database and `swash` glyph cache.
+    pub fn render_context_menu_surface(
+        &mut self,
+        menu: &ContextMenuState,
+        physical_w: u32,
+        physical_h: u32,
+        scale: f32,
+    ) -> RenderSurface {
+        render_context_menu(&mut self.text_engine, menu, physical_w, physical_h, scale)
+    }
 }
 
 impl PetRenderer for TinySkia2dRenderer {
@@ -232,6 +246,44 @@ impl PetRenderer for TinySkia2dRenderer {
         };
 
         draw_scene(pixmap, &mut self.text_engine, scene, lw as f32, lh as f32);
+
+        let rgba_bytes = pixmap.data();
+        presenter.present_shm_argb8888(pw, ph, &mut |dst| {
+            copy_rgba_to_argb8888_le(rgba_bytes, dst);
+        })
+    }
+
+    fn present_context_menu(
+        &mut self,
+        menu: &ContextMenuState,
+        geometry: PresentGeometry,
+        presenter: &mut dyn SurfacePresenter,
+    ) -> Result<(), PresentError> {
+        let pw = geometry.physical_width;
+        let ph = geometry.physical_height;
+        if pw == 0 || ph == 0 {
+            return Ok(());
+        }
+
+        let (lw, lh) = if geometry.logical_width > 0 && geometry.logical_height > 0 {
+            (geometry.logical_width, geometry.logical_height)
+        } else {
+            logical_size_from_physical(pw, ph, geometry.scale)
+        };
+
+        let reuse_existing = self
+            .scratch_pixmap
+            .as_ref()
+            .is_some_and(|p| p.width() == pw && p.height() == ph);
+        if !reuse_existing {
+            self.scratch_pixmap = Pixmap::new(pw, ph);
+        }
+
+        let Some(pixmap) = &mut self.scratch_pixmap else {
+            return Ok(());
+        };
+
+        draw_context_menu_into(pixmap, &mut self.text_engine, menu, lw as f32, lh as f32);
 
         let rgba_bytes = pixmap.data();
         presenter.present_shm_argb8888(pw, ph, &mut |dst| {

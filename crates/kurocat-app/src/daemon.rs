@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand,
+    ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, PanelTabTarget,
     PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
     VisitStatusSummary,
 };
@@ -29,15 +29,17 @@ use kurocat_core::wardrobe::{
     read_validated_local_glb_bytes, remove_imported_accessory, save_wardrobe_state, WardrobeState,
 };
 use kurocat_core::{
-    breed_palette, next_breed_id, CollarColor, FpsPacingTier, PawSide, PetExpression,
+    breed_palette, next_breed_id, CollarColor, ContextMenuAction, ContextMenuActivation,
+    ContextMenuKeyOutcome, ContextMenuState, ContextMenuTarget, FpsPacingTier, PawSide,
+    PetExpression,
 };
 use kurocat_input::{
     spawn_evdev_listener_with_callback, EvdevListenerConfig, GlobalInputEvent, InputAccessStatus,
 };
 use kurocat_panel::{default_socket_path, DoorPolicy, IpcError, PanelIpcServer, PanelToDaemon};
 use kurocat_render::{
-    GuestPetScene, HitZone, HybridPetRenderer, MainPetScene, PetRenderer, RenderScene,
-    DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
+    layout_context_menu, GuestPetScene, HitZone, HybridPetRenderer, MainPetScene, PetRenderer,
+    RenderScene, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
 };
 use kurocat_visit::{
     sanitize_friend_uids, EndpointPolicy, VisitCatAppearance, VisitClientConfig, VisitClientHandle,
@@ -125,7 +127,7 @@ pub enum DaemonEffect {
     SaveWardrobe,
     SaveClientUid(String),
     BroadcastSnapshot,
-    OpenPanel,
+    OpenPanel { tab: Option<PanelTabTarget> },
     Shutdown,
 }
 
@@ -138,6 +140,16 @@ impl DaemonEffect {
     #[inline]
     pub fn visit(cmd: VisitCommand) -> Self {
         Self::Visit(Box::new(cmd))
+    }
+
+    #[inline]
+    pub const fn open_panel() -> Self {
+        Self::OpenPanel { tab: None }
+    }
+
+    #[inline]
+    pub const fn open_panel_tab(tab: PanelTabTarget) -> Self {
+        Self::OpenPanel { tab: Some(tab) }
     }
 }
 
@@ -315,6 +327,8 @@ pub struct DaemonCore {
     pub door_policy: DoorPolicy,
     pub pending_incoming_knock: Option<VisitIncomingKnock>,
     pub outgoing_knock_target: Option<String>,
+    pub active_inline_chat: Option<SurfaceId>,
+    pub active_context_menu: Option<(SurfaceId, ContextMenuState)>,
     key_pulse_cooldown_secs: f32,
     main_hover_opacity_factor: f32,
     guest_hover_opacity_factor: f32,
@@ -393,6 +407,8 @@ impl DaemonCore {
             door_policy,
             pending_incoming_knock: None,
             outgoing_knock_target: None,
+            active_inline_chat: None,
+            active_context_menu: None,
             key_pulse_cooldown_secs: 0.0,
             main_hover_opacity_factor: 1.0,
             guest_hover_opacity_factor: 1.0,
@@ -645,7 +661,7 @@ impl DaemonCore {
     }
 
     fn emit_effective_visibility_transition(
-        &self,
+        &mut self,
         prev_effective: bool,
         effects: &mut Vec<DaemonEffect>,
     ) -> bool {
@@ -672,6 +688,10 @@ impl DaemonCore {
                 }));
             }
         } else {
+            self.active_inline_chat = None;
+            if self.active_context_menu.take().is_some() {
+                effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+            }
             effects.push(DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
                 surface: SurfaceId::Main,
                 visible: false,
@@ -852,6 +872,101 @@ impl DaemonCore {
         self.visit.guest_prop = CompanionProp::Cushion;
         self.guest_hovered = false;
         self.guest_hover_opacity_factor = 1.0;
+        if self.active_inline_chat == Some(SurfaceId::VisitGuest) {
+            self.active_inline_chat = None;
+        }
+        if self
+            .active_context_menu
+            .as_ref()
+            .is_some_and(|(s, _)| *s == SurfaceId::VisitGuest)
+        {
+            self.active_context_menu = None;
+        }
+    }
+
+    fn execute_context_menu_action(&mut self, action: ContextMenuAction) -> Vec<DaemonEffect> {
+        match action {
+            ContextMenuAction::OpenPanelTab(tab) => vec![DaemonEffect::open_panel_tab(tab)],
+            ContextMenuAction::SetRenderMode(mode) => {
+                self.on_panel_command(PanelCommand::SetRenderMode { mode })
+            }
+            ContextMenuAction::ToggleSection(_) => Vec::new(),
+            ContextMenuAction::SetBreed(breed) => {
+                self.on_panel_command(PanelCommand::SetBreed { breed })
+            }
+            ContextMenuAction::SetExpression(expression) => {
+                self.on_panel_command(PanelCommand::SetExpression { expression })
+            }
+            ContextMenuAction::SetPaused(paused) => {
+                self.on_panel_command(PanelCommand::SetPaused { paused })
+            }
+            ContextMenuAction::SetSoundMuted(sound_muted) => {
+                self.on_panel_command(PanelCommand::SetSoundConfig {
+                    sound_enabled: self.settings.sound_enabled,
+                    typing_sound_enabled: self.settings.typing_sound_enabled,
+                    idle_purr_enabled: self.settings.idle_purr_enabled,
+                    sound_muted,
+                    sound_volume: self.settings.sound_volume,
+                })
+            }
+            ContextMenuAction::SetClickThroughLocked(locked) => {
+                self.on_panel_command(PanelCommand::SetClickThroughLocked { locked })
+            }
+            ContextMenuAction::HidePet => {
+                self.on_panel_command(PanelCommand::SetPetVisible { visible: false })
+            }
+            ContextMenuAction::ResetPosition => self.reset_position(),
+            ContextMenuAction::Quit => vec![DaemonEffect::Shutdown],
+            ContextMenuAction::PetGuest => {
+                let mut effects = Vec::new();
+                if let Some(guest) = &mut self.guest {
+                    guest.trigger_head_click();
+                }
+                effects.push(DaemonEffect::PlaySound(SoundCue::PetClick));
+                if self.is_purr_audible() {
+                    effects.push(DaemonEffect::PlaySound(SoundCue::Purr));
+                }
+                if self.effective_visible() {
+                    if let Some(fx) = self.update_guest_scene_effect() {
+                        effects.push(fx);
+                    }
+                }
+                if self.visit.phase == VisitSessionPhase::Visiting {
+                    effects.push(DaemonEffect::visit(VisitCommand::SendPet {
+                        kind: VisitPetKind::Head,
+                    }));
+                }
+                effects
+            }
+            ContextMenuAction::SetCompanionProp(prop) => {
+                self.on_panel_command(PanelCommand::VisitSetProp { prop })
+            }
+            ContextMenuAction::SetDockMode(mode) => {
+                self.on_panel_command(PanelCommand::VisitSetDockMode { mode })
+            }
+            ContextMenuAction::SetGuestTypingFeedback(enabled) => {
+                self.on_panel_command(PanelCommand::SetVisitGuestShowTyping { enabled })
+            }
+            ContextMenuAction::DisconnectVisit => {
+                self.on_panel_command(PanelCommand::VisitDisconnect)
+            }
+        }
+    }
+
+    fn sync_open_context_menu(&mut self, effects: &mut Vec<DaemonEffect>) {
+        if self.active_context_menu.is_none() {
+            return;
+        }
+        let snap = self.snapshot();
+        if let Some((_, menu)) = &mut self.active_context_menu {
+            let before = menu.clone();
+            menu.sync_snapshot(&snap);
+            if *menu != before {
+                effects.push(DaemonEffect::shell(ShellCommand::UpdateContextMenu {
+                    menu: Box::new(menu.clone()),
+                }));
+            }
+        }
     }
 
     fn reset_position(&mut self) -> Vec<DaemonEffect> {
@@ -1209,6 +1324,10 @@ impl DaemonCore {
                     effects.push(self.update_main_scene_effect());
                 }
                 HitZone::Keyboard | HitZone::NameTag => {
+                    if self.active_context_menu.take().is_some() {
+                        effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+                    }
+                    self.active_inline_chat = Some(SurfaceId::Main);
                     effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
                         surface: SurfaceId::Main,
                         active: true,
@@ -1295,6 +1414,10 @@ impl DaemonCore {
                     }
                 }
                 HitZone::Keyboard | HitZone::NameTag => {
+                    if self.active_context_menu.take().is_some() {
+                        effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+                    }
+                    self.active_inline_chat = Some(SurfaceId::VisitGuest);
                     effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
                         surface: SurfaceId::VisitGuest,
                         active: true,
@@ -1302,14 +1425,132 @@ impl DaemonCore {
                 }
                 HitZone::None => {}
             },
-            WaylandEvent::OpenPanelRequested { .. } => {
-                effects.push(DaemonEffect::OpenPanel);
+            WaylandEvent::ContextMenuRequested {
+                surface,
+                x,
+                y,
+                serial,
+            } => {
+                if !self.settings.click_through_locked && self.effective_visible() {
+                    let target = match surface {
+                        SurfaceId::Main => Some(ContextMenuTarget::Main),
+                        SurfaceId::VisitGuest if self.guest.is_some() => {
+                            Some(ContextMenuTarget::Guest)
+                        }
+                        SurfaceId::VisitGuest => None,
+                    };
+                    if let Some(target) = target {
+                        if let Some(chat_surface) = self.active_inline_chat.take() {
+                            effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
+                                surface: chat_surface,
+                                active: false,
+                            }));
+                        }
+                        let menu = ContextMenuState::new(target, &self.snapshot());
+                        self.active_context_menu = Some((surface, menu.clone()));
+                        effects.push(DaemonEffect::shell(ShellCommand::OpenContextMenu {
+                            surface,
+                            x,
+                            y,
+                            serial,
+                            menu: Box::new(menu),
+                        }));
+                    }
+                }
             }
-            WaylandEvent::InlineChatSubmitted { text, .. } => {
+            WaylandEvent::ContextMenuPointerMove { x, y } => {
+                if let Some((_, menu)) = &mut self.active_context_menu {
+                    let hit_idx = layout_context_menu(menu).hit_test_entry(x as f32, y as f32);
+                    if menu.set_hovered_entry(hit_idx) {
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateContextMenu {
+                            menu: Box::new(menu.clone()),
+                        }));
+                    }
+                }
+            }
+            WaylandEvent::ContextMenuPointerLeave => {
+                if let Some((_, menu)) = &mut self.active_context_menu {
+                    if menu.clear_hover() {
+                        effects.push(DaemonEffect::shell(ShellCommand::UpdateContextMenu {
+                            menu: Box::new(menu.clone()),
+                        }));
+                    }
+                }
+            }
+            WaylandEvent::ContextMenuPointerClick { x, y } => {
+                let snap = self.snapshot();
+                let outcome = self.active_context_menu.as_mut().and_then(|(_, menu)| {
+                    let idx = layout_context_menu(menu).hit_test_entry(x as f32, y as f32)?;
+                    menu.activate_entry(idx, &snap)
+                });
+                match outcome {
+                    Some(ContextMenuActivation::SectionToggled(_)) => {
+                        if let Some((_, menu)) = &self.active_context_menu {
+                            effects.push(DaemonEffect::shell(ShellCommand::UpdateContextMenu {
+                                menu: Box::new(menu.clone()),
+                            }));
+                        }
+                    }
+                    Some(ContextMenuActivation::ExecuteAndClose(action)) => {
+                        self.active_context_menu = None;
+                        effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+                        effects.extend(self.execute_context_menu_action(action));
+                    }
+                    None => {}
+                }
+            }
+            WaylandEvent::ContextMenuKey { key } => {
+                let snap = self.snapshot();
+                let outcome = self
+                    .active_context_menu
+                    .as_mut()
+                    .map(|(_, menu)| menu.handle_key(key, &snap));
+                match outcome {
+                    Some(ContextMenuKeyOutcome::FocusMoved)
+                    | Some(ContextMenuKeyOutcome::SectionToggled(_)) => {
+                        if let Some((_, menu)) = &self.active_context_menu {
+                            effects.push(DaemonEffect::shell(ShellCommand::UpdateContextMenu {
+                                menu: Box::new(menu.clone()),
+                            }));
+                        }
+                    }
+                    Some(ContextMenuKeyOutcome::Dismiss) => {
+                        self.active_context_menu = None;
+                        effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+                    }
+                    Some(ContextMenuKeyOutcome::ExecuteAndClose(action)) => {
+                        self.active_context_menu = None;
+                        effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+                        effects.extend(self.execute_context_menu_action(action));
+                    }
+                    Some(ContextMenuKeyOutcome::Noop) | None => {}
+                }
+            }
+            WaylandEvent::ContextMenuDismissed => {
+                self.active_context_menu = None;
+            }
+            WaylandEvent::InlineChatSubmitted { surface, text } => {
+                if self.active_inline_chat == Some(surface) {
+                    self.active_inline_chat = None;
+                }
                 effects.extend(self.submit_local_chat(&text));
             }
-            WaylandEvent::InlineChatClosed { .. } => {}
+            WaylandEvent::InlineChatClosed { surface } => {
+                if self.active_inline_chat == Some(surface) {
+                    self.active_inline_chat = None;
+                }
+            }
             WaylandEvent::OverlaySurfaceClosed { surface } => {
+                if self
+                    .active_context_menu
+                    .as_ref()
+                    .is_some_and(|(s, _)| *s == surface)
+                {
+                    self.active_context_menu = None;
+                }
+                if self.active_inline_chat == Some(surface) {
+                    self.active_inline_chat = None;
+                }
                 match surface {
                     SurfaceId::Main => {
                         self.main_hovered = false;
@@ -1358,6 +1599,7 @@ impl DaemonCore {
                 if self.effective_visible() {
                     effects.push(self.update_main_scene_effect());
                 }
+                self.sync_open_context_menu(&mut effects);
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             GlobalInputEvent::ExpressionHotkeyTriggered(slot) => {
@@ -1366,6 +1608,7 @@ impl DaemonCore {
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
+                    self.sync_open_context_menu(&mut effects);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -1453,7 +1696,7 @@ impl DaemonCore {
     /// Process a [`TrayAction`] dispatched by the D-Bus StatusNotifierItem tray.
     pub fn on_tray_action(&mut self, action: TrayAction) -> Vec<DaemonEffect> {
         match action {
-            TrayAction::OpenPanel => vec![DaemonEffect::OpenPanel],
+            TrayAction::OpenPanel => vec![DaemonEffect::open_panel()],
             TrayAction::TogglePetVisible => self.on_panel_command(PanelCommand::SetPetVisible {
                 visible: !self.pet_visible,
             }),
@@ -2007,6 +2250,10 @@ impl DaemonCore {
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
                 if self.effective_visible() {
+                    if self.active_context_menu.take().is_some() {
+                        effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
+                    }
+                    self.active_inline_chat = Some(target_surface);
                     effects.push(DaemonEffect::shell(ShellCommand::SetInlineChat {
                         surface: target_surface,
                         active: true,
@@ -2256,13 +2503,27 @@ impl DaemonCore {
                 }
             }
             PanelCommand::VisitSetProp { prop } => {
-                if self.visit.my_prop != prop {
+                let my_changed = self.visit.my_prop != prop;
+                let guest_changed = self
+                    .guest
+                    .as_ref()
+                    .is_some_and(|g| g.prop != prop || self.visit.guest_prop != prop);
+                if my_changed || guest_changed {
                     self.visit.my_prop = prop;
                     self.settings.extra.insert(
                         EXTRA_KEY_VISIT_PROP.to_string(),
                         Value::String(prop.as_wire_str().to_string()),
                     );
-                    if self.visit.phase == VisitSessionPhase::Visiting {
+                    if let Some(guest) = &mut self.guest {
+                        self.visit.guest_prop = prop;
+                        guest.set_prop(prop);
+                    }
+                    if guest_changed && self.effective_visible() {
+                        if let Some(fx) = self.update_guest_scene_effect() {
+                            effects.push(fx);
+                        }
+                    }
+                    if my_changed && self.visit.phase == VisitSessionPhase::Visiting {
                         effects.push(DaemonEffect::visit(VisitCommand::SendProp {
                             prop: VisitWireProp::from(prop),
                             detach: false,
@@ -2950,6 +3211,23 @@ impl DaemonCore {
     }
 }
 
+/// Build CLI arguments passed when spawning the on-demand `--panel` child process.
+pub fn build_panel_spawn_args(
+    socket_path: &Path,
+    tab: Option<PanelTabTarget>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("--panel"),
+        std::ffi::OsString::from("--socket"),
+        socket_path.as_os_str().to_os_string(),
+    ];
+    if let Some(target) = tab {
+        args.push(std::ffi::OsString::from("--tab"));
+        args.push(std::ffi::OsString::from(target.as_str()));
+    }
+    args
+}
+
 /// Manages the single on-demand `--panel` `Panel Process` child PID, avoiding duplicate spawns
 /// and reaping exited children cleanly (`try_wait`) so zero zombie processes linger.
 pub struct PanelProcessManager {
@@ -2986,34 +3264,47 @@ impl PanelProcessManager {
         }
     }
 
-    /// Spawn `current_exe() --panel --socket <socket_path>` if no `--panel` child or connected
-    /// IPC client is already active.
-    pub fn open_panel(&mut self, ipc_server: &PanelIpcServer) -> io::Result<bool> {
+    /// Spawn `current_exe() --panel --socket <socket_path> [--tab <tab>]` if no `--panel` child
+    /// or connected IPC client is already active; when a panel is already open, broadcasts
+    /// [`DaemonToPanel::FocusTab`] over the Unix socket so it switches tabs immediately.
+    pub fn open_panel(
+        &mut self,
+        ipc_server: &PanelIpcServer,
+        tab: Option<PanelTabTarget>,
+    ) -> io::Result<bool> {
         self.reap_if_exited();
         if let Some(existing) = &self.active_child {
+            if let Some(target) = tab {
+                ipc_server.broadcast_focus_tab(target);
+            }
             tracing::debug!(
-                "--panel child (pid={}) already active; skipping duplicate spawn",
-                existing.id()
+                "--panel child (pid={}) already active; focused tab={:?}",
+                existing.id(),
+                tab
             );
             return Ok(false);
         }
         if ipc_server.connected_clients() > 0 {
+            if let Some(target) = tab {
+                ipc_server.broadcast_focus_tab(target);
+            }
             tracing::debug!(
-                "--panel client already connected over IPC ({}); skipping duplicate spawn",
-                ipc_server.connected_clients()
+                "--panel client already connected over IPC ({}); focused tab={:?}",
+                ipc_server.connected_clients(),
+                tab
             );
             return Ok(false);
         }
 
         let exe = std::env::current_exe()?;
-        let child = Command::new(exe)
-            .arg("--panel")
-            .arg("--socket")
-            .arg(&self.socket_path)
-            .stdin(Stdio::null())
-            .spawn()?;
+        let args = build_panel_spawn_args(&self.socket_path, tab);
+        let child = Command::new(exe).args(args).stdin(Stdio::null()).spawn()?;
 
-        tracing::info!("spawned --panel child process (pid={})", child.id());
+        tracing::info!(
+            "spawned --panel child process (pid={}, tab={:?})",
+            child.id(),
+            tab
+        );
         self.active_child = Some(child);
         Ok(true)
     }
@@ -3450,8 +3741,8 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 DaemonEffect::BroadcastSnapshot => {
                     need_broadcast = true;
                 }
-                DaemonEffect::OpenPanel => {
-                    if let Err(err) = panel_mgr.open_panel(ipc_server) {
+                DaemonEffect::OpenPanel { tab } => {
+                    if let Err(err) = panel_mgr.open_panel(ipc_server, tab) {
                         tracing::warn!("failed spawning --panel child process: {err}");
                     }
                 }
@@ -4945,11 +5236,22 @@ mod tests {
     fn tray_actions_orchestrate_show_hide_mute_breed_expression_while_right_click_opens_panel() {
         let mut core = sample_core_with_extra();
 
-        // Right-clicking pet Overlay Surface continues opening Panel Process
-        let right_click_fx = core.on_wayland_event(WaylandEvent::OpenPanelRequested {
+        // Right-clicking pet Overlay Surface opens in-daemon xdg_popup Pet Context Menu,
+        // while TrayAction::OpenPanel opens the Panel Process.
+        let right_click_fx = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
             surface: SurfaceId::Main,
+            x: 160.0,
+            y: 170.0,
+            serial: 42,
         });
-        assert_eq!(right_click_fx, vec![DaemonEffect::OpenPanel]);
+        assert!(right_click_fx.iter().any(|fx| matches!(
+            fx,
+            DaemonEffect::Shell(cmd) if matches!(cmd.as_ref(), ShellCommand::OpenContextMenu { surface: SurfaceId::Main, serial: 42, .. })
+        )));
+        assert_eq!(
+            core.on_tray_action(TrayAction::OpenPanel),
+            vec![DaemonEffect::open_panel()]
+        );
 
         // Attach a guest to verify Show/Hide unmaps & restores both Main and VisitGuest at 0 FPS
         let room = VisitRoomInfo {
@@ -6141,5 +6443,394 @@ mod tests {
                 format!(r#"{{"game":"{fname}","untouched":true}}"#)
             );
         }
+    }
+
+    #[test]
+    fn pet_context_menu_dismisses_inline_chat_respects_click_through_lock_and_dispatches_main_and_guest_actions(
+    ) {
+        use kurocat_core::{all_breeds, ContextMenuEntry, ContextMenuKey, ContextMenuSection};
+
+        let mut core = sample_core_with_extra();
+        let _ = core.on_wayland_event(WaylandEvent::OutputLogicalSizeChanged {
+            width: 1920,
+            height: 1080,
+        });
+        core.settings.x = Some(600);
+        core.settings.y = Some(400);
+
+        // 1. Click-through lock prevents opening the Pet Context Menu
+        let _ = core.on_panel_command(PanelCommand::SetClickThroughLocked { locked: true });
+        assert!(core
+            .on_wayland_event(WaylandEvent::ContextMenuRequested {
+                surface: SurfaceId::Main,
+                x: 150.0,
+                y: 160.0,
+                serial: 10,
+            })
+            .is_empty());
+        assert!(core.active_context_menu.is_none());
+        let _ = core.on_panel_command(PanelCommand::SetClickThroughLocked { locked: false });
+
+        // 2. Open inline chat on Main, then right-click -> automatically dismisses unsubmitted inline chat!
+        let open_chat_fx = core.on_wayland_event(WaylandEvent::SurfaceClicked {
+            surface: SurfaceId::Main,
+            zone: HitZone::Keyboard,
+        });
+        assert!(
+            open_chat_fx.contains(&DaemonEffect::shell(ShellCommand::SetInlineChat {
+                surface: SurfaceId::Main,
+                active: true,
+            }))
+        );
+        assert_eq!(core.active_inline_chat, Some(SurfaceId::Main));
+
+        let open_menu_fx = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
+            surface: SurfaceId::Main,
+            x: 148.0,
+            y: 172.0,
+            serial: 77,
+        });
+        assert_eq!(core.active_inline_chat, None);
+        assert!(
+            core.pet.active_bubble.is_none(),
+            "dismissing inline chat on right-click must not submit any speech bubble"
+        );
+        assert_eq!(
+            open_menu_fx[0],
+            DaemonEffect::shell(ShellCommand::SetInlineChat {
+                surface: SurfaceId::Main,
+                active: false,
+            })
+        );
+        assert!(matches!(
+            &open_menu_fx[1],
+            DaemonEffect::Shell(cmd) if matches!(
+                cmd.as_ref(),
+                ShellCommand::OpenContextMenu {
+                    surface: SurfaceId::Main,
+                    serial: 77,
+                    ..
+                }
+            )
+        ));
+
+        // Helper to click an action row by predicate on a freshly opened Main or Guest context menu
+        let click_action_on = |core: &mut DaemonCore,
+                               surface: SurfaceId,
+                               expand: Option<ContextMenuSection>,
+                               target_action: ContextMenuAction|
+         -> Vec<DaemonEffect> {
+            let _ = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
+                surface,
+                x: 120.0,
+                y: 130.0,
+                serial: 99,
+            });
+            if let Some(sec) = expand {
+                let (_, menu) = core.active_context_menu.as_ref().expect("menu open");
+                let layout = layout_context_menu(menu);
+                let header_idx = menu
+                    .entries()
+                    .iter()
+                    .position(|e| {
+                        e.as_item()
+                            .is_some_and(|i| i.action == ContextMenuAction::ToggleSection(sec))
+                    })
+                    .expect("section header");
+                let r = layout.row_rect(header_idx).unwrap();
+                let expand_fx = core.on_wayland_event(WaylandEvent::ContextMenuPointerClick {
+                    x: f64::from(r.x + 20),
+                    y: f64::from(r.y + r.height / 2),
+                });
+                assert!(
+                    core.active_context_menu.is_some(),
+                    "toggling inline accordion must keep single popup open"
+                );
+                assert!(expand_fx.iter().any(|fx| matches!(
+                        fx,
+                        DaemonEffect::Shell(cmd) if matches!(cmd.as_ref(), ShellCommand::UpdateContextMenu { .. })
+                    )));
+            }
+            let (_, menu) = core.active_context_menu.as_ref().expect("menu open");
+            let layout = layout_context_menu(menu);
+            let idx = menu
+                .entries()
+                .iter()
+                .position(|e| matches!(e, ContextMenuEntry::Item(i) if i.action == target_action))
+                .unwrap_or_else(|| panic!("missing menu action {target_action:?}"));
+            let r = layout.row_rect(idx).unwrap();
+            let fx = core.on_wayland_event(WaylandEvent::ContextMenuPointerClick {
+                x: f64::from(r.x + 24),
+                y: f64::from(r.y + r.height / 2),
+            });
+            assert!(
+                core.active_context_menu.is_none(),
+                "selecting leaf action {target_action:?} must dismiss menu"
+            );
+            assert!(fx.contains(&DaemonEffect::shell(ShellCommand::CloseContextMenu)));
+            fx
+        };
+
+        // 3. Main cat menu: Open Settings / Wardrobe / Visit deep-link PanelTabTarget
+        for tab in [
+            PanelTabTarget::Settings,
+            PanelTabTarget::Wardrobe,
+            PanelTabTarget::Visit,
+        ] {
+            let fx = click_action_on(
+                &mut core,
+                SurfaceId::Main,
+                None,
+                ContextMenuAction::OpenPanelTab(tab),
+            );
+            assert!(fx.contains(&DaemonEffect::open_panel_tab(tab)));
+        }
+
+        // Toggle 2D -> 3D -> 2D
+        assert_eq!(core.active_render_mode, RenderMode::TwoD);
+        let fx_3d = click_action_on(
+            &mut core,
+            SurfaceId::Main,
+            None,
+            ContextMenuAction::SetRenderMode(RenderMode::ThreeD),
+        );
+        assert!(fx_3d.contains(&DaemonEffect::SetRenderMode(RenderMode::ThreeD)));
+        assert_eq!(core.active_render_mode, RenderMode::ThreeD);
+        let fx_2d = click_action_on(
+            &mut core,
+            SurfaceId::Main,
+            None,
+            ContextMenuAction::SetRenderMode(RenderMode::TwoD),
+        );
+        assert!(fx_2d.contains(&DaemonEffect::SetRenderMode(RenderMode::TwoD)));
+        assert_eq!(core.active_render_mode, RenderMode::TwoD);
+
+        // Inline Breed picker (all 8 breeds) & Inline Expression picker (all 8 expressions)
+        for breed in all_breeds() {
+            let _ = click_action_on(
+                &mut core,
+                SurfaceId::Main,
+                Some(ContextMenuSection::Breed),
+                ContextMenuAction::SetBreed(breed.id.to_string()),
+            );
+            assert_eq!(core.settings.cat_breed, breed.id);
+        }
+        for expr in PetExpression::ALL {
+            let _ = click_action_on(
+                &mut core,
+                SurfaceId::Main,
+                Some(ContextMenuSection::Expression),
+                ContextMenuAction::SetExpression(expr),
+            );
+            assert_eq!(core.pet.expression, expr);
+        }
+
+        // Pause Input, Mute Audio, Reset Position, Hide Pet, Click-Through Lock, Quit
+        let _ = click_action_on(
+            &mut core,
+            SurfaceId::Main,
+            None,
+            ContextMenuAction::SetPaused(true),
+        );
+        assert!(core.pet.paused);
+        let _ = click_action_on(
+            &mut core,
+            SurfaceId::Main,
+            None,
+            ContextMenuAction::SetSoundMuted(true),
+        );
+        assert!(core.settings.sound_muted);
+        let _ = click_action_on(
+            &mut core,
+            SurfaceId::Main,
+            None,
+            ContextMenuAction::ResetPosition,
+        );
+        assert_eq!((core.settings.x, core.settings.y), (None, None));
+
+        // Keyboard navigation (`Down` -> `Enter` on row 0 Open Settings; `Escape` dismiss)
+        let _ = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
+            surface: SurfaceId::Main,
+            x: 80.0,
+            y: 90.0,
+            serial: 101,
+        });
+        let _ = core.on_wayland_event(WaylandEvent::ContextMenuKey {
+            key: ContextMenuKey::Down,
+        });
+        let key_act_fx = core.on_wayland_event(WaylandEvent::ContextMenuKey {
+            key: ContextMenuKey::Activate,
+        });
+        assert!(key_act_fx.contains(&DaemonEffect::open_panel_tab(PanelTabTarget::Settings)));
+        assert!(core.active_context_menu.is_none());
+
+        let _ = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
+            surface: SurfaceId::Main,
+            x: 80.0,
+            y: 90.0,
+            serial: 102,
+        });
+        let esc_fx = core.on_wayland_event(WaylandEvent::ContextMenuKey {
+            key: ContextMenuKey::Escape,
+        });
+        assert_eq!(
+            esc_fx,
+            vec![DaemonEffect::shell(ShellCommand::CloseContextMenu)]
+        );
+        assert!(core.active_context_menu.is_none());
+
+        let _ = click_action_on(&mut core, SurfaceId::Main, None, ContextMenuAction::HidePet);
+        assert!(!core.pet_visible);
+        let _ = core.on_panel_command(PanelCommand::SetPetVisible { visible: true });
+
+        let quit_fx = click_action_on(&mut core, SurfaceId::Main, None, ContextMenuAction::Quit);
+        assert!(quit_fx.contains(&DaemonEffect::Shutdown));
+
+        // 4. Guest cat menu: attach VisitGuest and test Pet Guest, 6 CompanionProps, 7 GuestDockModes,
+        //    Guest Typing Feedback toggle, Open Visit Panel, and Disconnect Visit!
+        let room = VisitRoomInfo {
+            room_id: "room-ctx-guest".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "糯米".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+        assert!(core.guest.is_some());
+
+        let pet_guest_fx = click_action_on(
+            &mut core,
+            SurfaceId::VisitGuest,
+            None,
+            ContextMenuAction::PetGuest,
+        );
+        assert!(pet_guest_fx.contains(&DaemonEffect::PlaySound(SoundCue::PetClick)));
+        assert!(
+            pet_guest_fx.contains(&DaemonEffect::visit(VisitCommand::SendPet {
+                kind: VisitPetKind::Head,
+            }))
+        );
+
+        for prop in CompanionProp::ALL {
+            let _ = click_action_on(
+                &mut core,
+                SurfaceId::VisitGuest,
+                Some(ContextMenuSection::CompanionProp),
+                ContextMenuAction::SetCompanionProp(prop),
+            );
+            assert_eq!(core.visit.my_prop, prop);
+            assert_eq!(core.visit.guest_prop, prop);
+            assert_eq!(core.guest.as_ref().unwrap().prop, prop);
+        }
+
+        for mode in GuestDockMode::ALL {
+            let _ = click_action_on(
+                &mut core,
+                SurfaceId::VisitGuest,
+                Some(ContextMenuSection::DockMode),
+                ContextMenuAction::SetDockMode(mode),
+            );
+            assert_eq!(core.visit.dock_mode, mode);
+            assert_eq!(core.guest.as_ref().unwrap().dock_mode, mode);
+        }
+
+        let prev_typing = core.settings.visit_guest_show_typing;
+        let _ = click_action_on(
+            &mut core,
+            SurfaceId::VisitGuest,
+            None,
+            ContextMenuAction::SetGuestTypingFeedback(!prev_typing),
+        );
+        assert_eq!(core.settings.visit_guest_show_typing, !prev_typing);
+
+        let open_visit_fx = click_action_on(
+            &mut core,
+            SurfaceId::VisitGuest,
+            None,
+            ContextMenuAction::OpenPanelTab(PanelTabTarget::Visit),
+        );
+        assert!(open_visit_fx.contains(&DaemonEffect::open_panel_tab(PanelTabTarget::Visit)));
+
+        let disc_fx = click_action_on(
+            &mut core,
+            SurfaceId::VisitGuest,
+            None,
+            ContextMenuAction::DisconnectVisit,
+        );
+        assert!(core.guest.is_none());
+        assert_eq!(core.visit.phase, VisitSessionPhase::Idle);
+        assert!(disc_fx.contains(&DaemonEffect::shell(ShellCommand::DetachGuest)));
+        assert!(disc_fx.contains(&DaemonEffect::visit(VisitCommand::Disconnect)));
+    }
+
+    #[tokio::test]
+    async fn panel_process_manager_builds_tab_cli_args_and_focuses_connected_panel_over_ipc() {
+        use kurocat_panel::{PanelIpcClient, PanelIpcEvent};
+
+        let sock = PathBuf::from("/tmp/kurocat-test-args.sock");
+        assert_eq!(
+            build_panel_spawn_args(&sock, None),
+            vec![
+                std::ffi::OsString::from("--panel"),
+                std::ffi::OsString::from("--socket"),
+                std::ffi::OsString::from("/tmp/kurocat-test-args.sock"),
+            ]
+        );
+        assert_eq!(
+            build_panel_spawn_args(&sock, Some(PanelTabTarget::Wardrobe)),
+            vec![
+                std::ffi::OsString::from("--panel"),
+                std::ffi::OsString::from("--socket"),
+                std::ffi::OsString::from("/tmp/kurocat-test-args.sock"),
+                std::ffi::OsString::from("--tab"),
+                std::ffi::OsString::from("wardrobe"),
+            ]
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live_sock = dir.path().join("kurocat-mgr-focus.sock");
+        let mut server = PanelIpcServer::bind_at(&live_sock, DaemonSnapshot::default())
+            .expect("bind PanelIpcServer");
+        let mut client = PanelIpcClient::connect_at_async(&live_sock)
+            .await
+            .expect("connect PanelIpcClient");
+
+        // Drain initial welcome snapshot so server registers connected_clients == 1
+        let first = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, PanelIpcEvent::Snapshot(_)));
+        assert_eq!(server.connected_clients(), 1);
+
+        // Calling open_panel while a client is already connected skips spawning (`Ok(false)`)
+        // and immediately pushes `FocusTab(Visit)` over the Unix socket!
+        let mut mgr = PanelProcessManager::new(live_sock);
+        let spawned = mgr
+            .open_panel(&server, Some(PanelTabTarget::Visit))
+            .expect("open_panel");
+        assert!(!spawned);
+
+        let focused_ev = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(focused_ev, PanelIpcEvent::FocusTab(PanelTabTarget::Visit));
+
+        client.disconnect();
+        server.shutdown();
     }
 }

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use kurocat_core::PanelTabTarget;
 use thiserror::Error;
 
 /// Parsed top-level execution mode for `kurocat-wayland`.
@@ -11,7 +12,10 @@ pub enum AppCommand {
     /// Default mode: run the lightweight Wayland resident daemon.
     RunDaemon { socket_path: Option<PathBuf> },
     /// `--panel` mode: run the on-demand `iced` `Panel Process` over Unix domain socket IPC.
-    RunPanel { socket_path: Option<PathBuf> },
+    RunPanel {
+        socket_path: Option<PathBuf>,
+        initial_tab: Option<PanelTabTarget>,
+    },
     /// `--help` / `-h`: print concise usage help and exit `0`.
     PrintHelp,
     /// `--version` / `-V`: print version string and exit `0`.
@@ -23,6 +27,12 @@ pub enum AppCommand {
 pub enum CliError {
     #[error("missing file path after `--socket`")]
     MissingSocketValue,
+    #[error("missing tab name after `--tab` (expected `settings`, `wardrobe`, or `visit`)")]
+    MissingTabValue,
+    #[error("invalid `--tab` value `{0}` (expected `settings`, `wardrobe`, or `visit`)")]
+    InvalidTabValue(String),
+    #[error("`--tab` can only be used together with `--panel`")]
+    TabRequiresPanel,
     #[error("unrecognized argument `{0}` (try `kurocat-wayland --help`)")]
     UnknownArg(String),
 }
@@ -39,6 +49,7 @@ where
 
     let mut panel_mode = false;
     let mut socket_path: Option<PathBuf> = None;
+    let mut initial_tab: Option<PanelTabTarget> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -46,6 +57,27 @@ where
             "-V" | "--version" => return Ok(AppCommand::PrintVersion),
             "--panel" => {
                 panel_mode = true;
+            }
+            "--tab" => {
+                let raw = iter.next().ok_or(CliError::MissingTabValue)?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::MissingTabValue);
+                }
+                initial_tab = Some(
+                    PanelTabTarget::from_arg_str(trimmed)
+                        .ok_or_else(|| CliError::InvalidTabValue(trimmed.to_string()))?,
+                );
+            }
+            _ if arg.starts_with("--tab=") => {
+                let val = arg.trim_start_matches("--tab=").trim();
+                if val.is_empty() {
+                    return Err(CliError::MissingTabValue);
+                }
+                initial_tab = Some(
+                    PanelTabTarget::from_arg_str(val)
+                        .ok_or_else(|| CliError::InvalidTabValue(val.to_string()))?,
+                );
             }
             "--socket" => {
                 let raw = iter.next().ok_or(CliError::MissingSocketValue)?;
@@ -67,7 +99,12 @@ where
     }
 
     if panel_mode {
-        Ok(AppCommand::RunPanel { socket_path })
+        Ok(AppCommand::RunPanel {
+            socket_path,
+            initial_tab,
+        })
+    } else if initial_tab.is_some() {
+        Err(CliError::TabRequiresPanel)
     } else {
         Ok(AppCommand::RunDaemon { socket_path })
     }
@@ -89,7 +126,8 @@ USAGE:
     kurocat-wayland [OPTIONS]
 
 OPTIONS:
-    --panel              Run the on-demand Settings & Visit Panel Process (exits when closed)
+    --panel              Run the on-demand Settings, Wardrobe & Visit Panel Process (exits when closed)
+    --tab <TAB>          Initial tab for `--panel`: `settings`, `wardrobe`, or `visit`
     --socket <PATH>      Override Unix domain IPC socket path (default: $XDG_RUNTIME_DIR/kurocat-wayland.sock)
     -h, --help           Print this help message and exit
     -V, --version        Print version information and exit
@@ -108,15 +146,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_daemon_and_panel_modes() {
+    fn parses_default_daemon_and_panel_modes_including_tab_deep_linking() {
         assert_eq!(
             parse_args(["kurocat-wayland"]),
             Ok(AppCommand::RunDaemon { socket_path: None })
         );
         assert_eq!(
             parse_args(["kurocat-wayland", "--panel"]),
-            Ok(AppCommand::RunPanel { socket_path: None })
+            Ok(AppCommand::RunPanel {
+                socket_path: None,
+                initial_tab: None,
+            })
         );
+        for (raw, expected) in [
+            ("settings", PanelTabTarget::Settings),
+            ("wardrobe", PanelTabTarget::Wardrobe),
+            ("visit", PanelTabTarget::Visit),
+            ("WARDROBE", PanelTabTarget::Wardrobe),
+        ] {
+            assert_eq!(
+                parse_args(["kurocat-wayland", "--panel", "--tab", raw]),
+                Ok(AppCommand::RunPanel {
+                    socket_path: None,
+                    initial_tab: Some(expected),
+                })
+            );
+            assert_eq!(
+                parse_args([
+                    "kurocat-wayland",
+                    "--panel",
+                    &format!("--tab={raw}"),
+                    "--socket=/tmp/custom.sock",
+                ]),
+                Ok(AppCommand::RunPanel {
+                    socket_path: Some(PathBuf::from("/tmp/custom.sock")),
+                    initial_tab: Some(expected),
+                })
+            );
+        }
         assert_eq!(
             parse_args([
                 "kurocat-wayland",
@@ -126,12 +193,7 @@ mod tests {
             ]),
             Ok(AppCommand::RunPanel {
                 socket_path: Some(PathBuf::from("/run/user/1000/kurocat-test.sock")),
-            })
-        );
-        assert_eq!(
-            parse_args(["kurocat-wayland", "--socket=/tmp/custom.sock", "--panel"]),
-            Ok(AppCommand::RunPanel {
-                socket_path: Some(PathBuf::from("/tmp/custom.sock")),
+                initial_tab: None,
             })
         );
         assert_eq!(
@@ -167,11 +229,12 @@ mod tests {
 
         assert!(version_text().starts_with("kurocat-wayland "));
         assert!(help_text().contains("--panel"));
+        assert!(help_text().contains("--tab <TAB>"));
         assert!(help_text().contains("--socket <PATH>"));
     }
 
     #[test]
-    fn rejects_missing_socket_path_and_unknown_flags() {
+    fn rejects_missing_or_invalid_tab_socket_and_unknown_flags() {
         assert_eq!(
             parse_args(["kurocat-wayland", "--socket"]),
             Err(CliError::MissingSocketValue)
@@ -183,6 +246,22 @@ mod tests {
         assert_eq!(
             parse_args(["kurocat-wayland", "--socket", "   "]),
             Err(CliError::MissingSocketValue)
+        );
+        assert_eq!(
+            parse_args(["kurocat-wayland", "--panel", "--tab"]),
+            Err(CliError::MissingTabValue)
+        );
+        assert_eq!(
+            parse_args(["kurocat-wayland", "--panel", "--tab="]),
+            Err(CliError::MissingTabValue)
+        );
+        assert_eq!(
+            parse_args(["kurocat-wayland", "--panel", "--tab", "bogus"]),
+            Err(CliError::InvalidTabValue("bogus".to_string()))
+        );
+        assert_eq!(
+            parse_args(["kurocat-wayland", "--tab", "wardrobe"]),
+            Err(CliError::TabRequiresPanel)
         );
         assert_eq!(
             parse_args(["kurocat-wayland", "--unknown-flag"]),
