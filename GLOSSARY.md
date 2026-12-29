@@ -13,8 +13,12 @@ Automatic fallback from an **Overlay Surface** to a borderless transparent `xdg_
 _Avoid_: X11 fallback, XWayland mode, degraded mode
 
 **Panel Process**:
-An on-demand `--panel` child instance of the single binary running an `iced` utility window (Settings and Visit management) over a local Unix socket, exiting cleanly when closed so zero UI memory stays resident.
-_Avoid_: Side menu, popover, webview settings
+An on-demand `--panel` child instance of the single binary running an `iced` utility window (Settings, Wardrobe, and Visit management) over a local Unix socket, exiting cleanly when closed so zero UI memory stays resident.
+_Avoid_: Side menu, popover, webview settings, menu window
+
+**Pet Context Menu**:
+A lightweight, borderless right-click shortcut menu anchored directly to a pet's **Overlay Surface** for instant actions and toggles, dismissing automatically on selection or outside click while delegating full configuration to the **Panel Process**.
+_Avoid_: Right-click window, side panel, tray menu, floating settings
 
 **CatPose**:
 The deterministic, renderer-agnostic animation posture (deformable spine curve, spring-driven head/ear/eye/paw/tail state, and micro-expressions) produced by the pet state machine and consumed identically by both 2D and 3D renderers.
@@ -37,15 +41,15 @@ The user's optional persistent monitor binding (`displayId`) for an **Overlay Su
 _Avoid_: Monitor lock, screen index, display pin
 
 **Compositor Awareness**:
-Optional compositor-specific IPC integration (starting with Niri `$NIRI_SOCKET` `event-stream`) that detects fullscreen windows, overview mode, and user-configured hidden apps to temporarily unmap the **Overlay Surface** at 0 FPS and restore it cleanly afterward.
-_Avoid_: Window sniffer, game mode hack, active-window poller
+Optional integration with Wayland foreign-toplevel protocols and compositor-specific IPC (such as Niri `$NIRI_SOCKET` `event-stream`) that detects fullscreen windows, overview mode, and user-configured hidden apps to temporarily unmap the **Overlay Surface** at 0 FPS and restore it cleanly afterward.
+_Avoid_: Window sniffer, game mode hack, active-window poller, Niri-only hide
 
 **Drop-In Profile**:
 Lossless sharing of `~/.config/kuro-cat-pet/settings.json`, `.client-uid`, and (`v0.2.0`+) `wardrobe.json` with official KuroCat via `#[serde(flatten)]` preservation of unknown fields, without touching unimplemented mini-game data files.
 _Avoid_: Separate profile, config migration
 
 **Wardrobe Loadout**:
-The user's equipped 3D accessories (`headTop`, `face`, `neck`, `headset`, slot colors, and anchor transforms) persisted losslessly in `~/.config/kuro-cat-pet/wardrobe.json` alongside heavy `.glb` packages in `wardrobe-accessories/`.
+The user's equipped accessories (`headTop`, `face`, `neck`, `headset`), local custom sidecars (3D `.glb`, `procedural_3d`, and 2D stickers), slot colors, and anchor transforms persisted losslessly in `~/.config/kuro-cat-pet/wardrobe.json` and `wardrobe-accessories/`, rendered across 2D and 3D and synced for built-in items during Visit sessions.
 _Avoid_: Skin config, hat list, cosmetic state
 
 **Overlay Quad**:

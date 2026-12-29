@@ -10,7 +10,7 @@
     <a href="https://github.com/qianyiai/KuroCat"><img src="https://img.shields.io/badge/Upstream-qianyiai%2FKuroCat-d4f044?style=flat-square&amp;labelColor=18181b&amp;logo=github&amp;logoColor=ffffff" alt="Official Upstream Repo" height="22" /></a>
     <a href="https://github.com/CatZera/kurocat-wayland/releases/latest"><img src="https://img.shields.io/github/v/release/CatZera/kurocat-wayland?style=flat-square&amp;color=38bdf8&amp;labelColor=18181b" alt="Latest Release" height="22" /></a>
     <a href="https://github.com/CatZera/kurocat-wayland/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/CatZera/kurocat-wayland/ci.yml?branch=wayland&amp;style=flat-square&amp;label=CI&amp;labelColor=18181b" alt="CI Status" height="22" /></a>
-    <a href="https://aur.archlinux.org/packages/kurocat-wayland-bin"><img src="https://img.shields.io/badge/AUR-kurocat--wayland--bin-1793d1?style=flat-square&amp;labelColor=18181b&amp;logo=archlinux&amp;logoColor=1793d1" alt="AUR Package" height="22" /></a>
+    <a href="#install"><img src="https://img.shields.io/badge/AUR-coming%20in%20v0.3.0-1793d1?style=flat-square&amp;labelColor=18181b&amp;logo=archlinux&amp;logoColor=1793d1" alt="AUR Package Coming in v0.3.0" height="22" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/CatZera/kurocat-wayland?style=flat-square&amp;color=22c55e&amp;labelColor=18181b" alt="MIT License" height="22" /></a>
     <img src="https://img.shields.io/badge/Linux-Wayland%20Native-a78bfa?style=flat-square&amp;labelColor=18181b&amp;logo=linux&amp;logoColor=ffffff" alt="Linux Wayland Native" height="22" />
   </p>
@@ -116,14 +116,30 @@
 
 ## 📦 快速安装 · Installation
 
-### Arch Linux (AUR)
+### Arch Linux（当前 `v0.2.0` 本地 `makepkg` · AUR 将随 `v0.3.0` 正式上架）
+
+> [!NOTE]
+> **`paru -S kurocat-wayland-bin` / `paru -S kurocat-wayland` 将随 `v0.3.0` 首次推送至 AUR**（届时同步补齐右键快捷弹出菜单、2D/3D 装扮对齐、更多 3D 细节与多合成器适配，并解除与官方 `kurocat-pet-bin` 的包冲突）。
+> 当前 `v0.2.0` 可直接用仓库内已校验好的 PKGBUILD 一键本地打包安装，或直接下载 GitHub Release 预编译包运行：
 
 ```bash
+# 方式 1：使用仓库内 PKGBUILD 本地安装（推荐 Arch Linux，自动处理依赖与桌面图标）
+git clone https://github.com/CatZera/kurocat-wayland.git
+cd kurocat-wayland/packaging/arch
+
 # 预编译二进制包（推荐 x86_64，免编译极速安装）
-paru -S kurocat-wayland-bin
+makepkg -si -p PKGBUILD-bin
 
 # 或从源码构建（支持 x86_64 / aarch64）
-paru -S kurocat-wayland
+makepkg -si
+```
+
+### 通用 Linux (`x86_64` GitHub Release 预编译包)
+
+```bash
+curl -LO https://github.com/CatZera/kurocat-wayland/releases/download/v0.2.0/kurocat-wayland-v0.2.0-x86_64-linux.tar.gz
+tar -xzf kurocat-wayland-v0.2.0-x86_64-linux.tar.gz
+./bin/kurocat-wayland
 ```
 
 > 3D 渲染模式需要可选运行时驱动 `mesa` 与 `libglvnd`（未安装时自动以 2D 模式运行）。
