@@ -2,7 +2,9 @@
 //! layer Z-order, edge-peek margin clamping, `(0, 0)` origin recovery,
 //! `wp_fractional_scale_v1` buffer sizing, and `Grab Coordinate Mode` auto-probing.
 
-use kurocat_core::{normalize_scale, GrabCoordinateMode, GuestDockMode};
+use std::time::{Duration, Instant};
+
+use kurocat_core::{normalize_scale, GrabCoordinateMode, GuestDockMode, OverlayMode};
 use kurocat_render::LogicalRect;
 use smithay_client_toolkit::shell::wlr_layer::Layer;
 
@@ -29,6 +31,34 @@ pub const BESIDE_DOCK_GAP_LOGICAL_PX: i32 = 12;
 
 /// Default screen-edge padding in `GuestDockMode::EdgeLeft` / `GuestDockMode::EdgeRight`.
 pub const EDGE_DOCK_PADDING_LOGICAL_PX: i32 = 12;
+
+/// Brief grace window keeping an active wlroots `LiveSurfaceOrigin` / `Unprobed` layer drag armed
+/// across transient `wl_pointer.leave` events during rapid cursor motion before the compositor
+/// applies the expanded drag input region or updated layer margins.
+pub const DRAG_LEAVE_GRACE_DURATION: Duration = Duration::from_millis(250);
+
+/// Policy outcome when `wl_pointer.leave` arrives on a surface with an active button-1 drag session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragLeaveDecision {
+    /// Keep the drag session armed until `deadline`, resuming seamlessly if `Enter` / `Motion`
+    /// arrives before expiry and finalizing cleanly if the pointer remains outside past `deadline`.
+    HoldInGrace { deadline: Instant },
+    /// Immediately finish or cancel the drag session.
+    EndImmediately,
+}
+
+/// Clamp an optional `calloop` poll timeout against an optional pending drag-leave grace remaining duration.
+#[inline]
+pub fn clamp_poll_timeout_for_drag_grace(
+    poll_timeout: Option<Duration>,
+    grace_remaining: Option<Duration>,
+) -> Option<Duration> {
+    match (poll_timeout, grace_remaining) {
+        (Some(poll), Some(rem)) => Some(poll.min(rem)),
+        (None, Some(rem)) => Some(rem),
+        (other, None) => other,
+    }
+}
 
 /// Logical identifier for each managed Wayland pet surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -500,6 +530,7 @@ pub struct LayerDragSession {
     crossed_threshold: bool,
     probe: Option<ProbeBaseline>,
     live_step_in_flight: bool,
+    pending_leave_since: Option<Instant>,
 }
 
 impl LayerDragSession {
@@ -512,6 +543,7 @@ impl LayerDragSession {
             crossed_threshold: false,
             probe: None,
             live_step_in_flight: false,
+            pending_leave_since: None,
         }
     }
 
@@ -525,6 +557,68 @@ impl LayerDragSession {
     #[inline]
     pub const fn committed_pos(&self) -> (i32, i32) {
         self.committed_pos
+    }
+
+    /// Returns `true` while holding the drag armed across a transient wlroots `wl_pointer.leave`.
+    #[inline]
+    pub const fn is_pending_leave(&self) -> bool {
+        self.pending_leave_since.is_some()
+    }
+
+    /// Remaining grace duration before a pending `wl_pointer.leave` finalizes the drag (`Duration::ZERO` once expired).
+    #[inline]
+    pub fn pending_leave_remaining(&self, now: Instant, grace: Duration) -> Option<Duration> {
+        let since = self.pending_leave_since?;
+        let elapsed = now.saturating_duration_since(since);
+        Some(grace.saturating_sub(elapsed))
+    }
+
+    /// Returns `true` when a pending `wl_pointer.leave` has exceeded `grace` without re-entry or motion.
+    #[inline]
+    pub fn has_leave_grace_expired(&self, now: Instant, grace: Duration) -> bool {
+        self.pending_leave_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= grace)
+    }
+
+    /// Handle `wl_pointer.leave` during an active button-1 drag session.
+    ///
+    /// On `OverlayMode::OverlaySurface` under `LiveSurfaceOrigin` or `Unprobed`, rapid cursor motion
+    /// on wlroots can transiently outrun the surface's live margin or compact hit-mask before the
+    /// compositor processes `set_margin` / expanded `set_input_region`; holding the drag armed for
+    /// `grace` (`~250ms`) lets quick `Enter` / `Motion` re-entry continue 1:1 dragging cleanly.
+    pub fn on_pointer_leave(
+        &mut self,
+        now: Instant,
+        overlay_mode: OverlayMode,
+        coord_mode: GrabCoordinateMode,
+        grace: Duration,
+    ) -> DragLeaveDecision {
+        if overlay_mode == OverlayMode::OverlaySurface
+            && matches!(
+                coord_mode,
+                GrabCoordinateMode::LiveSurfaceOrigin | GrabCoordinateMode::Unprobed
+            )
+            && !grace.is_zero()
+        {
+            let since = *self.pending_leave_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= grace {
+                self.pending_leave_since = None;
+                DragLeaveDecision::EndImmediately
+            } else {
+                DragLeaveDecision::HoldInGrace {
+                    deadline: since + grace,
+                }
+            }
+        } else {
+            self.pending_leave_since = None;
+            DragLeaveDecision::EndImmediately
+        }
+    }
+
+    /// Clear any pending `wl_pointer.leave` grace timer when the pointer re-enters the surface.
+    #[inline]
+    pub fn on_pointer_reenter(&mut self) {
+        self.pending_leave_since = None;
     }
 
     /// Notify the drag tracker that the compositor processed the most recent margin commit
@@ -545,6 +639,7 @@ impl LayerDragSession {
         mon_size: (f64, f64),
         coord_mode: &mut GrabCoordinateMode,
     ) -> DragStepOutcome {
+        self.pending_leave_since = None;
         let mut outcome = DragStepOutcome {
             just_started_drag: false,
             detected_mode: None,
@@ -1134,5 +1229,118 @@ mod tests {
             }
             assert_eq!(mode, GrabCoordinateMode::LiveSurfaceOrigin);
         }
+    }
+
+    #[test]
+    fn wlroots_live_surface_origin_and_unprobed_tolerate_transient_pointer_leave_and_expire_cleanly(
+    ) {
+        let start_margin = (500, 400);
+        let anchor_local = (150.0, 160.0);
+        let win = (315.0, 330.0);
+        let mon = (1920.0, 1080.0);
+        let t0 = Instant::now();
+
+        // 1. LiveSurfaceOrigin fast drag: transient Leave holds in grace, quick re-entry resumes 1:1 tracking!
+        let mut mode = GrabCoordinateMode::LiveSurfaceOrigin;
+        let mut session = LayerDragSession::new(start_margin, anchor_local);
+        let step1 = session.on_motion((240.0, 160.0), win, mon, &mut mode);
+        assert!(step1.just_started_drag);
+        assert_eq!(step1.new_margin, Some((590, 400)));
+
+        // Cursor temporarily outruns surface before margin ack -> Leave arrives at t0 + 10ms
+        let leave_at = t0 + Duration::from_millis(10);
+        assert_eq!(
+            session.on_pointer_leave(
+                leave_at,
+                OverlayMode::OverlaySurface,
+                mode,
+                DRAG_LEAVE_GRACE_DURATION
+            ),
+            DragLeaveDecision::HoldInGrace {
+                deadline: leave_at + DRAG_LEAVE_GRACE_DURATION
+            }
+        );
+        assert!(session.is_pending_leave());
+        assert!(!session.has_leave_grace_expired(
+            leave_at + Duration::from_millis(80),
+            DRAG_LEAVE_GRACE_DURATION
+        ));
+        assert_eq!(
+            clamp_poll_timeout_for_drag_grace(
+                Some(Duration::from_secs(2)),
+                session.pending_leave_remaining(
+                    leave_at + Duration::from_millis(50),
+                    DRAG_LEAVE_GRACE_DURATION
+                )
+            ),
+            Some(Duration::from_millis(200))
+        );
+
+        // Compositor applies margin (590, 400) & re-enters surface at t0 + 25ms with global cursor at (860, 560)
+        // -> surface-local pos = (860 - 590, 560 - 400) = (270.0, 160.0)
+        session.on_compositor_ack();
+        session.on_pointer_reenter();
+        assert!(!session.is_pending_leave());
+        let step2 = session.on_motion((270.0, 160.0), win, mon, &mut mode);
+        // Exact 1:1 target: global (860, 560) - anchor (150, 160) = (710, 400)
+        assert_eq!(step2.new_margin, Some((710, 400)));
+        session.on_compositor_ack();
+
+        // 2. If pointer leaves and stays gone past DRAG_LEAVE_GRACE_DURATION without motion, grace expires cleanly
+        let second_leave = t0 + Duration::from_millis(100);
+        assert!(matches!(
+            session.on_pointer_leave(
+                second_leave,
+                OverlayMode::OverlaySurface,
+                mode,
+                DRAG_LEAVE_GRACE_DURATION
+            ),
+            DragLeaveDecision::HoldInGrace { .. }
+        ));
+        assert!(session.has_leave_grace_expired(
+            second_leave + DRAG_LEAVE_GRACE_DURATION,
+            DRAG_LEAVE_GRACE_DURATION
+        ));
+        assert_eq!(
+            session.pending_leave_remaining(
+                second_leave + DRAG_LEAVE_GRACE_DURATION + Duration::from_millis(15),
+                DRAG_LEAVE_GRACE_DURATION
+            ),
+            Some(Duration::ZERO)
+        );
+
+        // 3. Unprobed pre-threshold fast jump outside compact hit-mask also holds in grace
+        let mut unprobed = LayerDragSession::new(start_margin, anchor_local);
+        assert!(matches!(
+            unprobed.on_pointer_leave(
+                t0,
+                OverlayMode::OverlaySurface,
+                GrabCoordinateMode::Unprobed,
+                DRAG_LEAVE_GRACE_DURATION
+            ),
+            DragLeaveDecision::HoldInGrace { .. }
+        ));
+
+        // 4. FixedGrabOrigin (Smithay/Niri) and GracefulFallback (xdg_toplevel) end immediately on Leave
+        let mut smithay_drag = LayerDragSession::new(start_margin, anchor_local);
+        assert_eq!(
+            smithay_drag.on_pointer_leave(
+                t0,
+                OverlayMode::OverlaySurface,
+                GrabCoordinateMode::FixedGrabOrigin,
+                DRAG_LEAVE_GRACE_DURATION
+            ),
+            DragLeaveDecision::EndImmediately
+        );
+        let mut fallback_drag = LayerDragSession::new(start_margin, anchor_local);
+        assert_eq!(
+            fallback_drag.on_pointer_leave(
+                t0,
+                OverlayMode::GracefulFallback,
+                GrabCoordinateMode::CompositorToplevelMove,
+                DRAG_LEAVE_GRACE_DURATION
+            ),
+            DragLeaveDecision::EndImmediately
+        );
     }
 }

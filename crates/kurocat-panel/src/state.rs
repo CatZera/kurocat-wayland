@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use kurocat_core::animation::PetExpression;
 use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
 use kurocat_core::ipc::{
-    DaemonSnapshot, OverlayMode, PanelCommand, PanelTabTarget, VisitConnectionState,
-    VisitSessionPhase,
+    CompositorAwarenessBackend, DaemonSnapshot, OverlayMode, PanelCommand, PanelTabTarget,
+    VisitConnectionState, VisitSessionPhase,
 };
 use kurocat_core::profile::{
     normalize_display_id, normalize_menu_height, normalize_menu_width, normalize_opacity,
@@ -236,6 +236,20 @@ pub struct StatusBanner {
     pub tone: BannerTone,
     pub title: String,
     pub detail: String,
+}
+
+/// Pure generalized `Compositor Awareness` UI status projected from [`DaemonSnapshot`]
+/// across `NiriIpc`, `ForeignToplevel` (Hyprland/Sway/River/LabWC), and standard `None`
+/// (KDE Plasma 6 `Layer::Top` yield / GNOME `Graceful Fallback`) modes (ADR 0012).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositorAwarenessUiStatus {
+    pub backend: CompositorAwarenessBackend,
+    pub heading: String,
+    pub status_badge: String,
+    pub show_niri_overview_toggle: bool,
+    pub show_niri_only_overview_note: bool,
+    pub app_id_editor_enabled: bool,
+    pub capability_summary: String,
 }
 
 /// Pure side-effect description returned by [`PanelModel::update`].
@@ -467,9 +481,93 @@ impl PanelModel {
         canonical_breed_id(&self.snapshot.settings.cat_breed)
     }
 
-    /// Returns `true` when optional compositor-specific `Compositor Awareness` (e.g. Niri `$NIRI_SOCKET`) is active.
+    /// Effective runtime `Compositor Awareness` backend (`NiriIpc`, `ForeignToplevel`, or `None`).
+    pub fn compositor_awareness_backend(&self) -> CompositorAwarenessBackend {
+        self.snapshot.effective_compositor_awareness_backend()
+    }
+
+    /// Returns `true` when 0-FPS `Compositor Awareness` (`NiriIpc` or `ForeignToplevel`) is active.
     pub fn is_compositor_awareness_active(&self) -> bool {
-        self.snapshot.compositor_awareness_active
+        self.compositor_awareness_backend().is_active()
+    }
+
+    /// Project generalized `Compositor Awareness` section title, status badge, toggle availability,
+    /// and capability summary for the Settings tab (`NiriIpc` / `ForeignToplevel` / `None`).
+    pub fn compositor_awareness_ui_status(&self, compact: bool) -> CompositorAwarenessUiStatus {
+        let backend = self.compositor_awareness_backend();
+        let heading = if compact {
+            "合成器自动避让".to_string()
+        } else {
+            "合成器自动避让 · Compositor Awareness".to_string()
+        };
+
+        let (
+            status_badge,
+            show_niri_overview_toggle,
+            show_niri_only_overview_note,
+            app_id_editor_enabled,
+            capability_summary,
+        ) = match backend {
+            CompositorAwarenessBackend::NiriIpc => (
+                if compact {
+                    "Niri · 0 FPS".to_string()
+                } else {
+                    "Niri IPC · 0 FPS 避让".to_string()
+                },
+                true,
+                false,
+                true,
+                "Niri ($NIRI_SOCKET) 已连接：当当前屏幕全屏 (需开启全屏避让)、Niri 概览 (Overview) 打开或工作区窗口匹配上述 app_id 时自动 0 FPS 隐藏，结束后原位恢复 · Niri active: Fullscreen + Overview + app_id 0-FPS hide.".to_string(),
+            ),
+            CompositorAwarenessBackend::ForeignToplevel => (
+                if compact {
+                    "Foreign-Toplevel · 0 FPS".to_string()
+                } else {
+                    "Foreign-Toplevel · 0 FPS 避让".to_string()
+                },
+                false,
+                true,
+                true,
+                "Wayland Foreign-Toplevel 已激活 (Hyprland / Sway / River / LabWC)：当当前屏幕存在非最小化全屏窗口 (需开启全屏避让) 或当前焦点窗口 (activated) 匹配上述 app_id 时自动 0 FPS 隐藏，结束后原位恢复 · Foreign-Toplevel active: per-output Fullscreen + focused app_id 0-FPS hide.".to_string(),
+            ),
+            CompositorAwarenessBackend::None => {
+                if self.snapshot.overlay_mode == OverlayMode::GracefulFallback {
+                    (
+                        if compact {
+                            "兼容窗口 Fallback".to_string()
+                        } else {
+                            "兼容模式 · Graceful Fallback".to_string()
+                        },
+                        false,
+                        false,
+                        false,
+                        "当前为兼容顶层窗口模式 (Graceful Fallback，如 GNOME Wayland)：窗口层级由合成器管理；按 app_id 0 FPS 自动隐藏需 Niri 或支持 zwlr_foreign_toplevel_management_v1 的合成器（已保存的 niriHideAppIds 配置会无损保留） · Graceful Fallback mode (app_id auto-hide requires Niri or wlr-foreign-toplevel; saved niriHideAppIds preserved losslessly).".to_string(),
+                    )
+                } else {
+                    (
+                        if compact {
+                            "Layer::Top 标准".to_string()
+                        } else {
+                            "标准模式 · Layer::Top Yield".to_string()
+                        },
+                        false,
+                        false,
+                        false,
+                        "当前为标准 wlr-layer-shell 模式 (如 KDE Plasma 6)：开启「全屏避让」即可通过 Layer::Top 自动让位于全屏应用；按 app_id 0 FPS 自动隐藏需 Niri 或支持 zwlr_foreign_toplevel_management_v1 的合成器（已保存的 niriHideAppIds 配置会无损保留） · Standard wlr-layer-shell Layer::Top fullscreen yield (app_id auto-hide requires Niri or wlr-foreign-toplevel; saved niriHideAppIds preserved losslessly).".to_string(),
+                    )
+                }
+            }
+        };
+
+        CompositorAwarenessUiStatus {
+            backend,
+            heading,
+            status_badge,
+            show_niri_overview_toggle,
+            show_niri_only_overview_note,
+            app_id_editor_enabled,
+            capability_summary,
+        }
     }
 
     /// Returns `true` when an active Visit session with a guest/host peer is underway.
@@ -2965,5 +3063,92 @@ mod tests {
             model.snapshot.settings.extra.get("futureDesktopFlag"),
             Some(&json!("keep-me"))
         );
+    }
+
+    #[test]
+    fn generalized_compositor_awareness_ui_status_covers_niri_foreign_toplevel_and_kwin_gnome_modes(
+    ) {
+        use crate::ui::render_panel;
+
+        // 1. NiriIpc mode: enables Overview toggle + app_id editor
+        let mut niri_snap = DaemonSnapshot {
+            compositor_awareness_active: true,
+            compositor_awareness_backend: CompositorAwarenessBackend::NiriIpc,
+            ..Default::default()
+        };
+        niri_snap
+            .settings
+            .set_niri_hide_app_ids(vec!["mpv".to_string(), "obs".to_string()]);
+        let niri_model = PanelModel::from_snapshot(niri_snap);
+        let niri_ui = niri_model.compositor_awareness_ui_status(false);
+        assert_eq!(niri_ui.backend, CompositorAwarenessBackend::NiriIpc);
+        assert_eq!(niri_ui.heading, "合成器自动避让 · Compositor Awareness");
+        assert!(niri_ui.status_badge.contains("Niri"));
+        assert!(niri_ui.show_niri_overview_toggle);
+        assert!(!niri_ui.show_niri_only_overview_note);
+        assert!(niri_ui.app_id_editor_enabled);
+        let _ = render_panel(&niri_model);
+
+        // 2. ForeignToplevel mode (Hyprland / Sway / River / LabWC): hides Niri Overview toggle,
+        //    notes Overview is Niri-only, and keeps `niriHideAppIds` input active & editable!
+        let mut ft_snap = niri_model.snapshot.clone();
+        ft_snap.compositor_awareness_backend = CompositorAwarenessBackend::ForeignToplevel;
+        let mut ft_model = PanelModel::from_snapshot(ft_snap);
+        let ft_ui = ft_model.compositor_awareness_ui_status(false);
+        assert_eq!(ft_ui.backend, CompositorAwarenessBackend::ForeignToplevel);
+        assert!(ft_ui.status_badge.contains("Foreign-Toplevel"));
+        assert!(!ft_ui.show_niri_overview_toggle);
+        assert!(ft_ui.show_niri_only_overview_note);
+        assert!(ft_ui.app_id_editor_enabled);
+        assert!(ft_ui.capability_summary.contains("Hyprland"));
+
+        let _ = ft_model.update(PanelMessage::NiriHideAppIdsInputChanged(
+            "mpv, steam_app_730".to_string(),
+        ));
+        let ft_apply_fx = ft_model.update(PanelMessage::SubmitNiriHideAppIds);
+        assert_eq!(
+            ft_apply_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::SetNiriAwarenessConfig {
+                    hide_on_overview: true,
+                    hide_app_ids: vec!["mpv".to_string(), "steam_app_730".to_string()],
+                }
+            ))]
+        );
+        let _ = render_panel(&ft_model);
+
+        // 3. None mode on KDE Plasma 6 (`OverlaySurface`): reports standard Layer::Top yield
+        //    and preserves saved `niriHideAppIds` losslessly across unrelated settings updates!
+        let mut kwin_snap = ft_model.snapshot.clone();
+        kwin_snap.compositor_awareness_active = false;
+        kwin_snap.compositor_awareness_backend = CompositorAwarenessBackend::None;
+        kwin_snap.overlay_mode = OverlayMode::OverlaySurface;
+        let mut kwin_model = PanelModel::from_snapshot(kwin_snap);
+        assert!(!kwin_model.is_compositor_awareness_active());
+        let kwin_ui = kwin_model.compositor_awareness_ui_status(false);
+        assert_eq!(kwin_ui.backend, CompositorAwarenessBackend::None);
+        assert!(kwin_ui.status_badge.contains("Layer::Top"));
+        assert!(!kwin_ui.show_niri_overview_toggle);
+        assert!(!kwin_ui.app_id_editor_enabled);
+        let _ = kwin_model.update(PanelMessage::ToggleYieldOnFullscreen(true));
+        assert_eq!(
+            kwin_model.snapshot.settings.niri_hide_app_ids(),
+            vec!["mpv", "steam_app_730"],
+            "standard KWin mode must preserve saved niriHideAppIds losslessly"
+        );
+        let _ = render_panel(&kwin_model);
+
+        // 4. None mode on GNOME (`GracefulFallback`): reports Graceful Fallback status cleanly
+        let mut gnome_snap = kwin_model.snapshot.clone();
+        gnome_snap.overlay_mode = OverlayMode::GracefulFallback;
+        let gnome_model = PanelModel::from_snapshot(gnome_snap);
+        let gnome_ui = gnome_model.compositor_awareness_ui_status(false);
+        assert_eq!(gnome_ui.backend, CompositorAwarenessBackend::None);
+        assert!(gnome_ui.status_badge.contains("Graceful Fallback"));
+        assert_eq!(
+            gnome_model.snapshot.settings.niri_hide_app_ids(),
+            vec!["mpv", "steam_app_730"]
+        );
+        let _ = render_panel(&gnome_model);
     }
 }

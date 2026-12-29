@@ -22,6 +22,43 @@ pub enum PopupParentKind {
     XdgToplevel,
 }
 
+/// Returns `true` when a parent surface is ready to host an `xdg_popup` without risking an
+/// `invalid_popup_parent` Wayland protocol error on strict compositors (GNOME Mutter / KDE KWin).
+///
+/// Under `xdg-shell`, a parent `xdg_toplevel` (or `zwlr_layer_surface_v1`) must not only have
+/// received its initial `configure`, it must also be visible and have committed at least one
+/// non-null buffer (`has_presented_buffer`) so the parent is genuinely mapped on screen.
+#[inline]
+pub const fn can_attach_popup_to_parent(
+    parent_visible: bool,
+    parent_configured: bool,
+    parent_has_presented_buffer: bool,
+    click_through_locked: bool,
+    has_xdg_shell: bool,
+) -> bool {
+    parent_visible
+        && parent_configured
+        && parent_has_presented_buffer
+        && !click_through_locked
+        && has_xdg_shell
+}
+
+/// Returns `true` when opening a popup on `parent_kind` should temporarily promote the parent's
+/// keyboard interactivity (`true` for `LayerSurface` so child popups receive arrow/Enter/Esc keys;
+/// `false` for `XdgToplevel` so an asynchronous `xdg_activation_v1` on the parent toplevel never
+/// races with or cancels `xdg_popup.grab` on GNOME Mutter or KDE KWin).
+#[inline]
+pub const fn should_promote_parent_keyboard_for_popup(parent_kind: PopupParentKind) -> bool {
+    matches!(parent_kind, PopupParentKind::LayerSurface)
+}
+
+/// Returns `true` when `xdg_popup.grab(seat, serial)` should be requested (`has_seat && serial != 0`),
+/// preventing strict compositors from immediately dismissing popups passed a synthetic `0` serial.
+#[inline]
+pub const fn should_grab_popup_with_serial(has_seat: bool, serial: u32) -> bool {
+    has_seat && serial != 0
+}
+
 /// Cursor-anchored `XdgPositioner` parameters for placing or repositioning the single `xdg_popup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupPositionerSpec {
@@ -695,5 +732,32 @@ mod tests {
         // Click-through lock continues producing an empty wl_region
         let hit_mask = vec![LogicalRect::new(40, 60, 200, 180)];
         assert!(effective_input_region(&hit_mask, 315, 330, false, false, true).is_empty());
+    }
+
+    #[test]
+    fn graceful_fallback_xdg_toplevel_popup_guards_require_mapped_parent_buffer_and_nonzero_grab_serial(
+    ) {
+        // Unconfigured or configured-but-not-yet-presented parent xdg_toplevel rejects popup attach
+        assert!(!can_attach_popup_to_parent(true, false, false, false, true));
+        assert!(!can_attach_popup_to_parent(true, true, false, false, true));
+        // Hidden, click-through-locked, or missing xdg_shell rejects popup attach
+        assert!(!can_attach_popup_to_parent(false, true, true, false, true));
+        assert!(!can_attach_popup_to_parent(true, true, true, true, true));
+        assert!(!can_attach_popup_to_parent(true, true, true, false, false));
+        // Configured + presented parent allows popup attach cleanly
+        assert!(can_attach_popup_to_parent(true, true, true, false, true));
+
+        // LayerSurface promotes parent keyboard interactivity; XdgToplevel relies on popup.grab without racing xdg_activation
+        assert!(should_promote_parent_keyboard_for_popup(
+            PopupParentKind::LayerSurface
+        ));
+        assert!(!should_promote_parent_keyboard_for_popup(
+            PopupParentKind::XdgToplevel
+        ));
+
+        // Non-zero press serial grabs cleanly; synthetic 0 serial or missing seat skips grab safely
+        assert!(should_grab_popup_with_serial(true, 42));
+        assert!(!should_grab_popup_with_serial(true, 0));
+        assert!(!should_grab_popup_with_serial(false, 42));
     }
 }

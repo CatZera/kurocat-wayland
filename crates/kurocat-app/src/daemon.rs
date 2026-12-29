@@ -10,9 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kurocat_core::ipc::{
-    ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode, PanelCommand, PanelTabTarget,
-    PendingFriendRequest, VisitConnectionState, VisitFriendSummary, VisitSessionPhase,
-    VisitStatusSummary,
+    CompositorAwarenessBackend, ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode,
+    PanelCommand, PanelTabTarget, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
+    VisitSessionPhase, VisitStatusSummary,
 };
 use kurocat_core::profile::{
     atomic_write_bytes, client_uid_path_in, default_autostart_desktop_path, default_profile_dir,
@@ -362,13 +362,13 @@ fn load_friends_from_extra(settings: &ProfileSettings) -> Vec<VisitFriendSummary
 }
 
 fn resolve_initial_visit_nick(settings: &ProfileSettings, pet: &PetState) -> String {
-    if let Some(saved) = settings
+    let base_nick = settings
         .extra
         .get(EXTRA_KEY_VISIT_NICK)
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(saved) = base_nick {
         return saved.chars().take(16).collect();
     }
     let main_scene = MainPetScene::from_profile(pet.clone(), settings);
@@ -376,6 +376,28 @@ fn resolve_initial_visit_nick(settings: &ProfileSettings, pet: &PetState) -> Str
         return tag.chars().take(16).collect();
     }
     breed_palette(&settings.cat_breed).name_zh.to_string()
+}
+
+/// Deterministically resolve the active [`CompositorAwarenessBackend`] and effective
+/// [`CompositorAwarenessState`] with strict `$NIRI_SOCKET` (`NiriIpc`) priority over
+/// `zwlr_foreign_toplevel_management_v1` (`ForeignToplevel`) (ADR 0012).
+pub fn resolve_compositor_awareness(
+    niri_state: &CompositorAwarenessState,
+    foreign_state: &CompositorAwarenessState,
+) -> (CompositorAwarenessBackend, CompositorAwarenessState) {
+    if niri_state.available {
+        (CompositorAwarenessBackend::NiriIpc, niri_state.clone())
+    } else if foreign_state.available {
+        (
+            CompositorAwarenessBackend::ForeignToplevel,
+            foreign_state.clone(),
+        )
+    } else {
+        (
+            CompositorAwarenessBackend::None,
+            CompositorAwarenessState::unavailable(),
+        )
+    }
 }
 
 /// Pure, headless-testable daemon orchestrator state machine.
@@ -397,6 +419,9 @@ pub struct DaemonCore {
     pub connected_outputs: Vec<ConnectedOutput>,
     pub active_output: Option<String>,
     pub output_logical_size: Option<(u32, u32)>,
+    pub niri_compositor_state: CompositorAwarenessState,
+    pub foreign_toplevel_state: CompositorAwarenessState,
+    pub compositor_awareness_backend: CompositorAwarenessBackend,
     pub compositor_state: CompositorAwarenessState,
     compositor_hidden: bool,
     pub input_status: InputAccessStatus,
@@ -477,6 +502,9 @@ impl DaemonCore {
             connected_outputs: Vec::new(),
             active_output: None,
             output_logical_size: None,
+            niri_compositor_state: CompositorAwarenessState::unavailable(),
+            foreign_toplevel_state: CompositorAwarenessState::unavailable(),
+            compositor_awareness_backend: CompositorAwarenessBackend::None,
             compositor_state: CompositorAwarenessState::unavailable(),
             compositor_hidden: false,
             input_status,
@@ -598,7 +626,8 @@ impl DaemonCore {
             global_input_active: self.input_status.is_active(),
             connected_outputs: self.connected_outputs.clone(),
             active_output: self.active_output.clone(),
-            compositor_awareness_active: self.compositor_state.available,
+            compositor_awareness_active: self.compositor_awareness_backend.is_active(),
+            compositor_awareness_backend: self.compositor_awareness_backend,
             status_notice: status_notice_for_input(&self.input_status),
             wardrobe_notice: self.wardrobe_notice.clone(),
             visit: self.visit.clone(),
@@ -671,16 +700,47 @@ impl DaemonCore {
         self.pet_visible && !self.is_compositor_hidden()
     }
 
-    /// Process a normalized [`CompositorAwarenessState`] snapshot (e.g. from `$NIRI_SOCKET`).
+    /// Process a normalized [`CompositorAwarenessState`] snapshot from `$NIRI_SOCKET` (`NiriIpc`).
+    ///
+    /// Enforces strict `$NIRI_SOCKET` priority over `zwlr_foreign_toplevel_management_v1` (ADR 0012).
     pub fn on_compositor_event(&mut self, state: CompositorAwarenessState) -> Vec<DaemonEffect> {
-        let prev_available = self.compositor_state.available;
-        if self.compositor_state == state {
+        if self.niri_compositor_state == state {
             return Vec::new();
         }
-        self.compositor_state = state;
+        self.niri_compositor_state = state;
+        self.reconcile_compositor_awareness()
+    }
+
+    /// Process a normalized [`CompositorAwarenessState`] snapshot from Wayland
+    /// `zwlr_foreign_toplevel_management_v1` (`ForeignToplevel`), deferring strictly to `$NIRI_SOCKET`
+    /// whenever Niri IPC is active.
+    pub fn on_foreign_toplevel_event(
+        &mut self,
+        state: CompositorAwarenessState,
+    ) -> Vec<DaemonEffect> {
+        if self.foreign_toplevel_state == state {
+            return Vec::new();
+        }
+        self.foreign_toplevel_state = state;
+        self.reconcile_compositor_awareness()
+    }
+
+    fn reconcile_compositor_awareness(&mut self) -> Vec<DaemonEffect> {
+        let (next_backend, next_state) =
+            resolve_compositor_awareness(&self.niri_compositor_state, &self.foreign_toplevel_state);
+        let prev_backend = self.compositor_awareness_backend;
+        let prev_available = self.compositor_state.available;
+        if prev_backend == next_backend && self.compositor_state == next_state {
+            return Vec::new();
+        }
+        self.compositor_awareness_backend = next_backend;
+        self.compositor_state = next_state;
+
         let mut effects = Vec::new();
         self.sync_compositor_visibility(&mut effects);
-        if prev_available != self.compositor_state.available {
+        if prev_backend != self.compositor_awareness_backend
+            || prev_available != self.compositor_state.available
+        {
             effects.push(DaemonEffect::BroadcastSnapshot);
         }
         effects
@@ -705,7 +765,10 @@ impl DaemonCore {
             return false;
         }
 
-        if self.settings.hide_on_niri_overview() && self.compositor_state.overview_open {
+        if self.compositor_awareness_backend.supports_overview_hide()
+            && self.settings.hide_on_niri_overview()
+            && self.compositor_state.overview_open
+        {
             return true;
         }
 
@@ -1338,6 +1401,9 @@ impl DaemonCore {
                     self.sync_compositor_visibility(&mut effects);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
+            }
+            WaylandEvent::ForeignToplevelAwarenessChanged { state } => {
+                effects.extend(self.on_foreign_toplevel_event(state));
             }
             WaylandEvent::SurfaceDragStarted {
                 surface: SurfaceId::Main,
@@ -7626,5 +7692,215 @@ mod tests {
             core.settings.extra.get("customUpstreamField"),
             Some(&json!([1, 2, 3]))
         );
+    }
+
+    #[test]
+    fn strict_niri_ipc_over_foreign_toplevel_priority_and_foreign_toplevel_0_fps_hiding() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create temp profile dir");
+        let mut core = sample_core_with_extra();
+        core.settings.yield_on_fullscreen = true;
+        core.settings
+            .set_niri_hide_app_ids(vec!["mpv".to_string(), "OBS".to_string()]);
+
+        let edp1 = ConnectedOutput {
+            name: "eDP-1".to_string(),
+            description: Some("Internal".to_string()),
+            logical_width: 1440,
+            logical_height: 900,
+            scale: 2.0,
+        };
+        let dp2 = ConnectedOutput {
+            name: "DP-2".to_string(),
+            description: Some("External".to_string()),
+            logical_width: 2560,
+            logical_height: 1440,
+            scale: 1.5,
+        };
+        let _ = core.on_wayland_event(WaylandEvent::OutputsChanged {
+            outputs: vec![edp1, dp2],
+            active_output: Some("eDP-1".to_string()),
+        });
+        assert_eq!(
+            core.snapshot().compositor_awareness_backend,
+            CompositorAwarenessBackend::None
+        );
+        assert!(!core.snapshot().compositor_awareness_active);
+
+        // 1. Hyprland / Sway / River / LabWC: `zwlr_foreign_toplevel_management_v1` binds first
+        let ft_boot_fx = core.on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+            state: CompositorAwarenessState {
+                available: true,
+                overview_open: false,
+                fullscreen_outputs: BTreeSet::new(),
+                focused_app_id: Some("foot".to_string()),
+                active_output_app_ids: BTreeMap::new(),
+            },
+        });
+        assert_eq!(ft_boot_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert_eq!(
+            core.snapshot().compositor_awareness_backend,
+            CompositorAwarenessBackend::ForeignToplevel
+        );
+        assert!(core.snapshot().compositor_awareness_active);
+        assert!(!core.snapshot().niri_awareness_available());
+        assert!(!core.is_compositor_hidden());
+
+        // 2. Foreign-toplevel fullscreen on OTHER output (DP-2) leaves pet visible on eDP-1;
+        //    fullscreen on active output (eDP-1) hides pet at 0 FPS!
+        assert!(core
+            .on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+                state: CompositorAwarenessState {
+                    available: true,
+                    overview_open: false,
+                    fullscreen_outputs: BTreeSet::from(["DP-2".to_string()]),
+                    focused_app_id: Some("foot".to_string()),
+                    active_output_app_ids: BTreeMap::new(),
+                },
+            })
+            .is_empty());
+        assert!(!core.is_compositor_hidden());
+
+        let ft_fs_hide = core.on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+            state: CompositorAwarenessState {
+                available: true,
+                overview_open: false,
+                fullscreen_outputs: BTreeSet::from(["eDP-1".to_string()]),
+                focused_app_id: Some("firefox".to_string()),
+                active_output_app_ids: BTreeMap::new(),
+            },
+        });
+        assert!(core.is_compositor_hidden());
+        assert_eq!(core.recommended_frame_interval(), None);
+        assert!(core.on_tick(0.033).is_empty());
+        assert!(
+            ft_fs_hide.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: false,
+            }))
+        );
+
+        // 3. Foreign-toplevel focused (`activated`) hidden app (`MPV`) keeps pet hidden at 0 FPS;
+        //    switching focus to `foot` (even while OBS sits unfocused in background) restores cleanly!
+        assert!(core
+            .on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+                state: CompositorAwarenessState {
+                    available: true,
+                    overview_open: false,
+                    fullscreen_outputs: BTreeSet::new(),
+                    focused_app_id: Some("MPV".to_string()),
+                    active_output_app_ids: BTreeMap::new(),
+                },
+            })
+            .is_empty());
+        assert!(core.is_compositor_hidden());
+
+        let ft_restore = core.on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+            state: CompositorAwarenessState {
+                available: true,
+                overview_open: false,
+                fullscreen_outputs: BTreeSet::new(),
+                focused_app_id: Some("foot".to_string()),
+                active_output_app_ids: BTreeMap::new(),
+            },
+        });
+        assert!(!core.is_compositor_hidden());
+        assert!(
+            ft_restore.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+
+        // 4. Both live on Niri: `$NIRI_SOCKET` connects -> strictly overrides `ForeignToplevel`!
+        let niri_connect_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: true,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([(
+                "eDP-1".to_string(),
+                vec!["foot".to_string()],
+            )]),
+        });
+        assert_eq!(
+            core.snapshot().compositor_awareness_backend,
+            CompositorAwarenessBackend::NiriIpc
+        );
+        assert!(core.snapshot().niri_awareness_available());
+        assert!(
+            core.is_compositor_hidden(),
+            "Niri Overview hide must take effect immediately over foreign-toplevel"
+        );
+        assert!(niri_connect_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // Conflicting foreign-toplevel updates while Niri IPC is live MUST NOT fight or unhide!
+        let conflicting_ft_fx =
+            core.on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+                state: CompositorAwarenessState {
+                    available: true,
+                    overview_open: false,
+                    fullscreen_outputs: BTreeSet::new(),
+                    focused_app_id: Some("alacritty".to_string()),
+                    active_output_app_ids: BTreeMap::new(),
+                },
+            });
+        assert!(
+            conflicting_ft_fx.is_empty(),
+            "foreign-toplevel updates must be completely shadowed while NiriIpc is live"
+        );
+        assert!(core.is_compositor_hidden());
+
+        // 5. `$NIRI_SOCKET` disconnects -> falls back seamlessly to live `ForeignToplevel` state!
+        let niri_drop_fx = core.on_compositor_event(CompositorAwarenessState::unavailable());
+        assert_eq!(
+            core.snapshot().compositor_awareness_backend,
+            CompositorAwarenessBackend::ForeignToplevel
+        );
+        assert!(!core.is_compositor_hidden());
+        assert!(niri_drop_fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert!(
+            niri_drop_fx.contains(&DaemonEffect::shell(ShellCommand::SetSurfaceVisible {
+                surface: SurfaceId::Main,
+                visible: true,
+            }))
+        );
+
+        // 6. `$NIRI_SOCKET` reconnects -> resumes `NiriIpc` priority cleanly!
+        let niri_rejoin_fx = core.on_compositor_event(CompositorAwarenessState {
+            available: true,
+            overview_open: false,
+            fullscreen_outputs: BTreeSet::new(),
+            focused_app_id: Some("foot".to_string()),
+            active_output_app_ids: BTreeMap::from([("eDP-1".to_string(), vec!["obs".to_string()])]),
+        });
+        assert_eq!(
+            core.snapshot().compositor_awareness_backend,
+            CompositorAwarenessBackend::NiriIpc
+        );
+        assert!(
+            core.is_compositor_hidden(),
+            "Niri workspace-accurate active_output_app_ids hides unfocused obs on active workspace"
+        );
+        assert!(niri_rejoin_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        // 7. Both backends disconnect (e.g. KWin / GNOME mode) -> `None` backend, lossless `niriHideAppIds`
+        let _ = core.on_compositor_event(CompositorAwarenessState::unavailable());
+        let both_off_fx = core.on_wayland_event(WaylandEvent::ForeignToplevelAwarenessChanged {
+            state: CompositorAwarenessState::unavailable(),
+        });
+        assert_eq!(
+            core.snapshot().compositor_awareness_backend,
+            CompositorAwarenessBackend::None
+        );
+        assert!(!core.snapshot().compositor_awareness_active);
+        assert!(!core.is_compositor_hidden());
+        assert!(both_off_fx.contains(&DaemonEffect::BroadcastSnapshot));
+
+        save_settings_in(dir.path(), &core.settings).expect("save settings");
+        let reloaded = load_settings_or_default_in(dir.path());
+        assert_eq!(reloaded.niri_hide_app_ids(), vec!["mpv", "OBS"]);
     }
 }

@@ -22,10 +22,10 @@ pub use ipc::{
 };
 pub use state::{
     clamp_panel_size, format_output_scale, initial_panel_size, normalize_friend_uid_input,
-    BannerTone, MonitorOption, PanelEffect, PanelMessage, PanelModel, PanelTab, PanelThemeMode,
-    StatusBanner, StatusBannerKind, COMPACT_LAYOUT_WIDTH_PX, DEFAULT_PANEL_HEIGHT,
-    DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS, MAX_VISIT_NICK_CHARS, PANEL_COMPANION_PROPS,
-    PANEL_DOCK_MODES, PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_RENDER_MODES,
-    PANEL_TAIL_KEY_MODES, PANEL_WARDROBE_SLOTS, RESIZE_PERSIST_THRESHOLD_PX,
+    BannerTone, CompositorAwarenessUiStatus, MonitorOption, PanelEffect, PanelMessage, PanelModel,
+    PanelTab, PanelThemeMode, StatusBanner, StatusBannerKind, COMPACT_LAYOUT_WIDTH_PX,
+    DEFAULT_PANEL_HEIGHT, DEFAULT_PANEL_WIDTH, MAX_CHAT_INPUT_CHARS, MAX_VISIT_NICK_CHARS,
+    PANEL_COMPANION_PROPS, PANEL_DOCK_MODES, PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS,
+    PANEL_RENDER_MODES, PANEL_TAIL_KEY_MODES, PANEL_WARDROBE_SLOTS, RESIZE_PERSIST_THRESHOLD_PX,
 };
 pub use ui::{render_panel, run_panel_process, run_panel_process_with_tab, PanelError};

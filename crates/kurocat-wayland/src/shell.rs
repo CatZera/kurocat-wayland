@@ -3,7 +3,7 @@
 //! `wp_fractional_scale_v1` + `wp_viewporter`, CPU `Analytic Hit-Mask` `wl_surface.set_input_region`,
 //! auto-probed `Grab Coordinate Mode` 1:1 dragging, and native `zwp_text_input_v3` inline chat (ADR 0007).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::SendError;
 use std::time::{Duration, Instant};
 
@@ -22,13 +22,19 @@ use kurocat_render::{
     DEFAULT_LOGICAL_WIDTH,
 };
 use smithay_client_toolkit::{
-    activation::{ActivationHandler, ActivationState, RequestData},
+    activation::{ActivationHandler, ActivationState, RequestDataExt},
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_activation, delegate_compositor, delegate_keyboard, delegate_layer, delegate_output,
     delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup,
     delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
-    reexports::calloop_wayland_source::WaylandSource,
+    reexports::{
+        calloop_wayland_source::WaylandSource,
+        protocols_wlr::foreign_toplevel::v1::client::{
+            zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+            zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+        },
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -57,6 +63,7 @@ use smithay_client_toolkit::{
 };
 use thiserror::Error;
 use wayland_client::{
+    backend::ObjectId,
     globals::{registry_queue_init, BindError, GlobalError},
     protocol::{
         wl_callback::{self, WlCallback},
@@ -84,19 +91,24 @@ use wayland_protocols::wp::{
     },
 };
 
+use crate::foreign_toplevel::ForeignToplevelTracker;
 use crate::geometry::{
-    clamp_layer_margins, default_bottom_right_logical, effective_input_region,
-    fractional_physical_size, guest_dock_position, layer_for_pet, layers_for_visit_stack,
-    scale_factor_from_120, scaled_logical_size, should_recover_origin, DragVelocityEstimator,
-    LayerDragSession, SurfaceId, SurfaceLayer, FRACTIONAL_SCALE_DENOMINATOR,
+    clamp_layer_margins, clamp_poll_timeout_for_drag_grace, default_bottom_right_logical,
+    effective_input_region, fractional_physical_size, guest_dock_position, layer_for_pet,
+    layers_for_visit_stack, scale_factor_from_120, scaled_logical_size, should_recover_origin,
+    DragLeaveDecision, DragVelocityEstimator, LayerDragSession, SurfaceId, SurfaceLayer,
+    DRAG_LEAVE_GRACE_DURATION, FRACTIONAL_SCALE_DENOMINATOR,
 };
+use crate::niri::CompositorAwarenessState;
 use crate::output::{
     derive_output_logical_size_and_scale, should_rebind_layer_surface, OutputAffinityTracker,
     OutputBinding, TrackedOutput,
 };
 use crate::popup::{
-    apply_popup_positioner_spec, compute_popup_positioner_spec, coordinate_popup_present,
-    PopupParentKind, PopupSlotController, PopupUpdatePlan, WaylandPopupPresentTarget,
+    apply_popup_positioner_spec, can_attach_popup_to_parent, compute_popup_positioner_spec,
+    coordinate_popup_present, should_grab_popup_with_serial,
+    should_promote_parent_keyboard_for_popup, PopupParentKind, PopupSlotController,
+    PopupUpdatePlan, WaylandPopupPresentTarget,
 };
 use crate::text_input::{InlineChatAction, InlineChatController, WaylandTextInput};
 
@@ -278,6 +290,8 @@ pub enum WaylandEvent {
         outputs: Vec<ConnectedOutput>,
         active_output: Option<String>,
     },
+    /// Normalized `zwlr_foreign_toplevel_management_v1` `Compositor Awareness` snapshot changed.
+    ForeignToplevelAwarenessChanged { state: CompositorAwarenessState },
     /// Left-click (< 6px tap) on `surface`, classified via `PetRenderer::hit_test`.
     SurfaceClicked { surface: SurfaceId, zone: HitZone },
     /// Interactive button-1 drag crossed the 6px threshold on `surface`.
@@ -394,6 +408,7 @@ impl SurfaceRole {
 struct PresentTrackingState {
     present_id: PresentSurfaceId,
     configured: bool,
+    has_presented_buffer: bool,
     frame_callback_pending: bool,
     commit_seq: u64,
     pending_frame_seq: Option<u64>,
@@ -407,6 +422,7 @@ impl PresentTrackingState {
         Self {
             present_id,
             configured: false,
+            has_presented_buffer: false,
             frame_callback_pending: false,
             commit_seq: 1,
             pending_frame_seq: None,
@@ -496,6 +512,7 @@ fn coordinate_surface_present(
     // 3. Delegate backing buffer presentation + single atomic wl_surface.commit() to PetRenderer
     renderer.present_frame(ctx.scene, geometry, target)?;
 
+    tracking.has_presented_buffer = true;
     tracking.needs_redraw = false;
     tracking.force_immediate_present = false;
     Ok(true)
@@ -1117,6 +1134,113 @@ struct PendingTap {
     logical_y: f64,
 }
 
+/// Pure tracker recording the most recent user input `(seat, serial, surface)` observed on any
+/// client Wayland surface so `xdg_activation_v1` token requests pass strict focus-stealing checks
+/// on compositors such as GNOME Mutter and KDE KWin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentInputSerialTracker<Seat = WlSeat, Surface = WlSurface> {
+    latest: Option<(Seat, u32, Option<Surface>)>,
+}
+
+impl<Seat, Surface> Default for RecentInputSerialTracker<Seat, Surface> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Seat, Surface> RecentInputSerialTracker<Seat, Surface> {
+    pub const fn new() -> Self {
+        Self { latest: None }
+    }
+
+    /// Record a non-zero input serial from a pointer button press/release or keyboard key press.
+    pub fn record(&mut self, seat: Seat, serial: u32, surface: Option<Surface>) {
+        if serial != 0 {
+            self.latest = Some((seat, serial, surface));
+        }
+    }
+
+    /// Inspect the most recently recorded `(seat, serial, surface)`.
+    pub fn latest(&self) -> Option<(&Seat, u32, Option<&Surface>)> {
+        self.latest
+            .as_ref()
+            .map(|(seat, serial, surf)| (seat, *serial, surf.as_ref()))
+    }
+}
+
+impl<Seat: PartialEq, Surface> RecentInputSerialTracker<Seat, Surface> {
+    /// Purge cached input serial if its originating `wl_seat` was removed from the registry.
+    pub fn clear_for_seat(&mut self, removed_seat: &Seat) {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|(seat, _, _)| seat == removed_seat)
+        {
+            self.latest = None;
+        }
+    }
+}
+
+/// Pure, headless-testable `xdg_activation_v1` token request parameters separating the live
+/// requesting surface (`token.set_surface`) from the target surface (`xdg_activation_v1.activate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationRequestSpec<Seat = WlSeat, Surface = WlSurface> {
+    pub app_id: Option<String>,
+    pub seat_and_serial: Option<(Seat, u32)>,
+    pub requesting_surface: Option<Surface>,
+    pub target_surface: Surface,
+}
+
+impl RequestDataExt for ActivationRequestSpec<WlSeat, WlSurface> {
+    fn app_id(&self) -> Option<&str> {
+        self.app_id.as_deref()
+    }
+
+    fn seat_and_serial(&self) -> Option<(&WlSeat, u32)> {
+        self.seat_and_serial
+            .as_ref()
+            .map(|(seat, serial)| (seat, *serial))
+    }
+
+    fn surface(&self) -> Option<&WlSurface> {
+        self.requesting_surface.as_ref()
+    }
+}
+
+/// Build an [`ActivationRequestSpec`] forwarding the most recent valid `(wl_seat, serial)` and
+/// live requesting `wl_surface` (falling back to `target_surface` if the prior input surface was
+/// closed, and `seat_and_serial: None` only when no recent user input serial exists).
+pub fn build_xdg_activation_request<Seat, Surface, F>(
+    app_id: &str,
+    target_surface: Surface,
+    recent_input: &RecentInputSerialTracker<Seat, Surface>,
+    mut is_live_surface: F,
+) -> ActivationRequestSpec<Seat, Surface>
+where
+    Seat: Clone,
+    Surface: Clone,
+    F: FnMut(&Surface) -> bool,
+{
+    let (seat_and_serial, requesting_surface) = match recent_input.latest() {
+        Some((seat, serial, maybe_src)) => {
+            let src = maybe_src
+                .filter(|s| is_live_surface(s))
+                .cloned()
+                .unwrap_or_else(|| target_surface.clone());
+            (Some((seat.clone(), serial)), Some(src))
+        }
+        None => (None, Some(target_surface.clone())),
+    };
+
+    let clean_app_id = app_id.trim();
+    ActivationRequestSpec {
+        app_id: (!clean_app_id.is_empty()).then(|| clean_app_id.to_string()),
+        seat_and_serial,
+        requesting_surface,
+        target_surface,
+    }
+}
+
 struct ShellState {
     conn: Connection,
     qh: QueueHandle<Self>,
@@ -1134,6 +1258,10 @@ struct ShellState {
     xdg_activation: Option<ActivationState>,
     viewporter: Option<WpViewporter>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
+    foreign_toplevel_handles: HashMap<ObjectId, ZwlrForeignToplevelHandleV1>,
+    foreign_toplevel: ForeignToplevelTracker<ObjectId, ObjectId>,
+    last_emitted_foreign_toplevel: CompositorAwarenessState,
     text_input: WaylandTextInput,
 
     keyboard: Option<WlKeyboard>,
@@ -1144,6 +1272,7 @@ struct ShellState {
     pointer: Option<WlPointer>,
     pointer_seat: Option<WlSeat>,
     last_pointer_seat: Option<WlSeat>,
+    recent_input_serial: RecentInputSerialTracker<WlSeat, WlSurface>,
     hovered_surface: Option<SurfaceId>,
 
     overlay_mode: OverlayMode,
@@ -1229,6 +1358,20 @@ impl ShellState {
             .and_then(|slot| (&slot.handle.popup == popup).then_some(slot.generation))
     }
 
+    #[inline]
+    fn is_live_client_wl_surface(&self, surface: &WlSurface) -> bool {
+        self.surface_id_for_wl(surface).is_some() || self.is_active_popup_wl_surface(surface)
+    }
+
+    fn emit_foreign_toplevel_if_changed(&mut self) {
+        let next = self.foreign_toplevel.project_state();
+        if self.last_emitted_foreign_toplevel != next {
+            self.last_emitted_foreign_toplevel = next.clone();
+            self.events
+                .push_back(WaylandEvent::ForeignToplevelAwarenessChanged { state: next });
+        }
+    }
+
     fn restore_parent_keyboard_after_popup(&mut self, parent_id: SurfaceId) {
         if !self.inline_chat.is_active_on(parent_id) {
             self.set_surface_keyboard_interactivity(parent_id, false);
@@ -1284,30 +1427,42 @@ impl ShellState {
             return;
         }
 
-        let Some((parent_size, parent_pref_scale_120, parent_int_scale)) =
+        let Some((parent_size, parent_pref_scale_120, parent_int_scale, parent_kind)) =
             self.entry(parent_id).and_then(|entry| {
-                if !entry.visible {
-                    return None;
-                }
                 let mapped = entry.mapped.as_ref()?;
-                if !mapped.tracking.configured {
+                if !can_attach_popup_to_parent(
+                    entry.visible,
+                    mapped.tracking.configured,
+                    mapped.tracking.has_presented_buffer,
+                    self.click_through_locked,
+                    self.xdg_shell.is_some(),
+                ) {
                     return None;
                 }
+                let kind = match &mapped.role {
+                    SurfaceRole::Layer(_) => PopupParentKind::LayerSurface,
+                    SurfaceRole::Toplevel(_) => PopupParentKind::XdgToplevel,
+                };
                 Some((
                     (entry.logical_width.max(1), entry.logical_height.max(1)),
                     mapped.preferred_scale_120,
                     mapped.integer_scale,
+                    kind,
                 ))
             })
         else {
             return;
         };
 
-        // Ensure parent LayerSurface permits keyboard interactivity so child xdg_popup receives arrow/Enter/Esc keys.
-        self.set_surface_keyboard_interactivity(parent_id, true);
-        if let Some(mapped) = self.entry(parent_id).and_then(|e| e.mapped.as_ref()) {
-            if matches!(mapped.role, SurfaceRole::Layer(_)) && mapped.tracking.configured {
-                mapped.wl_surface().commit();
+        // Promote parent keyboard interactivity ONLY for LayerSurface so child xdg_popup receives
+        // arrow/Enter/Esc keys; on XdgToplevel (GracefulFallback), xdg_popup.grab already grants
+        // focus and requesting xdg_activation on the parent toplevel could cancel the popup grab.
+        if should_promote_parent_keyboard_for_popup(parent_kind) {
+            self.set_surface_keyboard_interactivity(parent_id, true);
+            if let Some(mapped) = self.entry(parent_id).and_then(|e| e.mapped.as_ref()) {
+                if matches!(mapped.role, SurfaceRole::Layer(_)) && mapped.tracking.configured {
+                    mapped.wl_surface().commit();
+                }
             }
         }
 
@@ -1378,8 +1533,10 @@ impl ShellState {
             return;
         };
 
-        if let Some(seat) = grab_seat.as_ref() {
-            popup.xdg_popup().grab(seat, serial);
+        if should_grab_popup_with_serial(grab_seat.is_some(), serial) {
+            if let Some(seat) = grab_seat.as_ref() {
+                popup.xdg_popup().grab(seat, serial);
+            }
         }
         popup.wl_surface().commit();
 
@@ -1474,9 +1631,28 @@ impl ShellState {
     }
 
     fn is_dragging_surface(&self, id: SurfaceId) -> bool {
-        self.active_drag
-            .as_ref()
-            .is_some_and(|d| d.surface == id && d.session.crossed_threshold())
+        self.active_drag.as_ref().is_some_and(|d| {
+            d.surface == id && (d.session.crossed_threshold() || d.session.is_pending_leave())
+        })
+    }
+
+    fn pending_drag_leave_timeout(&self, now: Instant) -> Option<Duration> {
+        self.active_drag.as_ref().and_then(|d| {
+            d.session
+                .pending_leave_remaining(now, DRAG_LEAVE_GRACE_DURATION)
+        })
+    }
+
+    fn expire_stale_drag_leave_grace(&mut self, now: Instant) {
+        let expired_surface = self.active_drag.as_ref().and_then(|d| {
+            d.session
+                .has_leave_grace_expired(now, DRAG_LEAVE_GRACE_DURATION)
+                .then_some(d.surface)
+        });
+        if let Some(surface_id) = expired_surface {
+            self.finish_or_cancel_active_drag(surface_id);
+            clear_pointer_hover_if_matches(&mut self.hovered_surface, surface_id, &mut self.events);
+        }
     }
 
     fn find_wl_output_by_global_id(&self, global_id: u32) -> Option<WlOutput> {
@@ -1672,6 +1848,13 @@ impl ShellState {
         self.should_exit = true;
         self.pending_taps.clear();
         self.close_active_popup(false);
+        for (_, handle) in self.foreign_toplevel_handles.drain() {
+            handle.destroy();
+        }
+        if let Some(mgr) = self.foreign_toplevel_manager.take() {
+            mgr.stop();
+        }
+        self.foreign_toplevel.on_manager_finished();
         self.output_affinity.clear_main_surface_enter();
         for id in [SurfaceId::VisitGuest, SurfaceId::Main] {
             if self.inline_chat.is_active_on(id) {
@@ -1781,13 +1964,25 @@ impl ShellState {
         excluding_destroyed: Option<&WlOutput>,
         force_auto_remap: bool,
     ) {
-        let tracked: Vec<TrackedOutput> = self
+        let mut tracked = Vec::new();
+        let mut foreign_output_names = Vec::new();
+        for out in self
             .output_state
             .outputs()
             .filter(|out| excluding_destroyed != Some(out))
-            .filter_map(|out| self.extract_tracked_output(&out))
-            .collect();
+        {
+            if let Some(item) = self.extract_tracked_output(&out) {
+                foreign_output_names.push((out.id(), item.name.clone()));
+                tracked.push(item);
+            }
+        }
         self.output_affinity.replace_outputs(tracked);
+        if self
+            .foreign_toplevel
+            .sync_output_names(foreign_output_names)
+        {
+            self.emit_foreign_toplevel_if_changed();
+        }
 
         let desired_binding = self.output_affinity.resolve().desired_binding;
         if self.overlay_mode == OverlayMode::OverlaySurface {
@@ -2046,15 +2241,15 @@ impl ShellState {
             }
             SurfaceRole::Toplevel(win) => {
                 if active {
+                    let target_wl_surface = win.wl_surface().clone();
+                    let req = build_xdg_activation_request(
+                        id.app_id(),
+                        target_wl_surface,
+                        &self.recent_input_serial,
+                        |surf| self.is_live_client_wl_surface(surf),
+                    );
                     if let Some(activation) = &self.xdg_activation {
-                        activation.request_token(
-                            &self.qh,
-                            RequestData {
-                                seat_and_serial: None,
-                                surface: Some(win.wl_surface().clone()),
-                                app_id: Some(id.app_id().to_string()),
-                            },
-                        );
+                        activation.request_token_with_data(&self.qh, req);
                     }
                 }
             }
@@ -2454,14 +2649,14 @@ impl ShellState {
             return;
         }
         let drag = self.active_drag.take().expect("checked active_drag");
-        if drag.session.crossed_threshold() {
-            if self.sync_surface_input_region(surface_id) {
-                if let Some(mapped) = self.entry(surface_id).and_then(|e| e.mapped.as_ref()) {
-                    if mapped.tracking.configured {
-                        mapped.wl_surface().commit();
-                    }
+        if self.sync_surface_input_region(surface_id) {
+            if let Some(mapped) = self.entry(surface_id).and_then(|e| e.mapped.as_ref()) {
+                if mapped.tracking.configured {
+                    mapped.wl_surface().commit();
                 }
             }
+        }
+        if drag.session.crossed_threshold() {
             if drag.emitted_drag_start {
                 self.events.push_back(WaylandEvent::SurfaceDragEnded {
                     surface: surface_id,
@@ -2921,11 +3116,13 @@ impl WindowHandler for ShellState {
 }
 
 impl ActivationHandler for ShellState {
-    type RequestData = RequestData;
+    type RequestData = ActivationRequestSpec;
 
     fn new_token(&mut self, token: String, data: &Self::RequestData) {
-        if let (Some(activation), Some(surface)) = (&self.xdg_activation, &data.surface) {
-            activation.activate::<Self>(surface, token);
+        if let Some(activation) = &self.xdg_activation {
+            if self.surface_id_for_wl(&data.target_surface).is_some() {
+                activation.activate::<Self>(&data.target_surface, token);
+            }
         }
     }
 }
@@ -3027,6 +3224,7 @@ impl SeatHandler for ShellState {
                 self.close_active_popup(true);
             }
         }
+        self.recent_input_serial.clear_for_seat(&seat);
         if self.pointer_seat.as_ref() == Some(&seat) {
             if let Some(hovered_id) = self.hovered_surface.take() {
                 self.events.push_back(WaylandEvent::PointerLeft {
@@ -3092,9 +3290,22 @@ impl KeyboardHandler for ShellState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
-        _serial: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        if let Some(seat) = self.keyboard_seat.clone() {
+            let focused_wl = if self.popup_keyboard_focused {
+                self.popup_controller
+                    .active()
+                    .map(|s| s.handle.wl_surface().clone())
+            } else {
+                self.keyboard_focus_surface
+                    .and_then(|id| self.entry(id))
+                    .and_then(|e| e.mapped.as_ref())
+                    .map(|m| m.wl_surface().clone())
+            };
+            self.recent_input_serial.record(seat, serial, focused_wl);
+        }
         self.handle_keyboard_press(event, false);
     }
 
@@ -3151,14 +3362,28 @@ impl PointerHandler for ShellState {
                         }
                         self.events.push_back(WaylandEvent::ContextMenuPointerLeave);
                     }
-                    PointerEventKind::Press { button, .. } => {
+                    PointerEventKind::Press { button, serial, .. } => {
+                        if let Some(ref s) = seat {
+                            self.recent_input_serial.record(
+                                s.clone(),
+                                serial,
+                                Some(event.surface.clone()),
+                            );
+                        }
                         if matches!(button, BTN_LEFT | BTN_RIGHT) {
                             if let Some(slot) = self.popup_controller.active_mut() {
                                 slot.pressed_button = Some(button);
                             }
                         }
                     }
-                    PointerEventKind::Release { button, .. } => {
+                    PointerEventKind::Release { button, serial, .. } => {
+                        if let Some(ref s) = seat {
+                            self.recent_input_serial.record(
+                                s.clone(),
+                                serial,
+                                Some(event.surface.clone()),
+                            );
+                        }
                         let matched = self.popup_controller.active_mut().is_some_and(|slot| {
                             if slot.pressed_button == Some(button) {
                                 slot.pressed_button = None;
@@ -3192,15 +3417,52 @@ impl PointerHandler for ShellState {
                         event.position,
                         &mut self.events,
                     );
+                    let resume_drag = self.active_drag.as_mut().is_some_and(|drag| {
+                        if drag.surface == surface_id && drag.session.is_pending_leave() {
+                            drag.session.on_pointer_reenter();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if resume_drag {
+                        self.handle_drag_motion(event.position);
+                    }
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.finish_or_cancel_active_drag(surface_id);
-                    if self.hovered_surface == Some(surface_id) {
-                        self.hovered_surface = None;
-                    }
-                    self.events.push_back(WaylandEvent::PointerLeft {
-                        surface: surface_id,
+                    let overlay_mode = self.overlay_mode;
+                    let coord_mode = self.grab_coordinate_mode;
+                    let hold_in_grace = self.active_drag.as_mut().is_some_and(|drag| {
+                        drag.surface == surface_id
+                            && matches!(
+                                drag.session.on_pointer_leave(
+                                    Instant::now(),
+                                    overlay_mode,
+                                    coord_mode,
+                                    DRAG_LEAVE_GRACE_DURATION,
+                                ),
+                                DragLeaveDecision::HoldInGrace { .. }
+                            )
                     });
+                    if hold_in_grace {
+                        if self.sync_surface_input_region(surface_id) {
+                            if let Some(mapped) =
+                                self.entry(surface_id).and_then(|e| e.mapped.as_ref())
+                            {
+                                if mapped.tracking.configured {
+                                    mapped.wl_surface().commit();
+                                }
+                            }
+                        }
+                    } else {
+                        self.finish_or_cancel_active_drag(surface_id);
+                        if self.hovered_surface == Some(surface_id) {
+                            self.hovered_surface = None;
+                        }
+                        self.events.push_back(WaylandEvent::PointerLeft {
+                            surface: surface_id,
+                        });
+                    }
                 }
                 PointerEventKind::Motion { .. } => {
                     record_pointer_hover_on(
@@ -3218,6 +3480,13 @@ impl PointerHandler for ShellState {
                     }
                 }
                 PointerEventKind::Press { button, serial, .. } => {
+                    if let Some(ref s) = seat {
+                        self.recent_input_serial.record(
+                            s.clone(),
+                            serial,
+                            Some(event.surface.clone()),
+                        );
+                    }
                     if self.click_through_locked {
                         continue;
                     }
@@ -3248,7 +3517,14 @@ impl PointerHandler for ShellState {
                         });
                     }
                 }
-                PointerEventKind::Release { button, .. } => {
+                PointerEventKind::Release { button, serial, .. } => {
+                    if let Some(ref s) = seat {
+                        self.recent_input_serial.record(
+                            s.clone(),
+                            serial,
+                            Some(event.surface.clone()),
+                        );
+                    }
                     if button == BTN_LEFT
                         && self
                             .active_drag
@@ -3325,7 +3601,7 @@ delegate_layer!(ShellState);
 delegate_xdg_shell!(ShellState);
 delegate_xdg_window!(ShellState);
 delegate_xdg_popup!(ShellState);
-delegate_activation!(ShellState);
+delegate_activation!(ShellState, ActivationRequestSpec);
 delegate_registry!(ShellState);
 
 impl ProvidesRegistryState for ShellState {
@@ -3511,6 +3787,79 @@ impl Dispatch<WlCallback, DragSyncData> for ShellState {
     }
 }
 
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for ShellState {
+    wayland_client::event_created_child!(ShellState, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ())
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _manager: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                let id = toplevel.id();
+                state.foreign_toplevel_handles.insert(id.clone(), toplevel);
+                state.foreign_toplevel.on_toplevel_created(id);
+            }
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                for (_, handle) in state.foreign_toplevel_handles.drain() {
+                    handle.destroy();
+                }
+                state.foreign_toplevel_manager = None;
+                state.foreign_toplevel.on_manager_finished();
+                state.emit_foreign_toplevel_if_changed();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = handle.id();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                state.foreign_toplevel.on_app_id(&id, &app_id);
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                state.foreign_toplevel.on_output_enter(&id, output.id());
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                state.foreign_toplevel.on_output_leave(&id, &output.id());
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw_bytes } => {
+                state.foreign_toplevel.on_state_bytes(&id, &raw_bytes);
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                if state.foreign_toplevel.on_done(&id) {
+                    state.emit_foreign_toplevel_if_changed();
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                let removed = state.foreign_toplevel.on_toplevel_closed(&id);
+                state.foreign_toplevel_handles.remove(&id);
+                handle.destroy();
+                if removed {
+                    state.emit_foreign_toplevel_if_changed();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// High-level native Wayland shell driving `Main` and `VisitGuest` pet surfaces.
 pub struct WaylandShell {
     event_loop: EventLoop<'static, ShellState>,
@@ -3593,6 +3942,10 @@ impl WaylandShell {
         let fractional_scale_manager = globals
             .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
+        let foreign_toplevel_manager = globals
+            .bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ())
+            .ok();
+        let has_foreign_toplevel = foreign_toplevel_manager.is_some();
         let text_input_manager = globals
             .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
             .ok();
@@ -3619,6 +3972,10 @@ impl WaylandShell {
             xdg_activation,
             viewporter,
             fractional_scale_manager,
+            foreign_toplevel_manager,
+            foreign_toplevel_handles: HashMap::new(),
+            foreign_toplevel: ForeignToplevelTracker::new(has_foreign_toplevel),
+            last_emitted_foreign_toplevel: CompositorAwarenessState::unavailable(),
             text_input: WaylandTextInput::new(text_input_manager),
             keyboard: None,
             keyboard_seat: None,
@@ -3628,6 +3985,7 @@ impl WaylandShell {
             pointer: None,
             pointer_seat: None,
             last_pointer_seat: None,
+            recent_input_serial: RecentInputSerialTracker::new(),
             hovered_surface: None,
             overlay_mode,
             grab_coordinate_mode,
@@ -3688,6 +4046,8 @@ impl WaylandShell {
         for seat in state.seat_state.seats() {
             state.text_input.ensure_for_seat(&seat, &qh);
         }
+        // Emit initial foreign-toplevel availability snapshot even when 0 desktop windows are open.
+        state.emit_foreign_toplevel_if_changed();
 
         if state.output_logical_size.is_some()
             || state.overlay_mode == OverlayMode::GracefulFallback
@@ -3781,6 +4141,12 @@ impl WaylandShell {
         self.state.fractional_scale_manager.is_some() && self.state.viewporter.is_some()
     }
 
+    /// Returns `true` when `zwlr_foreign_toplevel_management_v1` was bound on this Wayland display.
+    #[inline]
+    pub fn has_foreign_toplevel(&self) -> bool {
+        self.state.foreign_toplevel.is_available()
+    }
+
     /// Current logical `(x, y)` margins of `surface`.
     #[inline]
     pub fn surface_position(&self, surface: SurfaceId) -> Option<(i32, i32)> {
@@ -3857,11 +4223,21 @@ impl WaylandShell {
             self.state.apply_command(cmd);
         }
 
+        let now_before = Instant::now();
+        self.state.expire_stale_drag_leave_grace(now_before);
+
         // Present already-dirty surfaces before blocking if initial configure already arrived.
         self.state.present_dirty_surfaces(renderer)?;
         let _ = self.state.conn.flush();
 
-        self.event_loop.dispatch(timeout, &mut self.state)?;
+        let effective_timeout = clamp_poll_timeout_for_drag_grace(
+            timeout,
+            self.state.pending_drag_leave_timeout(Instant::now()),
+        );
+        self.event_loop
+            .dispatch(effective_timeout, &mut self.state)?;
+
+        self.state.expire_stale_drag_leave_grace(Instant::now());
 
         while let Some(cmd) = self.local_commands.pop_front() {
             self.state.apply_command(cmd);
@@ -5320,5 +5696,86 @@ mod tests {
                 "egl_present:1:315x330".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn xdg_activation_request_builder_forwards_recent_seat_and_serial_and_handles_surface_or_seat_teardown(
+    ) {
+        let mut tracker = RecentInputSerialTracker::<u32, &'static str>::new();
+
+        // 1. Before any user input event, gracefully falls back to seat_and_serial = None
+        let initial_req = build_xdg_activation_request(
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| *s == "main_wl_surface",
+        );
+        assert_eq!(
+            initial_req,
+            ActivationRequestSpec {
+                app_id: Some("org.kurocat.wayland".to_string()),
+                seat_and_serial: None,
+                requesting_surface: Some("main_wl_surface"),
+                target_surface: "main_wl_surface",
+            }
+        );
+
+        // 2. Synthetic serial 0 is ignored; real pointer press/release serials update tracker
+        tracker.record(7, 0, Some("main_wl_surface"));
+        assert!(tracker.latest().is_none());
+
+        tracker.record(7, 412, Some("main_wl_surface"));
+        let main_req = build_xdg_activation_request(
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| matches!(*s, "main_wl_surface" | "guest_wl_surface"),
+        );
+        assert_eq!(
+            main_req,
+            ActivationRequestSpec {
+                app_id: Some("org.kurocat.wayland".to_string()),
+                seat_and_serial: Some((7, 412)),
+                requesting_surface: Some("main_wl_surface"),
+                target_surface: "main_wl_surface",
+            }
+        );
+
+        // 3. Cross-surface activation (e.g. Main received serial 412, activating VisitGuest)
+        //    keeps Main as the focused requesting_surface while targeting VisitGuest!
+        let guest_req = build_xdg_activation_request(
+            SurfaceId::VisitGuest.app_id(),
+            "guest_wl_surface",
+            &tracker,
+            |s| matches!(*s, "main_wl_surface" | "guest_wl_surface"),
+        );
+        assert_eq!(
+            guest_req,
+            ActivationRequestSpec {
+                app_id: Some("org.kurocat.wayland.guest".to_string()),
+                seat_and_serial: Some((7, 412)),
+                requesting_surface: Some("main_wl_surface"),
+                target_surface: "guest_wl_surface",
+            }
+        );
+
+        // 4. If the most recent serial came from a popup surface that was just closed/destroyed,
+        //    requesting_surface falls back safely to target_surface (never sending a dead WlSurface)
+        tracker.record(7, 519, Some("closed_popup_wl_surface"));
+        let after_popup_req = build_xdg_activation_request(
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| *s == "main_wl_surface",
+        );
+        assert_eq!(after_popup_req.seat_and_serial, Some((7, 519)));
+        assert_eq!(after_popup_req.requesting_surface, Some("main_wl_surface"));
+        assert_eq!(after_popup_req.target_surface, "main_wl_surface");
+
+        // 5. Removing seat 7 clears stale serials; removing an unrelated seat 99 preserves seat 7
+        tracker.clear_for_seat(&99);
+        assert!(tracker.latest().is_some());
+        tracker.clear_for_seat(&7);
+        assert!(tracker.latest().is_none());
     }
 }

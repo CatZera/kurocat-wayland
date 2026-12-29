@@ -119,6 +119,40 @@ pub enum GrabCoordinateMode {
     CompositorToplevelMove,
 }
 
+/// Active runtime `Compositor Awareness` backend (ADR 0009, ADR 0012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositorAwarenessBackend {
+    /// Standard Wayland mode without foreign-toplevel or `$NIRI_SOCKET` state
+    /// (e.g. KDE Plasma 6 `wlr-layer-shell` `Layer::Top` fullscreen yield or GNOME `Graceful Fallback`).
+    #[default]
+    None,
+    /// Niri `$NIRI_SOCKET` IPC `EventStream` (per-output fullscreen, Overview, and workspace-accurate `app_id` 0-FPS hide).
+    NiriIpc,
+    /// Wayland `zwlr_foreign_toplevel_management_v1` (Hyprland, Sway, River, LabWC: per-output fullscreen and focused `app_id` 0-FPS hide).
+    ForeignToplevel,
+}
+
+impl CompositorAwarenessBackend {
+    /// Returns `true` when 0-FPS `Compositor Awareness` (`NiriIpc` or `ForeignToplevel`) is active.
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` when the active backend exposes compositor Overview state (`NiriIpc` only).
+    #[inline]
+    pub const fn supports_overview_hide(self) -> bool {
+        matches!(self, Self::NiriIpc)
+    }
+
+    /// Returns `true` when 0-FPS `app_id` hiding (`niriHideAppIds`) is actively evaluated at runtime.
+    #[inline]
+    pub const fn supports_app_id_hide(self) -> bool {
+        matches!(self, Self::NiriIpc | Self::ForeignToplevel)
+    }
+}
+
 /// Transport connection status of the Visit WebSocket client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -239,9 +273,13 @@ pub struct DaemonSnapshot {
     /// Connector name of the `wl_output` currently hosting the primary `Overlay Surface`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_output: Option<String>,
-    /// `true` when optional compositor-specific IPC `Compositor Awareness` (e.g. Niri `$NIRI_SOCKET`) is active.
+    /// `true` when optional 0-FPS `Compositor Awareness` (`$NIRI_SOCKET` or `zwlr_foreign_toplevel_management_v1`) is active.
     #[serde(default)]
     pub compositor_awareness_active: bool,
+    /// Detected `Compositor Awareness` backend (`none` | `niri_ipc` | `foreign_toplevel`),
+    /// with strict `$NIRI_SOCKET` (`niri_ipc`) priority over `zwlr_foreign_toplevel_management_v1` (`foreign_toplevel`).
+    #[serde(default)]
+    pub compositor_awareness_backend: CompositorAwarenessBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_notice: Option<String>,
     /// Non-fatal diagnostic or feedback notice from the most recent Wardrobe `.glb` import/remove action.
@@ -254,6 +292,27 @@ pub struct DaemonSnapshot {
 }
 
 impl DaemonSnapshot {
+    /// Effective `Compositor Awareness` backend, honoring legacy snapshots that only set
+    /// `compositor_awareness_active = true` without an explicit `compositor_awareness_backend`.
+    #[inline]
+    pub const fn effective_compositor_awareness_backend(&self) -> CompositorAwarenessBackend {
+        match self.compositor_awareness_backend {
+            CompositorAwarenessBackend::None if self.compositor_awareness_active => {
+                CompositorAwarenessBackend::NiriIpc
+            }
+            other => other,
+        }
+    }
+
+    /// Returns `true` when Niri `$NIRI_SOCKET` `Compositor Awareness` is the active backend.
+    #[inline]
+    pub const fn niri_awareness_available(&self) -> bool {
+        matches!(
+            self.effective_compositor_awareness_backend(),
+            CompositorAwarenessBackend::NiriIpc
+        )
+    }
+
     /// Returns `true` when `settings.display_id` is set to a connector name that is not currently
     /// present in `connected_outputs` (indicating temporary hot-unplug fallback).
     pub fn is_saved_output_offline(&self) -> bool {
@@ -285,6 +344,7 @@ impl Default for DaemonSnapshot {
             connected_outputs: Vec::new(),
             active_output: None,
             compositor_awareness_active: false,
+            compositor_awareness_backend: CompositorAwarenessBackend::None,
             status_notice: None,
             wardrobe_notice: None,
             wardrobe: WardrobeState::default(),
@@ -585,6 +645,7 @@ mod tests {
             ],
             active_output: Some("DP-2".to_string()),
             compositor_awareness_active: true,
+            compositor_awareness_backend: CompositorAwarenessBackend::ForeignToplevel,
             status_notice: Some("Running in xdg_toplevel Graceful Fallback".to_string()),
             visit: VisitStatusSummary {
                 my_uid: "KC-7K9M3P2".to_string(),
@@ -620,6 +681,21 @@ mod tests {
         let mut pinned_offline = pinned_online;
         pinned_offline.settings.display_id = Some("HDMI-A-1".to_string());
         assert!(pinned_offline.is_saved_output_offline());
+        assert_eq!(
+            pinned_offline.effective_compositor_awareness_backend(),
+            CompositorAwarenessBackend::ForeignToplevel
+        );
+        assert!(!pinned_offline.niri_awareness_available());
+
+        // Legacy snapshots setting only compositor_awareness_active=true resolve cleanly to NiriIpc
+        let legacy: DaemonSnapshot =
+            serde_json::from_str(r#"{"settings":{},"paused":false,"overlay_mode":"overlay_surface","grab_coordinate_mode":"unprobed","global_input_active":true,"compositor_awareness_active":true,"visit":{"my_uid":"","my_nick":"","connection":"offline","phase":"idle","online_count":0,"dock_mode":"beside","my_prop":"cushion","guest_prop":"cushion"}}"#)
+                .expect("deserialize legacy snapshot");
+        assert_eq!(
+            legacy.effective_compositor_awareness_backend(),
+            CompositorAwarenessBackend::NiriIpc
+        );
+        assert!(legacy.niri_awareness_available());
     }
 
     #[test]

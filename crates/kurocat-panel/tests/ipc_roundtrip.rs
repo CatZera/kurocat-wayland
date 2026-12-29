@@ -1238,3 +1238,92 @@ async fn plush_fur_3d_toggle_roundtrips_over_unix_socket_and_preserves_unknown_s
     client.disconnect();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn compositor_awareness_backend_transitions_and_lossless_hide_app_ids_roundtrip_over_ipc() {
+    use kurocat_core::ipc::CompositorAwarenessBackend;
+    use kurocat_panel::PanelEffect;
+
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-compositor-awareness.sock");
+
+    let mut initial = DaemonSnapshot {
+        compositor_awareness_active: true,
+        compositor_awareness_backend: CompositorAwarenessBackend::ForeignToplevel,
+        ..Default::default()
+    };
+    initial
+        .settings
+        .set_niri_hide_app_ids(vec!["mpv".to_string()]);
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial).expect("bind IPC server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect IPC client");
+
+    let welcome = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let PanelIpcEvent::Snapshot(snap) = welcome else {
+        panic!("expected welcome snapshot, got {welcome:?}");
+    };
+
+    let mut model = PanelModel::from_snapshot(*snap);
+    assert_eq!(
+        model.compositor_awareness_backend(),
+        CompositorAwarenessBackend::ForeignToplevel
+    );
+    let _ = render_panel(&model);
+
+    // Edit and submit hideAppIds under ForeignToplevel mode
+    let _ = model.update(PanelMessage::NiriHideAppIdsInputChanged(
+        "mpv, com.obsproject.Studio".to_string(),
+    ));
+    for fx in model.update(PanelMessage::SubmitNiriHideAppIds) {
+        if let PanelEffect::SendIpc(msg) = fx {
+            client.send(msg).expect("send SetNiriAwarenessConfig");
+        }
+    }
+
+    let cmd = tokio::time::timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cmd,
+        PanelCommand::SetNiriAwarenessConfig {
+            hide_on_overview: true,
+            hide_app_ids: vec!["mpv".to_string(), "com.obsproject.Studio".to_string()],
+        }
+    );
+
+    // Broadcast backend transition ForeignToplevel -> NiriIpc -> None (KWin) and verify lossless preservation
+    for backend in [
+        CompositorAwarenessBackend::NiriIpc,
+        CompositorAwarenessBackend::None,
+    ] {
+        let mut next = server.latest_snapshot();
+        next.compositor_awareness_active = backend.is_active();
+        next.compositor_awareness_backend = backend;
+        server.broadcast_snapshot(next);
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let PanelIpcEvent::Snapshot(incoming) = ev else {
+            panic!("expected snapshot push, got {ev:?}");
+        };
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(incoming));
+        assert_eq!(model.compositor_awareness_backend(), backend);
+        assert_eq!(
+            model.snapshot.settings.niri_hide_app_ids(),
+            vec!["mpv", "com.obsproject.Studio"]
+        );
+        let _ = render_panel(&model);
+    }
+
+    client.disconnect();
+    server.shutdown();
+}

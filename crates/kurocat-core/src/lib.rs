@@ -25,9 +25,9 @@ pub use context_menu::{
     ContextMenuTarget,
 };
 pub use ipc::{
-    default_ipc_socket_path, ConnectedOutput, DaemonSnapshot, GrabCoordinateMode, OverlayMode,
-    PanelCommand, PanelTabTarget, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
-    VisitSessionPhase, VisitStatusSummary,
+    default_ipc_socket_path, CompositorAwarenessBackend, ConnectedOutput, DaemonSnapshot,
+    GrabCoordinateMode, OverlayMode, PanelCommand, PanelTabTarget, PendingFriendRequest,
+    VisitConnectionState, VisitFriendSummary, VisitSessionPhase, VisitStatusSummary,
 };
 pub use keyboard::{
     is_protected_wasd_key, is_right_edge_tail_key, resolve_65_key_spec, screen_oriented_key_bounds,

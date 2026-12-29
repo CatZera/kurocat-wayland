@@ -718,10 +718,8 @@ fn render_settings_tab(
     // 3b. Monitor Selector Card (`Output Affinity` — ADR 0009)
     sections.push(render_monitor_card(model, pal, compact));
 
-    // 3c. Optional Niri `Compositor Awareness` Card (shown only when `$NIRI_SOCKET` awareness is active)
-    if model.is_compositor_awareness_active() {
-        sections.push(render_compositor_awareness_card(model, pal, compact));
-    }
+    // 3c. Generalized `Compositor Awareness` Card (`NiriIpc` / `ForeignToplevel` / standard `None` — ADR 0012)
+    sections.push(render_compositor_awareness_card(model, pal, compact));
 
     // 3d. Desk Peripherals, Collar & Per-Breed Name Tag Card
     sections.push(render_desk_appearance_card(model, pal, compact));
@@ -2535,81 +2533,102 @@ fn render_compositor_awareness_card(
     compact: bool,
 ) -> Element<'_, PanelMessage> {
     let s = &model.snapshot.settings;
+    let ui_status = model.compositor_awareness_ui_status(compact);
     let app_ids = s.niri_hide_app_ids();
-    let heading_label = if compact {
-        "合成器感知 (Niri)"
-    } else {
-        "合成器感知 (Niri) · Compositor Awareness"
-    };
-    let status_badge = if compact {
-        "0 FPS".to_string()
-    } else {
-        "0 FPS 避让 · Active".to_string()
-    };
 
     let heading_row = row![
-        section_heading(heading_label, pal),
+        section_heading(&ui_status.heading, pal),
         space::horizontal(),
-        badge_pill(status_badge, pal),
+        badge_pill(ui_status.status_badge, pal),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let count_badge = format_niri_app_count_badge(app_ids.len());
+    let mut col = column![heading_row].spacing(8).width(Length::Fill);
 
-    let app_ids_input = text_input(
-        "输入 app_id，逗号或换行分隔 (如 mpv, obs)…",
-        &model.niri_hide_app_ids_input,
-    )
-    .on_input(PanelMessage::NiriHideAppIdsInputChanged)
-    .on_submit(PanelMessage::SubmitNiriHideAppIds)
-    .size(13)
-    .padding([6, 8])
-    .width(Length::Fill);
-
-    let apply_label = if compact { "应用" } else { "应用 · Apply" };
-    let apply_btn = button(text(apply_label).size(12))
-        .padding([6, 11])
-        .on_press(PanelMessage::SubmitNiriHideAppIds)
-        .style(move |_theme, status| secondary_button_style(pal, status));
-
-    let mut col = column![
-        heading_row,
-        setting_toggle_row(
+    if ui_status.show_niri_overview_toggle {
+        col = col.push(setting_toggle_row(
             "概览时隐藏 · Hide in Niri Overview",
             s.hide_on_niri_overview(),
             PanelMessage::ToggleHideOnNiriOverview,
             pal,
-        ),
-        rule::horizontal(1),
-        row![
-            text("自动隐藏应用 · Auto-Hide App IDs")
-                .size(13)
-                .color(pal.text_primary),
-            space::horizontal(),
-            badge_pill(count_badge, pal),
-        ]
-        .align_y(Alignment::Center),
-        row![app_ids_input, apply_btn]
-            .spacing(6)
-            .align_y(Alignment::Center),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
+        ));
+        col = col.push(rule::horizontal(1));
+    } else if ui_status.show_niri_only_overview_note {
+        col = col.push(
+            text("ℹ 概览模式隐藏仅限 Niri ($NIRI_SOCKET) · Overview auto-hide is Niri-only")
+                .size(11)
+                .color(pal.text_secondary),
+        );
+        col = col.push(rule::horizontal(1));
+    }
 
-    if !app_ids.is_empty() {
+    if ui_status.app_id_editor_enabled {
+        let count_badge = format_niri_app_count_badge(app_ids.len());
+        let app_ids_label = if ui_status.show_niri_only_overview_note {
+            "焦点应用隐藏 · Auto-Hide Focused App IDs"
+        } else {
+            "自动隐藏应用 · Auto-Hide App IDs"
+        };
+        let app_ids_input = text_input(
+            "输入 app_id，逗号或换行分隔 (如 mpv, obs)…",
+            &model.niri_hide_app_ids_input,
+        )
+        .on_input(PanelMessage::NiriHideAppIdsInputChanged)
+        .on_submit(PanelMessage::SubmitNiriHideAppIds)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
+
+        let apply_label = if compact { "应用" } else { "应用 · Apply" };
+        let apply_btn = button(text(apply_label).size(12))
+            .padding([6, 11])
+            .on_press(PanelMessage::SubmitNiriHideAppIds)
+            .style(move |_theme, status| secondary_button_style(pal, status));
+
+        col = col
+            .push(
+                row![
+                    text(app_ids_label).size(13).color(pal.text_primary),
+                    space::horizontal(),
+                    badge_pill(count_badge, pal),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![app_ids_input, apply_btn]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            );
+
+        if !app_ids.is_empty() {
+            let chips: Vec<Element<'_, PanelMessage>> =
+                app_ids.into_iter().map(|id| badge_pill(id, pal)).collect();
+            col = col.push(row(chips).spacing(5).wrap());
+        }
+    } else if !app_ids.is_empty() {
+        let count_badge = format_niri_app_count_badge(app_ids.len());
         let chips: Vec<Element<'_, PanelMessage>> =
             app_ids.into_iter().map(|id| badge_pill(id, pal)).collect();
-        col = col.push(row(chips).spacing(5).wrap());
+        col = col
+            .push(
+                row![
+                    text("已无损保留 app_id · Preserved Hide App IDs")
+                        .size(12)
+                        .color(pal.text_secondary),
+                    space::horizontal(),
+                    badge_pill(count_badge, pal),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .push(row(chips).spacing(5).wrap());
     }
 
     col = col.push(
-        text(
-            "当 Niri 概览打开、当前屏幕全屏 (需开启全屏避让) 或匹配上述 app_id (大小写不敏感) 时自动 0 FPS 隐藏，结束后原位恢复",
-        )
-        .size(11)
-        .color(pal.text_secondary),
+        text(ui_status.capability_summary)
+            .size(11)
+            .color(pal.text_secondary),
     );
 
     card_box(pal, col.into())
