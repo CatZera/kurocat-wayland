@@ -20,8 +20,8 @@ use kurocat_core::profile::{
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_core::wardrobe::{
-    clamp_wardrobe_offset, clamp_wardrobe_scale, has_glb_extension, normalize_hex_color,
-    normalize_local_glb_path, WardrobeSlot,
+    clamp_wardrobe_offset, clamp_wardrobe_scale, has_glb_extension, has_sticker_extension,
+    normalize_hex_color, normalize_local_asset_path, WardrobeSlot,
 };
 
 use crate::ipc::{DoorPolicy, PanelToDaemon};
@@ -1127,30 +1127,38 @@ impl PanelModel {
             }
 
             PanelMessage::SubmitWardrobeGlbImport => {
-                let normalized = normalize_local_glb_path(&self.wardrobe_glb_path_input);
+                let normalized = normalize_local_asset_path(&self.wardrobe_glb_path_input);
                 if normalized.is_empty() {
-                    self.wardrobe_glb_error =
-                        Some("请输入本地 .glb 模型路径 · Enter a local .glb file path".to_string());
-                    return effects;
-                }
-                if !has_glb_extension(Path::new(&normalized)) {
                     self.wardrobe_glb_error = Some(
-                        "仅支持导入 .glb 二进制 3D 模型文件 · Only .glb binary 3D files are supported"
+                        "请输入本地 .glb 或 .png/.webp/.jpg 路径 · Enter a local .glb or .png/.webp/.jpg path"
                             .to_string(),
                     );
                     return effects;
                 }
-                self.wardrobe_glb_path_input.clear();
-                self.wardrobe_glb_error = None;
-                self.snapshot.wardrobe_notice = None;
-                self.emit_ipc(
-                    &mut effects,
-                    PanelToDaemon::Command(PanelCommand::ImportWardrobeGlb {
+                let asset_path = Path::new(&normalized);
+                let cmd = if has_glb_extension(asset_path) {
+                    PanelCommand::ImportWardrobeGlb {
                         path: normalized,
                         slot: self.active_wardrobe_slot,
                         name: None,
-                    }),
-                );
+                    }
+                } else if has_sticker_extension(asset_path) {
+                    PanelCommand::ImportWardrobeSticker {
+                        path: normalized,
+                        slot: self.active_wardrobe_slot,
+                        name: None,
+                    }
+                } else {
+                    self.wardrobe_glb_error = Some(
+                        "仅支持导入 .glb (3D) 或 .png / .webp / .jpg 贴纸文件 (2D+3D) · Only .glb or .png/.webp/.jpg files are supported"
+                            .to_string(),
+                    );
+                    return effects;
+                };
+                self.wardrobe_glb_path_input.clear();
+                self.wardrobe_glb_error = None;
+                self.snapshot.wardrobe_notice = None;
+                self.emit_ipc(&mut effects, PanelToDaemon::Command(cmd));
             }
 
             PanelMessage::RemoveWardrobeImportedAccessory(item_id) => {
@@ -1473,26 +1481,32 @@ impl PanelModel {
             PanelMessage::WindowFileDropped(path) => {
                 self.wardrobe_file_hovered = false;
                 self.active_tab = PanelTab::Wardrobe;
-                if !has_glb_extension(&path) {
+                let path_str = path.to_string_lossy().into_owned();
+                let cmd = if has_glb_extension(&path) {
+                    PanelCommand::ImportWardrobeGlb {
+                        path: path_str,
+                        slot: self.active_wardrobe_slot,
+                        name: None,
+                    }
+                } else if has_sticker_extension(&path) {
+                    PanelCommand::ImportWardrobeSticker {
+                        path: path_str,
+                        slot: self.active_wardrobe_slot,
+                        name: None,
+                    }
+                } else {
                     let fname = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        .unwrap_or(path_str);
                     self.wardrobe_glb_error = Some(format!(
-                        "不支持的文件格式（{fname}）：仅支持拖入 .glb 二进制 3D 模型 · Unsupported file; only .glb is accepted"
+                        "不支持的文件格式（{fname}）：仅支持拖入 .glb (3D) 或 .png / .webp / .jpg 贴纸 (2D+3D) · Unsupported file; expected .glb or .png/.webp/.jpg"
                     ));
                     return effects;
-                }
+                };
                 self.wardrobe_glb_error = None;
                 self.snapshot.wardrobe_notice = None;
-                self.emit_ipc(
-                    &mut effects,
-                    PanelToDaemon::Command(PanelCommand::ImportWardrobeGlb {
-                        path: path.to_string_lossy().into_owned(),
-                        slot: self.active_wardrobe_slot,
-                        name: None,
-                    }),
-                );
+                self.emit_ipc(&mut effects, PanelToDaemon::Command(cmd));
             }
 
             PanelMessage::IpcSnapshotReceived(mut incoming) => {
@@ -2627,14 +2641,14 @@ mod tests {
         assert_eq!(model.active_tab, PanelTab::Settings);
         assert_eq!(model.active_wardrobe_slot, WardrobeSlot::HeadTop);
 
-        // 1. Blank and non-.glb path submissions fail locally with clear validation error
+        // 1. Blank and unsupported (e.g. .svg) path submissions fail locally with clear validation error
         assert!(model
             .update(PanelMessage::SubmitWardrobeGlbImport)
             .is_empty());
         assert!(model.wardrobe_glb_error.is_some());
 
         let _ = model.update(PanelMessage::WardrobeGlbPathInputChanged(
-            "/tmp/not_a_glb.png".to_string(),
+            "/tmp/not_supported.svg".to_string(),
         ));
         assert!(model.wardrobe_glb_error.is_none());
         assert!(model
@@ -2643,7 +2657,7 @@ mod tests {
         assert!(model
             .wardrobe_glb_error
             .as_deref()
-            .is_some_and(|e| e.contains(".glb")));
+            .is_some_and(|e| e.contains(".glb") && e.contains(".png")));
 
         // 2. Valid `file://` quoted .glb path normalizes and dispatches ImportWardrobeGlb for active slot
         let _ = model.update(PanelMessage::SelectWardrobeSlot(WardrobeSlot::Face));
@@ -2663,6 +2677,30 @@ mod tests {
         );
         assert!(model.wardrobe_glb_path_input.is_empty());
         assert!(model.wardrobe_glb_error.is_none());
+
+        // 2b. Valid `.png` / `.webp` / `.jpg` paths route cleanly to ImportWardrobeSticker!
+        for (raw_sticker, expected_sticker) in [
+            (" 'file:///tmp/Cute%20Star.PNG' ", "/tmp/Cute Star.PNG"),
+            ("/tmp/blush.webp", "/tmp/blush.webp"),
+            ("/tmp/ribbon.jpeg", "/tmp/ribbon.jpeg"),
+        ] {
+            let _ = model.update(PanelMessage::WardrobeGlbPathInputChanged(
+                raw_sticker.to_string(),
+            ));
+            let sticker_fx = model.update(PanelMessage::SubmitWardrobeGlbImport);
+            assert_eq!(
+                sticker_fx,
+                vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                    PanelCommand::ImportWardrobeSticker {
+                        path: expected_sticker.to_string(),
+                        slot: WardrobeSlot::Face,
+                        name: None,
+                    }
+                ))]
+            );
+            assert!(model.wardrobe_glb_path_input.is_empty());
+            assert!(model.wardrobe_glb_error.is_none());
+        }
 
         // 3. Native `iced` window::Event::FileHovered / FilesHoveredLeft / FileDropped:
         //    Dropping from Settings tab auto-switches to Wardrobe tab, rejects non-.glb, and accepts .glb!
@@ -2693,6 +2731,21 @@ mod tests {
             vec![PanelEffect::SendIpc(PanelToDaemon::Command(
                 PanelCommand::ImportWardrobeGlb {
                     path: "/tmp/gold_bell.glb".to_string(),
+                    slot: WardrobeSlot::Neck,
+                    name: None,
+                }
+            ))]
+        );
+
+        let drop_sticker_fx = model.update(PanelMessage::WindowFileDropped(PathBuf::from(
+            "/tmp/clover_sticker.webp",
+        )));
+        assert!(model.wardrobe_glb_error.is_none());
+        assert_eq!(
+            drop_sticker_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                PanelCommand::ImportWardrobeSticker {
+                    path: "/tmp/clover_sticker.webp".to_string(),
                     slot: WardrobeSlot::Neck,
                     name: None,
                 }

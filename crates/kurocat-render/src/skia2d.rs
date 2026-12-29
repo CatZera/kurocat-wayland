@@ -10,16 +10,18 @@ use crate::renderer::{
     copy_rgba_to_argb8888_le, logical_size_from_physical, sanitize_scale, LogicalRect, PetRenderer,
     PresentError, PresentGeometry, RenderScene, RenderSurface, RenderedFrame, SurfacePresenter,
 };
+use crate::sticker2d::Sticker2dCache;
 use crate::text::TextEngine;
 
 /// Procedural 2D `tiny-skia` implementation of `PetRenderer` (ADR 0007).
 ///
-/// Caches `cosmic-text` font discovery, rasterized `swash` glyphs, and a reusable scratch
-/// `Pixmap` across frames so `wl_shm` presentation avoids per-frame heap allocation and
-/// performs zero pixel readback for click-through.
+/// Caches `cosmic-text` font discovery, rasterized `swash` glyphs, decoded `sticker_2d`
+/// premultiplied `Pixmap`s, and a reusable scratch `Pixmap` across frames so `wl_shm`
+/// presentation avoids per-frame heap allocation and performs zero pixel readback for click-through.
 #[derive(Debug)]
 pub struct TinySkia2dRenderer {
     text_engine: TextEngine,
+    sticker_cache: Sticker2dCache,
     hit_tile_logical_px: i32,
     scratch_pixmap: Option<Pixmap>,
 }
@@ -35,6 +37,7 @@ impl TinySkia2dRenderer {
     pub fn new() -> Self {
         Self {
             text_engine: TextEngine::new(),
+            sticker_cache: Sticker2dCache::new(),
             hit_tile_logical_px: DEFAULT_HIT_TILE_LOGICAL_PX,
             scratch_pixmap: None,
         }
@@ -44,9 +47,16 @@ impl TinySkia2dRenderer {
     pub fn new_headless_empty() -> Self {
         Self {
             text_engine: TextEngine::new_headless_empty(),
+            sticker_cache: Sticker2dCache::new(),
             hit_tile_logical_px: DEFAULT_HIT_TILE_LOGICAL_PX,
             scratch_pixmap: None,
         }
+    }
+
+    /// Number of currently cached decoded `sticker_2d` premultiplied `Pixmap`s.
+    #[cfg(test)]
+    pub(crate) fn cached_sticker_count(&self) -> usize {
+        self.sticker_cache.ready_asset_count()
     }
 
     /// Customize the logical tile granularity (`1..=64` px) used when generating the **Analytic Hit-Mask**.
@@ -194,6 +204,7 @@ impl PetRenderer for TinySkia2dRenderer {
         draw_scene(
             &mut pixmap,
             &mut self.text_engine,
+            Some(&mut self.sticker_cache),
             scene,
             logical_w as f32,
             logical_h as f32,
@@ -245,7 +256,14 @@ impl PetRenderer for TinySkia2dRenderer {
             return Ok(());
         };
 
-        draw_scene(pixmap, &mut self.text_engine, scene, lw as f32, lh as f32);
+        draw_scene(
+            pixmap,
+            &mut self.text_engine,
+            Some(&mut self.sticker_cache),
+            scene,
+            lw as f32,
+            lh as f32,
+        );
 
         let rgba_bytes = pixmap.data();
         presenter.present_shm_argb8888(pw, ph, &mut |dst| {

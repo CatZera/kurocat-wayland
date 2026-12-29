@@ -1016,13 +1016,19 @@ fn render_imported_glb_accessory_card<'a>(
         ))
         .style(move |_theme, status| danger_button_style(pal, status));
 
+    let (mode_icon, mode_badge) = match item.community_mode.as_deref() {
+        Some("sticker_2d") => ("🖼️", "贴纸 2D/3D"),
+        Some("procedural_3d") => ("🧩", "Procedural 3D"),
+        _ => ("📦", "GLB 3D"),
+    };
+
     let info_col = column![
-        text(format!("📦 {}", item.name))
+        text(format!("{mode_icon} {}", item.name))
             .size(13)
             .color(pal.text_primary),
         row![
             badge_pill(slot_tag, pal),
-            badge_pill("GLB 3D".to_string(), pal),
+            badge_pill(mode_badge.to_string(), pal),
         ]
         .spacing(5)
         .wrap(),
@@ -1149,11 +1155,11 @@ fn render_wardrobe_tab(
         render_col = render_col.push(
             container(
                 column![
-                    text("✨ 内置饰品支持 2D / 3D 双模式 · Built-in Accessories Render in 2D & 3D")
+                    text("✨ 内置饰品与 2D 贴纸支持 2D / 3D 双模式 · Built-ins & Stickers Render in 2D & 3D")
                         .size(12)
                         .color(pal.info_fg),
                     text(
-                        "当前处于 2D (CPU) 渲染模式：全部 12 款官方内置饰品与霓虹电竞耳机均在 2D 与 3D 模式下同步显示并支持联机串门；仅本地导入的 .glb 3D 模型需切换至 3D (EGL) 模式渲染。"
+                        "当前处于 2D (CPU) 渲染模式：全部 12 款官方内置饰品、霓虹电竞耳机以及本地导入的 .png / .webp / .jpg 贴纸均在 2D 与 3D 模式下同步显示；本地 .glb 与 procedural_3d 3D 模型需切换至 3D (EGL) 模式渲染。"
                     )
                     .size(11)
                     .color(pal.info_fg),
@@ -1239,7 +1245,14 @@ fn render_wardrobe_tab(
     let equipped_imported = equipped_id.and_then(|id| w.imported_accessory_for_id(id));
     let equipped_summary = match (equipped_id, equipped_meta, equipped_imported) {
         (_, Some(meta), _) => format!("当前: {} {}", meta.emoji, meta.name_zh),
-        (_, None, Some(imp)) => format!("当前: 📦 {}", imp.name),
+        (_, None, Some(imp)) => {
+            let icon = match imp.community_mode.as_deref() {
+                Some("sticker_2d") => "🖼️",
+                Some("procedural_3d") => "🧩",
+                _ => "📦",
+            };
+            format!("当前: {icon} {}", imp.name)
+        }
         (Some(custom_id), None, None) => format!("当前: {custom_id}"),
         (None, None, None) => "当前: 未佩戴 · Empty".to_string(),
     };
@@ -1453,16 +1466,16 @@ fn render_wardrobe_tab(
         .into(),
     ));
 
-    // 5. Local `.glb` Import (Drag-and-Drop + Zero-GTK Path Entry) & Imported Accessories List
+    // 5. Local `.glb` (3D) & `.png`/`.webp`/`.jpg` Sticker (2D + 3D) Import & Imported Accessories List
     let import_slot_badge = format!(
         "目标槽位: {} {}",
         active_slot.emoji(),
         active_slot.name_zh()
     );
     let dropzone_text = if model.wardrobe_file_hovered {
-        "📥 松开鼠标即可导入该 .glb 3D 模型至当前槽位 · Release to import .glb into active slot"
+        "📥 松开鼠标即可导入 .glb (3D) 或 .png/.webp/.jpg 贴纸 (2D+3D) 至当前槽位 · Release to import into active slot"
     } else {
-        "📥 将本地 .glb 模型拖入面板窗口自动导入（≤ 12 MiB），或在下方输入文件路径 / file:// 地址"
+        "📥 将本地 .glb 模型 (3D, ≤ 12 MiB) 或 .png / .webp / .jpg 贴纸 (2D+3D, ≤ 4 MiB, ≤ 2048 px) 拖入窗口自动导入，或在下方输入路径 / file:// 地址"
     };
     let (dz_bg, dz_border, dz_fg) = if model.wardrobe_file_hovered {
         (pal.accent_soft_bg, pal.accent_border, pal.text_primary)
@@ -1475,7 +1488,7 @@ fn render_wardrobe_tab(
         .style(move |_theme| tinted_banner_style(dz_bg, dz_border));
 
     let glb_path_input = text_input(
-        "输入本地 .glb 路径（如 ~/Models/crown.glb）…",
+        "输入本地 .glb 或 .png/.webp/.jpg 路径（如 ~/Stickers/bow.png）…",
         &model.wardrobe_glb_path_input,
     )
     .on_input(PanelMessage::WardrobeGlbPathInputChanged)
@@ -1485,9 +1498,9 @@ fn render_wardrobe_tab(
     .width(Length::Fill);
 
     let import_btn_label = if compact {
-        "导入 .glb"
+        "导入"
     } else {
-        "导入 .glb · Import"
+        "导入 · Import"
     };
     let import_glb_btn = button(text(import_btn_label).size(12))
         .padding([6, 11])
@@ -1496,7 +1509,7 @@ fn render_wardrobe_tab(
 
     let mut glb_col = column![
         row![
-            section_heading("本地 .glb 3D 饰品 · Custom .glb Import", pal),
+            section_heading("本地饰品导入 (.glb / 贴纸) · Local Asset Import", pal),
             space::horizontal(),
             badge_pill(import_slot_badge, pal),
         ]
@@ -1547,17 +1560,17 @@ fn render_wardrobe_tab(
         );
     }
 
-    let imported_glbs = w.imported_glb_accessories(None);
+    let imported_sidecars = w.imported_sidecar_accessories(None);
     glb_col = glb_col.push(rule::horizontal(1));
-    if imported_glbs.is_empty() {
+    if imported_sidecars.is_empty() {
         glb_col = glb_col.push(
-            text("尚未导入自定义 .glb 3D 饰品（仅在 3D 模式下渲染）；导入后将自动归一化尺寸并刚性挂载至所选槽位。")
+            text("尚未导入自定义饰品；可拖入或输入 .glb (3D) 或 .png / .webp / .jpg 贴纸 (2D + 3D 双模式) 自动挂载至所选槽位。")
                 .size(11)
                 .color(pal.text_secondary),
         );
     } else {
         let mut imported_list = column![].spacing(7).width(Length::Fill);
-        for item in imported_glbs {
+        for item in imported_sidecars {
             if let Some(item_slot) = WardrobeSlot::from_wire_str(&item.slot) {
                 let is_equipped = w
                     .equipped_slot(item_slot)

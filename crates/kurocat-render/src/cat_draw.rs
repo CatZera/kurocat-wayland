@@ -16,8 +16,9 @@ use kurocat_core::{
     CANONICAL_CAT_TOP_Y,
 };
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
-    PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Stroke, Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient,
+    Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, SpreadMode, Stroke,
+    Transform,
 };
 
 use crate::hit_mask::AnalyticPrimitive;
@@ -25,6 +26,7 @@ use crate::renderer::{
     GuestPetScene, GuestTypingExt, HitZone, InlineChatCompose, LogicalRect, MainPetScene,
     RenderScene,
 };
+use crate::sticker2d::{evaluate_sidecar_anim_2d, CachedSticker2dAsset, Sticker2dCache};
 use crate::text::{PhysicalClipRect, TextDrawParams, TextEngine};
 
 /// Canonical design canvas width (logical pixels at `1.0x` scale).
@@ -2196,6 +2198,7 @@ pub(crate) fn scene_effective_opacity(scene: &RenderScene) -> f32 {
 pub(crate) fn draw_scene(
     pixmap: &mut Pixmap,
     text_engine: &mut TextEngine,
+    sticker_cache: Option<&mut Sticker2dCache>,
     scene: &RenderScene,
     logical_w: f32,
     logical_h: f32,
@@ -2204,7 +2207,9 @@ pub(crate) fn draw_scene(
     let layout = SceneLayout::from_scene(scene);
 
     match scene {
-        RenderScene::Main(main) => draw_main_scene(pixmap, text_engine, main, &layout, &vp),
+        RenderScene::Main(main) => {
+            draw_main_scene(pixmap, text_engine, sticker_cache, main, &layout, &vp)
+        }
         RenderScene::Guest(guest) => draw_guest_scene(pixmap, text_engine, guest, &layout, &vp),
     }
 }
@@ -2212,6 +2217,7 @@ pub(crate) fn draw_scene(
 fn draw_main_scene(
     pixmap: &mut Pixmap,
     text_engine: &mut TextEngine,
+    sticker_cache: Option<&mut Sticker2dCache>,
     main: &MainPetScene,
     layout: &SceneLayout,
     vp: &ViewportTransform,
@@ -2332,8 +2338,15 @@ fn draw_main_scene(
         );
     }
 
-    // 5aa. Built-in 2D/3D **Wardrobe Loadout** accessories (12 slotted items + neon gaming `headset`)
-    draw_wardrobe_2d(pixmap, layout, &main.wardrobe, xf);
+    // 5aa. Built-in 2D/3D **Wardrobe Loadout** accessories + local `sticker_2d` sidecars
+    draw_wardrobe_2d(
+        pixmap,
+        layout,
+        &main.wardrobe,
+        main.profile_dir.as_deref(),
+        sticker_cache,
+        xf,
+    );
 
     // 5b..7. Shared 2D overlays (floating keycap bubbles, speech bubble, inline-chat composer)
     let _ = draw_main_scene_overlays(pixmap, text_engine, main, layout, vp, false);
@@ -2407,7 +2420,7 @@ fn draw_guest_scene(
     }
 
     // 5aa. Synced built-in 2D/3D **Wardrobe Loadout** accessories + `headset` on visiting guest cat
-    draw_wardrobe_2d(pixmap, layout, &guest_scene.wardrobe, xf);
+    draw_wardrobe_2d(pixmap, layout, &guest_scene.wardrobe, None, None, xf);
 
     // 6..8. Shared 2D overlays (Guest Typing Feedback badge, chat bubble, inline chat / nickname pill)
     let _ = draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp, false);
@@ -3865,94 +3878,100 @@ fn emit_wardrobe_2d_analytic(
         emit_safe_capsule(emit, hf, (-42.0 * ws, 11.5), (-20.0, 19.5), 5.0);
     }
 
-    if let Some(head_id) = wardrobe
-        .equipped_slot(WardrobeSlot::HeadTop)
-        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop))
-    {
+    if let Some(head_id) = wardrobe.equipped_slot(WardrobeSlot::HeadTop) {
         let crown_f = head_top_frame_2d(layout, wardrobe);
-        match head_id {
-            "witch-hat" => {
-                let f = crown_f.child(0.0, 0.0, -0.08 + subtle_sway);
-                emit_safe_capsule(emit, f, (-32.0, 2.0), (32.0, 2.0), 9.5);
-                emit_safe_triangle(emit, f, [(-22.0, 2.0), (11.5, -43.0), (22.0, 2.0)]);
-                emit_safe_capsule(emit, f, (-3.0, -18.0), (11.5, -42.0), 6.8);
-            }
-            "beret" => {
-                let f = crown_f.child(4.5, -2.0, 0.15 + subtle_sway);
-                emit_safe_capsule(emit, f, (-19.0, 0.0), (19.0, 0.0), 14.5);
-                emit_safe_capsule(emit, f, (0.0, -12.0), (3.0, -20.0), 4.2);
-            }
-            "sprout" => {
-                let sway_ang = (pose.elapsed_secs * 3.12).sin() * 0.095
-                    - pose.head_tilt * 0.28
-                    - pose.typing_sway * 0.20;
-                let f = crown_f.child(0.0, 0.0, sway_ang);
-                emit_safe_capsule(emit, f, (0.0, 3.0), (0.0, -19.0), 4.2);
-                emit_safe_capsule(emit, f, (-15.5, -19.5), (15.5, -19.5), 7.8);
-            }
-            "halo" => {
-                let hover_y = -20.5 + (pose.elapsed_secs * 2.6).sin() * 2.8;
-                let f = crown_f.child(0.0, hover_y, -pose.head_tilt * 0.15);
-                emit_safe_capsule(emit, f, (-18.5, 0.0), (18.5, 0.0), 8.6);
-            }
-            "straw-hat" => {
-                let f = crown_f.child(0.0, 0.0, -0.04 + subtle_sway);
-                emit_safe_capsule(emit, f, (-33.5, 2.5), (33.5, 2.5), 9.8);
-                emit_safe_capsule(emit, f, (-12.5, -9.0), (12.5, -9.0), 13.5);
-            }
-            "fish-clip" => {
-                let f = crown_f.child(22.5 * ws, 3.5, 0.36 + subtle_sway);
-                emit_safe_capsule(emit, f, (-9.0, 0.0), (16.5, 0.0), 9.2);
-            }
-            "chef-hat" => {
-                let f = crown_f.child(0.0, -1.5, 0.03 + subtle_sway);
-                emit_safe_capsule(emit, f, (-14.0, -5.0), (14.0, -5.0), 9.5);
-                emit_safe_capsule(emit, f, (-13.5, -16.5), (13.5, -16.5), 13.2);
-                emit_safe_capsule(emit, f, (0.0, -21.0), (0.0, -21.0), 15.2);
-            }
-            "bucket-hat" => {
-                let f = crown_f.child(0.0, 1.5, -0.05 + subtle_sway);
-                emit_safe_capsule(emit, f, (-30.0, 6.0), (30.0, 6.0), 7.8);
-                emit_safe_capsule(emit, f, (-19.0, -8.0), (19.0, -8.0), 10.2);
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(face_id) = wardrobe
-        .equipped_slot(WardrobeSlot::Face)
-        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::Face))
-    {
-        let ff = face_frame_2d(layout, wardrobe);
-        let eye_x = 0.37 * 45.0 * ws;
-        match face_id {
-            "pixel-shades" => {
-                emit_safe_capsule(emit, ff, (-34.0 * ws, -2.0), (34.0 * ws, -2.0), 10.8);
-            }
-            "round-glasses" => {
-                emit_safe_capsule(emit, ff, (-eye_x, 0.0), (eye_x, 0.0), 14.2);
-                emit_safe_capsule(emit, ff, (-40.0 * ws, -1.0), (40.0 * ws, -1.0), 3.6);
-            }
-            "heart-blush" => {
-                for sign in [-1.0_f32, 1.0] {
-                    emit_safe_capsule(
-                        emit,
-                        ff,
-                        (sign * 26.5 * ws, 10.8),
-                        (sign * 33.0 * ws, 6.0),
-                        8.2,
-                    );
+        if builtin_accessory_meta(head_id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop) {
+            match head_id {
+                "witch-hat" => {
+                    let f = crown_f.child(0.0, 0.0, -0.08 + subtle_sway);
+                    emit_safe_capsule(emit, f, (-32.0, 2.0), (32.0, 2.0), 9.5);
+                    emit_safe_triangle(emit, f, [(-22.0, 2.0), (11.5, -43.0), (22.0, 2.0)]);
+                    emit_safe_capsule(emit, f, (-3.0, -18.0), (11.5, -42.0), 6.8);
                 }
+                "beret" => {
+                    let f = crown_f.child(4.5, -2.0, 0.15 + subtle_sway);
+                    emit_safe_capsule(emit, f, (-19.0, 0.0), (19.0, 0.0), 14.5);
+                    emit_safe_capsule(emit, f, (0.0, -12.0), (3.0, -20.0), 4.2);
+                }
+                "sprout" => {
+                    let sway_ang = (pose.elapsed_secs * 3.12).sin() * 0.095
+                        - pose.head_tilt * 0.28
+                        - pose.typing_sway * 0.20;
+                    let f = crown_f.child(0.0, 0.0, sway_ang);
+                    emit_safe_capsule(emit, f, (0.0, 3.0), (0.0, -19.0), 4.2);
+                    emit_safe_capsule(emit, f, (-15.5, -19.5), (15.5, -19.5), 7.8);
+                }
+                "halo" => {
+                    let hover_y = -20.5 + (pose.elapsed_secs * 2.6).sin() * 2.8;
+                    let f = crown_f.child(0.0, hover_y, -pose.head_tilt * 0.15);
+                    emit_safe_capsule(emit, f, (-18.5, 0.0), (18.5, 0.0), 8.6);
+                }
+                "straw-hat" => {
+                    let f = crown_f.child(0.0, 0.0, -0.04 + subtle_sway);
+                    emit_safe_capsule(emit, f, (-33.5, 2.5), (33.5, 2.5), 9.8);
+                    emit_safe_capsule(emit, f, (-12.5, -9.0), (12.5, -9.0), 13.5);
+                }
+                "fish-clip" => {
+                    let f = crown_f.child(22.5 * ws, 3.5, 0.36 + subtle_sway);
+                    emit_safe_capsule(emit, f, (-9.0, 0.0), (16.5, 0.0), 9.2);
+                }
+                "chef-hat" => {
+                    let f = crown_f.child(0.0, -1.5, 0.03 + subtle_sway);
+                    emit_safe_capsule(emit, f, (-14.0, -5.0), (14.0, -5.0), 9.5);
+                    emit_safe_capsule(emit, f, (-13.5, -16.5), (13.5, -16.5), 13.2);
+                    emit_safe_capsule(emit, f, (0.0, -21.0), (0.0, -21.0), 15.2);
+                }
+                "bucket-hat" => {
+                    let f = crown_f.child(0.0, 1.5, -0.05 + subtle_sway);
+                    emit_safe_capsule(emit, f, (-30.0, 6.0), (30.0, 6.0), 7.8);
+                    emit_safe_capsule(emit, f, (-19.0, -8.0), (19.0, -8.0), 10.2);
+                }
+                _ => {}
             }
-            _ => {}
+        } else {
+            emit_safe_capsule(emit, crown_f, (-18.0, -16.0), (18.0, -16.0), 18.5);
         }
     }
 
-    if wardrobe.equipped_slot(WardrobeSlot::Neck) == Some("red-bowtie") {
+    if let Some(face_id) = wardrobe.equipped_slot(WardrobeSlot::Face) {
+        let ff = face_frame_2d(layout, wardrobe);
+        if builtin_accessory_meta(face_id).is_some_and(|m| m.slot == WardrobeSlot::Face) {
+            let eye_x = 0.37 * 45.0 * ws;
+            match face_id {
+                "pixel-shades" => {
+                    emit_safe_capsule(emit, ff, (-34.0 * ws, -2.0), (34.0 * ws, -2.0), 10.8);
+                }
+                "round-glasses" => {
+                    emit_safe_capsule(emit, ff, (-eye_x, 0.0), (eye_x, 0.0), 14.2);
+                    emit_safe_capsule(emit, ff, (-40.0 * ws, -1.0), (40.0 * ws, -1.0), 3.6);
+                }
+                "heart-blush" => {
+                    for sign in [-1.0_f32, 1.0] {
+                        emit_safe_capsule(
+                            emit,
+                            ff,
+                            (sign * 26.5 * ws, 10.8),
+                            (sign * 33.0 * ws, 6.0),
+                            8.2,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            emit_safe_capsule(emit, ff, (-22.0 * ws, 0.0), (22.0 * ws, 0.0), 15.0);
+        }
+    }
+
+    if let Some(neck_id) = wardrobe.equipped_slot(WardrobeSlot::Neck) {
         let (nf, neck_hw) = neck_frame_2d(layout, wardrobe);
-        let strap_x = (neck_hw - 5.0) / nf.scale.max(0.75);
-        emit_safe_capsule(emit, nf, (-strap_x, -1.0), (strap_x, -1.0), 5.6);
-        emit_safe_capsule(emit, nf, (-13.5, 1.8), (13.5, 1.8), 9.6);
+        if neck_id == "red-bowtie" {
+            let strap_x = (neck_hw - 5.0) / nf.scale.max(0.75);
+            emit_safe_capsule(emit, nf, (-strap_x, -1.0), (strap_x, -1.0), 5.6);
+            emit_safe_capsule(emit, nf, (-13.5, 1.8), (13.5, 1.8), 9.6);
+        } else if builtin_accessory_meta(neck_id).is_none() {
+            emit_safe_capsule(emit, nf, (-16.0, 1.8), (16.0, 1.8), 14.5);
+        }
     }
 }
 
@@ -3979,92 +3998,96 @@ fn point_in_head_wardrobe_2d(
         }
     }
 
-    if let Some(head_id) = wardrobe
-        .equipped_slot(WardrobeSlot::HeadTop)
-        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop))
-    {
+    if let Some(head_id) = wardrobe.equipped_slot(WardrobeSlot::HeadTop) {
         let subtle_sway =
             -layout.pose.typing_sway * 0.032 - layout.pose.scruff_swing.clamp(-1.5, 1.5) * 0.025;
         let crown_f = head_top_frame_2d(layout, wardrobe);
-        let hit = match head_id {
-            "witch-hat" => {
-                let p = crown_f
-                    .child(0.0, 0.0, -0.08 + subtle_sway)
-                    .unmap_pt(dx, dy);
-                point_in_triangle(p, [(-24.0, 3.0), (11.5, -43.0), (24.0, 3.0)])
-                    || dist_sq_to_segment(p, (-32.0, 2.0), (32.0, 2.0)) <= 9.0 * 9.0
-            }
-            "beret" => {
-                let p = crown_f
-                    .child(4.5, -2.0, 0.15 + subtle_sway)
-                    .unmap_pt(dx, dy);
-                (p.0 / 32.0).powi(2) + (p.1 / 14.5).powi(2) <= 1.0
-            }
-            "sprout" => {
-                let sway_ang = (layout.pose.elapsed_secs * 3.12).sin() * 0.095
-                    - layout.pose.head_tilt * 0.28
-                    - layout.pose.typing_sway * 0.20;
-                let p = crown_f.child(0.0, 0.0, sway_ang).unmap_pt(dx, dy);
-                dist_sq_to_segment(p, (0.0, 3.0), (0.0, -19.0)) <= 5.0 * 5.0
-                    || dist_sq_to_segment(p, (-16.0, -19.5), (16.0, -19.5)) <= 7.5 * 7.5
-            }
-            "halo" => {
-                let hover_y = -20.5 + (layout.pose.elapsed_secs * 2.6).sin() * 2.8;
-                let p = crown_f
-                    .child(0.0, hover_y, -layout.pose.head_tilt * 0.15)
-                    .unmap_pt(dx, dy);
-                (p.0 / 25.5).powi(2) + (p.1 / 8.8).powi(2) <= 1.0
-            }
-            "straw-hat" => {
-                let p = crown_f
-                    .child(0.0, 0.0, -0.04 + subtle_sway)
-                    .unmap_pt(dx, dy);
-                (p.0 / 42.0).powi(2) + ((p.1 - 2.5) / 9.5).powi(2) <= 1.0
-                    || (p.0 / 22.5).powi(2) + ((p.1 + 3.0) / 19.5).powi(2) <= 1.0
-            }
-            "fish-clip" => {
-                let p = crown_f
-                    .child(22.5 * ws, 3.5, 0.36 + subtle_sway)
-                    .unmap_pt(dx, dy);
-                dist_sq_to_segment(p, (-9.0, 0.0), (17.0, 0.0)) <= 8.8 * 8.8
-            }
-            "chef-hat" => {
-                let p = crown_f
-                    .child(0.0, -1.5, 0.03 + subtle_sway)
-                    .unmap_pt(dx, dy);
-                dist_sq_to_segment(p, (-13.5, -16.5), (13.5, -16.5)) <= 13.0 * 13.0
-                    || dist_sq_to_segment(p, (-14.0, -5.0), (14.0, -5.0)) <= 9.5 * 9.5
-                    || (p.0 * p.0 + (p.1 + 21.0).powi(2)) <= 15.0 * 15.0
-            }
-            "bucket-hat" => {
-                let p = crown_f
-                    .child(0.0, 1.5, -0.05 + subtle_sway)
-                    .unmap_pt(dx, dy);
-                p.0.abs() <= 37.0 && (-17.5..=11.0).contains(&p.1)
-            }
-            _ => false,
-        };
+        let hit =
+            if builtin_accessory_meta(head_id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop) {
+                match head_id {
+                    "witch-hat" => {
+                        let p = crown_f
+                            .child(0.0, 0.0, -0.08 + subtle_sway)
+                            .unmap_pt(dx, dy);
+                        point_in_triangle(p, [(-24.0, 3.0), (11.5, -43.0), (24.0, 3.0)])
+                            || dist_sq_to_segment(p, (-32.0, 2.0), (32.0, 2.0)) <= 9.0 * 9.0
+                    }
+                    "beret" => {
+                        let p = crown_f
+                            .child(4.5, -2.0, 0.15 + subtle_sway)
+                            .unmap_pt(dx, dy);
+                        (p.0 / 32.0).powi(2) + (p.1 / 14.5).powi(2) <= 1.0
+                    }
+                    "sprout" => {
+                        let sway_ang = (layout.pose.elapsed_secs * 3.12).sin() * 0.095
+                            - layout.pose.head_tilt * 0.28
+                            - layout.pose.typing_sway * 0.20;
+                        let p = crown_f.child(0.0, 0.0, sway_ang).unmap_pt(dx, dy);
+                        dist_sq_to_segment(p, (0.0, 3.0), (0.0, -19.0)) <= 5.0 * 5.0
+                            || dist_sq_to_segment(p, (-16.0, -19.5), (16.0, -19.5)) <= 7.5 * 7.5
+                    }
+                    "halo" => {
+                        let hover_y = -20.5 + (layout.pose.elapsed_secs * 2.6).sin() * 2.8;
+                        let p = crown_f
+                            .child(0.0, hover_y, -layout.pose.head_tilt * 0.15)
+                            .unmap_pt(dx, dy);
+                        (p.0 / 25.5).powi(2) + (p.1 / 8.8).powi(2) <= 1.0
+                    }
+                    "straw-hat" => {
+                        let p = crown_f
+                            .child(0.0, 0.0, -0.04 + subtle_sway)
+                            .unmap_pt(dx, dy);
+                        (p.0 / 42.0).powi(2) + ((p.1 - 2.5) / 9.5).powi(2) <= 1.0
+                            || (p.0 / 22.5).powi(2) + ((p.1 + 3.0) / 19.5).powi(2) <= 1.0
+                    }
+                    "fish-clip" => {
+                        let p = crown_f
+                            .child(22.5 * ws, 3.5, 0.36 + subtle_sway)
+                            .unmap_pt(dx, dy);
+                        dist_sq_to_segment(p, (-9.0, 0.0), (17.0, 0.0)) <= 8.8 * 8.8
+                    }
+                    "chef-hat" => {
+                        let p = crown_f
+                            .child(0.0, -1.5, 0.03 + subtle_sway)
+                            .unmap_pt(dx, dy);
+                        dist_sq_to_segment(p, (-13.5, -16.5), (13.5, -16.5)) <= 13.0 * 13.0
+                            || dist_sq_to_segment(p, (-14.0, -5.0), (14.0, -5.0)) <= 9.5 * 9.5
+                            || (p.0 * p.0 + (p.1 + 21.0).powi(2)) <= 15.0 * 15.0
+                    }
+                    "bucket-hat" => {
+                        let p = crown_f
+                            .child(0.0, 1.5, -0.05 + subtle_sway)
+                            .unmap_pt(dx, dy);
+                        p.0.abs() <= 37.0 && (-17.5..=11.0).contains(&p.1)
+                    }
+                    _ => false,
+                }
+            } else {
+                let p = crown_f.unmap_pt(dx, dy);
+                dist_sq_to_segment(p, (-18.0, -16.0), (18.0, -16.0)) <= 18.0 * 18.0
+            };
         if hit {
             return true;
         }
     }
 
-    if let Some(face_id) = wardrobe
-        .equipped_slot(WardrobeSlot::Face)
-        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::Face))
-    {
+    if let Some(face_id) = wardrobe.equipped_slot(WardrobeSlot::Face) {
         let p = face_frame_2d(layout, wardrobe).unmap_pt(dx, dy);
-        let hit = match face_id {
-            "pixel-shades" => p.0.abs() <= 36.0 * ws && (-11.0..=8.0).contains(&p.1),
-            "round-glasses" => {
-                let eye_x = 0.37 * 45.0 * ws;
-                dist_sq_to_segment(p, (-eye_x, 0.0), (eye_x, 0.0)) <= 14.0 * 14.0
+        let hit = if builtin_accessory_meta(face_id).is_some_and(|m| m.slot == WardrobeSlot::Face) {
+            match face_id {
+                "pixel-shades" => p.0.abs() <= 36.0 * ws && (-11.0..=8.0).contains(&p.1),
+                "round-glasses" => {
+                    let eye_x = 0.37 * 45.0 * ws;
+                    dist_sq_to_segment(p, (-eye_x, 0.0), (eye_x, 0.0)) <= 14.0 * 14.0
+                }
+                "heart-blush" => {
+                    dist_sq_to_segment(p, (-27.0 * ws, 11.0), (-33.0 * ws, 6.0)) <= 8.0 * 8.0
+                        || dist_sq_to_segment(p, (27.0 * ws, 11.0), (33.0 * ws, 6.0)) <= 8.0 * 8.0
+                }
+                _ => false,
             }
-            "heart-blush" => {
-                dist_sq_to_segment(p, (-27.0 * ws, 11.0), (-33.0 * ws, 6.0)) <= 8.0 * 8.0
-                    || dist_sq_to_segment(p, (27.0 * ws, 11.0), (33.0 * ws, 6.0)) <= 8.0 * 8.0
-            }
-            _ => false,
+        } else {
+            dist_sq_to_segment(p, (-22.0 * ws, 0.0), (22.0 * ws, 0.0)) <= 15.0 * 15.0
         };
         if hit {
             return true;
@@ -4080,33 +4103,91 @@ fn point_in_neck_wardrobe_2d(
     dx: f32,
     dy: f32,
 ) -> bool {
-    if wardrobe.equipped_slot(WardrobeSlot::Neck) == Some("red-bowtie") {
+    if let Some(neck_id) = wardrobe.equipped_slot(WardrobeSlot::Neck) {
         let (nf, _) = neck_frame_2d(layout, wardrobe);
         let p = nf.unmap_pt(dx, dy);
-        return dist_sq_to_segment(p, (-14.0, 1.8), (14.0, 1.8)) <= 9.5 * 9.5;
+        if neck_id == "red-bowtie" {
+            return dist_sq_to_segment(p, (-14.0, 1.8), (14.0, 1.8)) <= 9.5 * 9.5;
+        } else if builtin_accessory_meta(neck_id).is_none() {
+            return dist_sq_to_segment(p, (-16.0, 1.8), (16.0, 1.8)) <= 14.5 * 14.5;
+        }
     }
     false
 }
 
+fn draw_cached_sticker_2d(
+    pixmap: &mut Pixmap,
+    slot_frame: LocalFrame2d,
+    asset: &CachedSticker2dAsset,
+    anchor_local: (f32, f32),
+    base_design_height: f32,
+    elapsed_secs: f32,
+    viewport_xf: Transform,
+) {
+    let pw = asset.pixmap.width();
+    let ph = asset.pixmap.height();
+    if pw == 0 || ph == 0 {
+        return;
+    }
+    let (anim_dy, anim_rot) = evaluate_sidecar_anim_2d(asset.anim, elapsed_secs);
+    let child = slot_frame.child(anchor_local.0, anchor_local.1 + anim_dy, anim_rot);
+    let draw_h = (base_design_height * asset.scale_mult).max(2.0);
+    let px_scale = draw_h / (ph as f32);
+    let draw_w = (pw as f32) * px_scale;
+    let img_local_xf =
+        Transform::from_row(px_scale, 0.0, 0.0, px_scale, -draw_w * 0.5, -draw_h * 0.5);
+    let final_xf = img_local_xf.post_concat(child.skia_transform(viewport_xf));
+
+    let paint = PixmapPaint {
+        opacity: 1.0,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    pixmap.draw_pixmap(0, 0, asset.pixmap.as_ref(), &paint, final_xf, None);
+}
+
 /// Draw all equipped built-in 2D/3D **Wardrobe Loadout** items (`neck`, `headset`, `face`, `headTop`)
-/// onto `pixmap`, honoring slot colors, clamped `(x, y, scale)` transforms, and live [`CatPose`] kinematics.
+/// plus local `mode: "sticker_2d"` sidecars onto `pixmap`, honoring slot colors, clamped `(x, y, scale)`
+/// transforms, `sticker.scale`, optional `anim`, and live [`CatPose`] kinematics.
 fn draw_wardrobe_2d(
     pixmap: &mut Pixmap,
     layout: &SceneLayout,
     wardrobe: &WardrobeState,
+    profile_dir: Option<&std::path::Path>,
+    mut sticker_cache: Option<&mut Sticker2dCache>,
     viewport_xf: Transform,
 ) {
+    if let Some(cache) = sticker_cache.as_deref_mut() {
+        cache.evict_stale(wardrobe);
+    }
     if !wardrobe.has_any_equipped() {
         return;
     }
 
-    // 1. Neckwear (`red-bowtie`)
-    if wardrobe.equipped_slot(WardrobeSlot::Neck) == Some("red-bowtie") {
-        let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::Neck);
-        let col = hex_to_rgba(&col_hex, [0xD9, 0x3B, 0x48, 0xFF]);
-        let acc = hex_to_rgba(&acc_hex, [0xF5, 0xC8, 0x42, 0xFF]);
-        let (nf, neck_hw) = neck_frame_2d(layout, wardrobe);
-        draw_red_bowtie_2d(pixmap, nf, neck_hw, col, acc, viewport_xf);
+    // 1. Neckwear (`red-bowtie` or `sticker_2d`)
+    if let Some(neck_id) = wardrobe.equipped_slot(WardrobeSlot::Neck) {
+        if neck_id == "red-bowtie" {
+            let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::Neck);
+            let col = hex_to_rgba(&col_hex, [0xD9, 0x3B, 0x48, 0xFF]);
+            let acc = hex_to_rgba(&acc_hex, [0xF5, 0xC8, 0x42, 0xFF]);
+            let (nf, neck_hw) = neck_frame_2d(layout, wardrobe);
+            draw_red_bowtie_2d(pixmap, nf, neck_hw, col, acc, viewport_xf);
+        } else if builtin_accessory_meta(neck_id).is_none() {
+            if let (Some(dir), Some(cache)) = (profile_dir, sticker_cache.as_deref_mut()) {
+                if let Some(asset) = cache.resolve_slot(dir, wardrobe, WardrobeSlot::Neck) {
+                    let (nf, _) = neck_frame_2d(layout, wardrobe);
+                    draw_cached_sticker_2d(
+                        pixmap,
+                        nf,
+                        asset,
+                        (asset.offset_x * 38.0, 1.8 - asset.offset_y * 38.0),
+                        36.0,
+                        layout.pose.elapsed_secs,
+                        viewport_xf,
+                    );
+                }
+            }
+        }
     }
 
     // 2. Neon Gaming Headset (`headset: true`)
@@ -4121,34 +4202,58 @@ fn draw_wardrobe_2d(
         );
     }
 
-    // 3. Facewear (`pixel-shades`, `round-glasses`, `heart-blush`)
-    if let Some(face_id) = wardrobe
-        .equipped_slot(WardrobeSlot::Face)
-        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::Face))
-    {
-        let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::Face);
-        let ff = face_frame_2d(layout, wardrobe);
-        draw_face_accessory_2d(
-            pixmap,
-            ff,
-            face_id,
-            &col_hex,
-            &acc_hex,
-            layout.width_scale,
-            viewport_xf,
-        );
+    // 3. Facewear (`pixel-shades`, `round-glasses`, `heart-blush`, or `sticker_2d`)
+    if let Some(face_id) = wardrobe.equipped_slot(WardrobeSlot::Face) {
+        if builtin_accessory_meta(face_id).is_some_and(|m| m.slot == WardrobeSlot::Face) {
+            let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::Face);
+            let ff = face_frame_2d(layout, wardrobe);
+            draw_face_accessory_2d(
+                pixmap,
+                ff,
+                face_id,
+                &col_hex,
+                &acc_hex,
+                layout.width_scale,
+                viewport_xf,
+            );
+        } else if let (Some(dir), Some(cache)) = (profile_dir, sticker_cache.as_deref_mut()) {
+            if let Some(asset) = cache.resolve_slot(dir, wardrobe, WardrobeSlot::Face) {
+                let ff = face_frame_2d(layout, wardrobe);
+                draw_cached_sticker_2d(
+                    pixmap,
+                    ff,
+                    asset,
+                    (asset.offset_x * 38.0, -asset.offset_y * 38.0),
+                    32.0,
+                    layout.pose.elapsed_secs,
+                    viewport_xf,
+                );
+            }
+        }
     }
 
-    // 4. HeadTop Hats & Clips (`witch-hat`, `beret`, `sprout`, `halo`, `straw-hat`, `fish-clip`, `chef-hat`, `bucket-hat`)
-    if let Some(head_id) = wardrobe
-        .equipped_slot(WardrobeSlot::HeadTop)
-        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop))
-    {
-        let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::HeadTop);
-        let col = hex_to_rgba(&col_hex, [0x2D, 0x21, 0x4A, 0xFF]);
-        let acc = hex_to_rgba(&acc_hex, [0xF5, 0xC8, 0x42, 0xFF]);
-        let crown_f = head_top_frame_2d(layout, wardrobe);
-        draw_head_top_accessory_2d(pixmap, crown_f, head_id, col, acc, layout, viewport_xf);
+    // 4. HeadTop Hats & Clips (`witch-hat`, `beret`, `sprout`, `halo`, `straw-hat`, `fish-clip`, `chef-hat`, `bucket-hat`, or `sticker_2d`)
+    if let Some(head_id) = wardrobe.equipped_slot(WardrobeSlot::HeadTop) {
+        if builtin_accessory_meta(head_id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop) {
+            let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::HeadTop);
+            let col = hex_to_rgba(&col_hex, [0x2D, 0x21, 0x4A, 0xFF]);
+            let acc = hex_to_rgba(&acc_hex, [0xF5, 0xC8, 0x42, 0xFF]);
+            let crown_f = head_top_frame_2d(layout, wardrobe);
+            draw_head_top_accessory_2d(pixmap, crown_f, head_id, col, acc, layout, viewport_xf);
+        } else if let (Some(dir), Some(cache)) = (profile_dir, sticker_cache) {
+            if let Some(asset) = cache.resolve_slot(dir, wardrobe, WardrobeSlot::HeadTop) {
+                let crown_f = head_top_frame_2d(layout, wardrobe);
+                draw_cached_sticker_2d(
+                    pixmap,
+                    crown_f,
+                    asset,
+                    (asset.offset_x * 40.0, -16.0 - asset.offset_y * 40.0),
+                    46.0,
+                    layout.pose.elapsed_secs,
+                    viewport_xf,
+                );
+            }
+        }
     }
 }
 

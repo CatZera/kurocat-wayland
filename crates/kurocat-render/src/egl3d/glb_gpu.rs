@@ -1,21 +1,26 @@
-//! GPU asset cache and OpenGL ES 3.0 draw pass for rigid `.glb` **Wardrobe Loadout**
-//! sidecar accessories (`wardrobe-accessories/<id>.json`, ADR 0010).
+//! GPU asset cache and OpenGL ES 3.0 draw pass for custom **Wardrobe Loadout** sidecar
+//! accessories (`glb_3d`, `sticker_2d`, and `procedural_3d` in `wardrobe-accessories/<id>.json`,
+//! ADR 0010).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use glow::HasContext;
 use kurocat_core::{
-    builtin_accessory_meta, load_accessory_sidecar, parse_hex_rgb_u8, CatPose,
-    WardrobeSidecarGlbSpec, WardrobeSlot,
+    builtin_accessory_meta, load_raw_accessory_sidecar, parse_hex_rgb_u8, CatPose,
+    WardrobeSidecarAnim, WardrobeSlot,
 };
 
 use super::cat_mesh::CatAnchors3d;
 use super::glb_loader::{
-    evaluate_glb_slot_model_matrix, load_rigid_glb_for_slot, DecodedGlbTexture, GlbAlphaMode,
-    GlbPrimitiveDraw3d, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
+    load_rigid_glb_for_slot, DecodedGlbTexture, GlbAlphaMode, GlbPrimitiveDraw3d,
+    LoadedGlbAccessory, GLB_VERTEX_FLOATS,
 };
 use super::mesh::{mat4_mul, normal_mat3_from_mat4};
+use super::sidecar_3d::{
+    build_procedural_3d_for_slot, build_sticker_quad_3d_for_slot,
+    evaluate_custom_sidecar_model_matrix_3d, CustomSidecar3dKind,
+};
 use crate::renderer::MainPetScene;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -44,7 +49,8 @@ struct CachedGlbGpuAsset {
     ibo: glow::Buffer,
     textures: Vec<glow::Texture>,
     primitives: Vec<GlbPrimitiveDraw3d>,
-    sidecar_spec: Option<WardrobeSidecarGlbSpec>,
+    kind: CustomSidecar3dKind,
+    anim: WardrobeSidecarAnim,
     imported_at: u64,
 }
 
@@ -183,20 +189,35 @@ impl GlbGpuCache {
             }
 
             if !self.entries.contains_key(&key) {
-                let loaded_entry = match load_accessory_sidecar(profile_dir, acc_id) {
-                    Ok(sidecar_doc) => {
-                        match load_rigid_glb_for_slot(&sidecar_doc.glb_bytes, slot) {
-                            Ok(parsed_glb) => {
-                                match upload_glb_to_gpu(
-                                    gl,
-                                    &parsed_glb,
-                                    sidecar_doc.sidecar.glb,
-                                    imported_at,
-                                ) {
+                let loaded_entry = match load_raw_accessory_sidecar(profile_dir, acc_id) {
+                    Ok((_path, sidecar)) => {
+                        let anim = sidecar.parsed_anim();
+                        let mode = sidecar.mode.trim();
+                        let parsed_res: Result<(LoadedGlbAccessory, CustomSidecar3dKind), String> =
+                            match mode {
+                                "glb_3d" => match sidecar.decode_glb_bytes() {
+                                    Ok(glb_bytes) => load_rigid_glb_for_slot(&glb_bytes, slot)
+                                        .map(|m| (m, CustomSidecar3dKind::Glb(sidecar.glb)))
+                                        .map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.to_string()),
+                                },
+                                "sticker_2d" => build_sticker_quad_3d_for_slot(&sidecar, slot)
+                                    .map(|m| (m, CustomSidecar3dKind::Sticker(sidecar.sticker)))
+                                    .map_err(|e| e.to_string()),
+                                "procedural_3d" => build_procedural_3d_for_slot(&sidecar, slot)
+                                    .map(|m| (m, CustomSidecar3dKind::Procedural3d))
+                                    .map_err(|e| e.to_string()),
+                                other => Err(format!("unsupported sidecar mode {other:?}")),
+                            };
+
+                        match parsed_res {
+                            Ok((parsed_asset, kind)) => {
+                                match upload_glb_to_gpu(gl, &parsed_asset, kind, anim, imported_at)
+                                {
                                     Ok(gpu_asset) => CachedGlbEntry::Ready(Box::new(gpu_asset)),
                                     Err(gl_err) => {
                                         tracing::warn!(
-                                            "failed uploading .glb accessory {acc_id} to GLES 3.0: {gl_err}"
+                                            "failed uploading sidecar accessory {acc_id} to GLES 3.0: {gl_err}"
                                         );
                                         CachedGlbEntry::Failed { imported_at }
                                     }
@@ -204,7 +225,7 @@ impl GlbGpuCache {
                             }
                             Err(parse_err) => {
                                 tracing::warn!(
-                                    "skipping malformed/unsupported .glb accessory {acc_id}: {parse_err}"
+                                    "skipping malformed/unsupported sidecar accessory {acc_id}: {parse_err}"
                                 );
                                 CachedGlbEntry::Failed { imported_at }
                             }
@@ -222,11 +243,12 @@ impl GlbGpuCache {
             }
 
             if let Some(CachedGlbEntry::Ready(asset)) = self.entries.get(&key) {
-                let model = evaluate_glb_slot_model_matrix(
+                let model = evaluate_custom_sidecar_model_matrix_3d(
                     slot,
                     anchors,
                     main.wardrobe.slot_transform(slot),
-                    asset.sidecar_spec.as_ref(),
+                    &asset.kind,
+                    asset.anim,
                     pose,
                 );
                 let slot_tint = main
@@ -428,7 +450,8 @@ unsafe fn upload_glb_texture(
 unsafe fn upload_glb_to_gpu(
     gl: &glow::Context,
     loaded: &LoadedGlbAccessory,
-    sidecar_spec: Option<WardrobeSidecarGlbSpec>,
+    kind: CustomSidecar3dKind,
+    anim: WardrobeSidecarAnim,
     imported_at: u64,
 ) -> Result<CachedGlbGpuAsset, String> {
     let vao = gl.create_vertex_array()?;
@@ -502,7 +525,8 @@ unsafe fn upload_glb_to_gpu(
         ibo,
         textures,
         primitives: loaded.primitives.clone(),
-        sidecar_spec,
+        kind,
+        anim,
         imported_at,
     })
 }

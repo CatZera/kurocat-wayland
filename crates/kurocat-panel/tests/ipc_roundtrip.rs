@@ -1077,6 +1077,10 @@ async fn panel_glb_path_and_file_drop_import_remove_round_trip_over_unix_ipc() {
     outbound.extend(model.update(PanelMessage::WindowFileDropped(PathBuf::from(
         "/tmp/silk_ribbon.glb",
     ))));
+    let _ = model.update(PanelMessage::SelectWardrobeSlot(WardrobeSlot::Face));
+    outbound.extend(model.update(PanelMessage::WindowFileDropped(PathBuf::from(
+        "/tmp/star_cheek.png",
+    ))));
     outbound.extend(model.update(PanelMessage::RemoveWardrobeImportedAccessory(
         existing.id.clone(),
     )));
@@ -1096,6 +1100,11 @@ async fn panel_glb_path_and_file_drop_import_remove_round_trip_over_unix_ipc() {
         PanelCommand::ImportWardrobeGlb {
             path: "/tmp/silk_ribbon.glb".to_string(),
             slot: WardrobeSlot::Neck,
+            name: None,
+        },
+        PanelCommand::ImportWardrobeSticker {
+            path: "/tmp/star_cheek.png".to_string(),
+            slot: WardrobeSlot::Face,
             name: None,
         },
         PanelCommand::RemoveWardrobeAccessory {

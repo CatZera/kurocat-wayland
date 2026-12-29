@@ -12,6 +12,7 @@ pub mod glb_loader;
 pub mod mesh;
 pub mod props_mesh;
 pub mod shaders;
+pub mod sidecar_3d;
 pub mod wardrobe_mesh;
 
 use std::collections::hash_map::Entry;
@@ -27,6 +28,11 @@ pub use glb_loader::{
     GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
 };
 pub use props_mesh::{keycap_world_target_3d, pointer_world_target_3d};
+pub use sidecar_3d::{
+    build_procedural_3d_for_slot, build_sticker_quad_3d_for_slot,
+    evaluate_custom_sidecar_model_matrix_3d, evaluate_sidecar_anim_3d, CustomSidecar3dKind,
+    MAX_PROCEDURAL_PRIMITIVES, MAX_PROCEDURAL_VERTICES,
+};
 pub use wardrobe_mesh::{
     build_static_wardrobe_mesh_3d, evaluate_wardrobe_draws_3d, AccessoryMeshParts3d,
     HeadsetMeshParts3d, StaticWardrobeMesh3d, WardrobeDrawCall3d,
@@ -2670,6 +2676,120 @@ mod tests {
         let (cleared_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &cleared_scene);
         assert_eq!(pipeline.glb_cache.ready_asset_count(), 0);
         assert_eq!(cleared_px, rest_px);
+
+        // Also verify 3D `sticker_2d` (alpha-blended textured quad) and `procedural_3d` + `anim` render on GPU!
+        let mut stk_png = Vec::new();
+        image::RgbaImage::from_pixel(24, 24, image::Rgba([0x30, 0xE8, 0xD0, 0xF0]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut stk_png),
+                image::ImageFormat::Png,
+            )
+            .expect("encode 3D test sticker");
+        let mut stk_ws = kurocat_core::WardrobeState::default();
+        let stk_imp = kurocat_core::import_sticker_bytes_accessory(
+            tmp_profile.path(),
+            &stk_png,
+            "cyan_gem",
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("青玉贴纸"),
+            &mut stk_ws,
+        )
+        .expect("import 3D test sticker");
+        let stk_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("ragdoll"))
+                .with_wardrobe(stk_ws.clone())
+                .with_profile_dir(tmp_profile.path()),
+        );
+        let (stk_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &stk_scene);
+        assert_eq!(pipeline.glb_cache.ready_asset_count(), 1);
+        assert_ne!(
+            rest_px, stk_px,
+            "sticker_2d sidecar must visibly render as alpha-blended 3D quad on headTop"
+        );
+        kurocat_core::remove_imported_accessory(tmp_profile.path(), &stk_imp.id, &mut stk_ws)
+            .unwrap();
+
+        // Write an official `procedural_3d` crown sidecar with `anim: "float"` and equip it
+        let proc_sidecar: kurocat_core::WardrobeAccessorySidecar = serde_json::from_str(
+            r##"{
+                "slot": "headTop",
+                "mode": "procedural_3d",
+                "anim": "float",
+                "procedural3d": {
+                    "primitives": [
+                        { "shape": "torus", "pos": [0.0, 0.24, 0.0], "rot": [1.5708, 0.0, 0.0], "scale": [0.55, 0.55, 0.55], "color": "#ffe066", "emissive": "#fff6c2" },
+                        { "shape": "cone", "pos": [0.0, 0.36, 0.0], "scale": [0.22, 0.30, 0.22], "color": "#ff4488" }
+                    ]
+                }
+            }"##,
+        )
+        .unwrap();
+        kurocat_core::save_accessory_sidecar(
+            tmp_profile.path(),
+            "community:proc-float-crown",
+            &proc_sidecar,
+        )
+        .unwrap();
+        let mut proc_ws = kurocat_core::WardrobeState::default();
+        proc_ws
+            .imported_accessories
+            .push(kurocat_core::WardrobeImportedAccessory {
+                id: "acc-3d-headTop-community:proc-float-crown".to_string(),
+                source_skin_id: None,
+                dimension: Some("3d".to_string()),
+                slot: "headTop".to_string(),
+                accessory_id: "community:proc-float-crown".to_string(),
+                name: "悬浮几何皇冠".to_string(),
+                short_code: None,
+                community_mode: Some("procedural_3d".to_string()),
+                has_community_spec: true,
+                color: None,
+                accent: None,
+                transform: None,
+                has_custom_image: false,
+                image_hash: None,
+                imported_at: 1735200999,
+                extra: serde_json::Map::new(),
+            });
+        assert!(proc_ws.equip_slot(
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("community:proc-float-crown".to_string()),
+        ));
+
+        let proc_pet_t0 = PetState::new("ragdoll");
+        let mut proc_pet_t1 = PetState::new("ragdoll");
+        proc_pet_t1.tick(0.30);
+        proc_pet_t1.tick(0.30);
+
+        let (proc_px_t0, _) = render_offscreen_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &RenderScene::Main(
+                MainPetScene::new(proc_pet_t0)
+                    .with_wardrobe(proc_ws.clone())
+                    .with_profile_dir(tmp_profile.path()),
+            ),
+        );
+        assert_eq!(pipeline.glb_cache.ready_asset_count(), 1);
+        assert_ne!(
+            rest_px, proc_px_t0,
+            "procedural_3d sidecar must visibly render on 3D cat headTop"
+        );
+        let (proc_px_t1, _) = render_offscreen_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &RenderScene::Main(
+                MainPetScene::new(proc_pet_t1)
+                    .with_wardrobe(proc_ws)
+                    .with_profile_dir(tmp_profile.path()),
+            ),
+        );
+        assert_ne!(
+            proc_px_t0, proc_px_t1,
+            "procedural_3d anim='float' must visibly animate across elapsed_secs"
+        );
 
         destroy_gl_pipeline(pipeline);
         unsafe {

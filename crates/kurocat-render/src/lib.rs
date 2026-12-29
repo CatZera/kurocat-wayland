@@ -9,6 +9,7 @@ pub mod hit_mask;
 pub mod renderer;
 pub mod runtime;
 pub mod skia2d;
+pub mod sticker2d;
 pub mod text;
 
 pub use cat_draw::{
@@ -22,12 +23,14 @@ pub use context_menu::{
 };
 #[cfg(feature = "renderer-3d")]
 pub use egl3d::{
-    build_static_wardrobe_mesh_3d, cat_anchors_for_scene, cat_anchors_from_pose,
-    evaluate_glb_slot_model_matrix, evaluate_wardrobe_draws_3d, keycap_world_target_3d,
-    load_rigid_glb_for_slot, pointer_world_target_3d, slot_target_extent, AccessoryMeshParts3d,
-    CatAnchors3d, DecodedGlbTexture, DynamicEglLibs, Egl3dRenderer, EglError, GlbAlphaMode,
-    GlbLoadError, GlbPrimitiveDraw3d, HeadsetMeshParts3d, LoadedGlbAccessory, StaticWardrobeMesh3d,
-    WardrobeDrawCall3d, GLB_VERTEX_FLOATS,
+    build_procedural_3d_for_slot, build_static_wardrobe_mesh_3d, build_sticker_quad_3d_for_slot,
+    cat_anchors_for_scene, cat_anchors_from_pose, evaluate_custom_sidecar_model_matrix_3d,
+    evaluate_glb_slot_model_matrix, evaluate_sidecar_anim_3d, evaluate_wardrobe_draws_3d,
+    keycap_world_target_3d, load_rigid_glb_for_slot, pointer_world_target_3d, slot_target_extent,
+    AccessoryMeshParts3d, CatAnchors3d, CustomSidecar3dKind, DecodedGlbTexture, DynamicEglLibs,
+    Egl3dRenderer, EglError, GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d, HeadsetMeshParts3d,
+    LoadedGlbAccessory, StaticWardrobeMesh3d, WardrobeDrawCall3d, GLB_VERTEX_FLOATS,
+    MAX_PROCEDURAL_PRIMITIVES, MAX_PROCEDURAL_VERTICES,
 };
 pub use hit_mask::{
     compute_analytic_hit_mask, compute_analytic_hit_mask_tiled, DEFAULT_HIT_ALPHA_THRESHOLD,
@@ -43,6 +46,7 @@ pub use renderer::{
 };
 pub use runtime::HybridPetRenderer;
 pub use skia2d::TinySkia2dRenderer;
+pub use sticker2d::evaluate_sidecar_anim_2d;
 pub use text::TextEngine;
 
 #[cfg(test)]
@@ -1955,5 +1959,168 @@ mod tests {
             .render_scene_overlays(&guest_with_fish, 630, 660, 2.0)
             .expect("guest fish name tag must emit 3D Overlay Quad engraved text");
         assert!(guest_fish_overlay.as_bytes().iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn sticker_2d_sidecars_decode_cache_and_render_in_2d_with_transforms_pose_and_anim() {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        use kurocat_core::{
+            import_sticker_bytes_accessory, load_raw_accessory_sidecar, remove_imported_accessory,
+            save_accessory_sidecar, NameTagMaterial, WardrobeSidecarAnim, WardrobeSlot,
+            WardrobeState, WardrobeTransform,
+        };
+        use std::io::Cursor;
+        use tempfile::tempdir;
+
+        let _ = NameTagMaterial::Silver;
+        let dir = tempdir().expect("temp profile dir");
+        let mut renderer = TinySkia2dRenderer::new();
+        assert_eq!(renderer.cached_sticker_count(), 0);
+
+        // Encode a crisp 32x20 opaque magenta/gold badge PNG so composited pixels stand out clearly
+        let mut png_bytes = Vec::new();
+        let img = RgbaImage::from_fn(32, 20, |x, y| {
+            if !(2..30).contains(&x) || !(2..18).contains(&y) {
+                Rgba([0xFF, 0xE0, 0x66, 0xFF])
+            } else {
+                Rgba([0xF0, 0x38, 0x82, 0xF2])
+            }
+        });
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode sticker png");
+
+        let base_pet = PetState::new("black");
+        let bare_scene =
+            RenderScene::Main(MainPetScene::new(base_pet.clone()).with_profile_dir(dir.path()));
+        let bare_frame = renderer.render_frame(&bare_scene, 315, 330, 1.0);
+
+        // 1. Equip `sticker_2d` across `HeadTop`, `Face`, and `Neck`, verifying cache reuse & visible pixels
+        for slot in WardrobeSlot::ALL {
+            let mut ws = WardrobeState::default();
+            let imported = import_sticker_bytes_accessory(
+                dir.path(),
+                &png_bytes,
+                "neon_badge",
+                slot,
+                Some("霓虹徽章"),
+                &mut ws,
+            )
+            .expect("import sticker_2d");
+
+            let scene = RenderScene::Main(
+                MainPetScene::new(base_pet.clone())
+                    .with_wardrobe(ws.clone())
+                    .with_profile_dir(dir.path()),
+            );
+            let frame1 = renderer.render_frame(&scene, 315, 330, 1.0);
+            assert_ne!(
+                frame1.surface.pixels, bare_frame.surface.pixels,
+                "2D TinySkia2dRenderer must visibly render sticker_2d on {:?}",
+                slot
+            );
+            assert_transparent_corners_and_premultiplied(&frame1.surface);
+            assert_compact_valid_hit_mask(&frame1);
+            assert_eq!(renderer.cached_sticker_count(), 1);
+
+            // Second frame reuses cached premultiplied Pixmap deterministically
+            let frame2 = renderer.render_frame(&scene, 315, 330, 1.0);
+            assert_eq!(frame1.surface.pixels, frame2.surface.pixels);
+
+            // Slot `(x, y, scale)` transform moves/scales the rendered 2D sticker
+            let mut ws_tf = ws.clone();
+            ws_tf.set_slot_transform(slot, WardrobeTransform::new(0.45, -0.35, 1.45));
+            let tf_frame = renderer.render_frame(
+                &RenderScene::Main(
+                    MainPetScene::new(base_pet.clone())
+                        .with_wardrobe(ws_tf)
+                        .with_profile_dir(dir.path()),
+                ),
+                315,
+                330,
+                1.0,
+            );
+            assert_ne!(frame1.surface.pixels, tf_frame.surface.pixels);
+            assert_transparent_corners_and_premultiplied(&tf_frame.surface);
+
+            // Removing the accessory evicts the cached Pixmap on the next frame
+            remove_imported_accessory(dir.path(), &imported.id, &mut ws).unwrap();
+            let cleared = renderer.render_frame(
+                &RenderScene::Main(
+                    MainPetScene::new(base_pet.clone())
+                        .with_wardrobe(ws)
+                        .with_profile_dir(dir.path()),
+                ),
+                315,
+                330,
+                1.0,
+            );
+            assert_eq!(renderer.cached_sticker_count(), 0);
+            assert_eq!(cleared.surface.pixels, bare_frame.surface.pixels);
+        }
+
+        // 2. Verify deterministic finite 2D `anim` (`float`, `bob`, `spin`) evaluation & rendering
+        for anim in [
+            WardrobeSidecarAnim::None,
+            WardrobeSidecarAnim::Float,
+            WardrobeSidecarAnim::Bob,
+            WardrobeSidecarAnim::Sway,
+            WardrobeSidecarAnim::Spin,
+        ] {
+            for t in [0.0_f32, 0.45, 1.35, 100_000.0, f32::NAN] {
+                let (dy, rot) = evaluate_sidecar_anim_2d(anim, t);
+                assert!(dy.is_finite() && dy.abs() <= 4.0);
+                assert!(rot.is_finite() && rot.abs() <= core::f32::consts::TAU);
+            }
+        }
+
+        let mut anim_ws = WardrobeState::default();
+        let spin_imp = import_sticker_bytes_accessory(
+            dir.path(),
+            &png_bytes,
+            "spin_star",
+            WardrobeSlot::HeadTop,
+            Some("旋转贴纸"),
+            &mut anim_ws,
+        )
+        .unwrap();
+        let (_, mut sidecar) =
+            load_raw_accessory_sidecar(dir.path(), &spin_imp.accessory_id).unwrap();
+        sidecar.anim = Some("spin".to_string());
+        save_accessory_sidecar(dir.path(), &spin_imp.accessory_id, &sidecar).unwrap();
+        // Bump imported_at so renderer reloads updated sidecar metadata
+        for entry in &mut anim_ws.imported_accessories {
+            entry.imported_at += 10;
+        }
+
+        let pet_t0 = PetState::new("black");
+        let mut pet_t1 = PetState::new("black");
+        pet_t1.tick(0.25);
+        pet_t1.tick(0.25);
+
+        let f_t0 = renderer.render_frame(
+            &RenderScene::Main(
+                MainPetScene::new(pet_t0)
+                    .with_wardrobe(anim_ws.clone())
+                    .with_profile_dir(dir.path()),
+            ),
+            315,
+            330,
+            1.0,
+        );
+        let f_t1 = renderer.render_frame(
+            &RenderScene::Main(
+                MainPetScene::new(pet_t1)
+                    .with_wardrobe(anim_ws)
+                    .with_profile_dir(dir.path()),
+            ),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(
+            f_t0.surface.pixels, f_t1.surface.pixels,
+            "anim='spin' on sticker_2d must deterministically animate across elapsed_secs"
+        );
+        assert_transparent_corners_and_premultiplied(&f_t1.surface);
     }
 }

@@ -26,8 +26,9 @@ use kurocat_core::profile::{
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::wardrobe::{
-    import_glb_bytes_accessory, is_builtin_accessory_for_slot, load_wardrobe_state_or_default,
-    normalize_hex_color, normalize_local_glb_path, read_validated_local_glb_bytes,
+    import_glb_bytes_accessory, import_sticker_bytes_accessory, is_builtin_accessory_for_slot,
+    load_wardrobe_state_or_default, normalize_hex_color, normalize_local_asset_path,
+    normalize_local_glb_path, read_validated_local_glb_bytes, read_validated_local_sticker_bytes,
     remove_imported_accessory, save_wardrobe_state, AccessoryLoadout, WardrobeSlot, WardrobeState,
     HEADSET_SLOT_KEY,
 };
@@ -2583,13 +2584,72 @@ impl DaemonCore {
                     }
                 }
             }
+            PanelCommand::ImportWardrobeSticker { path, slot, name } => {
+                let normalized_path = normalize_local_asset_path(&path);
+                if normalized_path.is_empty() {
+                    self.wardrobe_notice =
+                        Some("导入失败：文件路径为空 · Empty sticker file path".to_string());
+                    effects.push(DaemonEffect::BroadcastSnapshot);
+                    return effects;
+                }
+                let file_path = PathBuf::from(&normalized_path);
+                let sticker_bytes = match read_validated_local_sticker_bytes(&file_path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        self.wardrobe_notice = Some(err.user_notice());
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                        return effects;
+                    }
+                };
+
+                let prev_appearance = self.local_visit_appearance();
+                let target_dir = self.profile_dir.clone().unwrap_or_else(default_profile_dir);
+                let stem_hint = file_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "sticker".to_string());
+
+                match import_sticker_bytes_accessory(
+                    &target_dir,
+                    &sticker_bytes,
+                    &stem_hint,
+                    slot,
+                    name.as_deref(),
+                    &mut self.wardrobe,
+                ) {
+                    Ok(imported) => {
+                        self.wardrobe_notice = Some(format!(
+                            "✓ 已导入并佩戴 2D/3D 贴纸饰品「{}」({} · {})",
+                            imported.name,
+                            slot.name_zh(),
+                            slot.as_wire_str()
+                        ));
+                        if self.visit.phase == VisitSessionPhase::Visiting {
+                            let next_appearance = self.local_visit_appearance();
+                            if prev_appearance != next_appearance {
+                                effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                                    appearance: next_appearance,
+                                }));
+                            }
+                        }
+                        if self.effective_visible() {
+                            effects.push(self.update_main_scene_effect());
+                        }
+                        effects.push(DaemonEffect::SaveWardrobe);
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                    Err(err) => {
+                        self.wardrobe_notice = Some(err.user_notice());
+                        effects.push(DaemonEffect::BroadcastSnapshot);
+                    }
+                }
+            }
             PanelCommand::RemoveWardrobeAccessory { item_id } => {
                 let target_dir = self.profile_dir.clone().unwrap_or_else(default_profile_dir);
                 match remove_imported_accessory(&target_dir, &item_id, &mut self.wardrobe) {
                     Ok(true) => {
-                        self.wardrobe_notice = Some(
-                            "已移除自定义 .glb 饰品 · Removed imported .glb accessory".to_string(),
-                        );
+                        self.wardrobe_notice =
+                            Some("已移除自定义饰品 · Removed imported accessory".to_string());
                         if self.visit.phase == VisitSessionPhase::Visiting {
                             effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
                                 appearance: self.local_visit_appearance(),
@@ -6651,6 +6711,81 @@ mod tests {
                 format!(r#"{{"game":"{fname}","untouched":true}}"#)
             );
         }
+
+        // 5. ImportWardrobeSticker validates PNG/WebP/JPG, rejects >2048px/malformed with clear notice,
+        //    persists `mode: "sticker_2d"` sidecar, and cleans up on RemoveWardrobeAccessory!
+        let bad_sticker_path = profile_dir.join("not_an_image.png");
+        fs::write(&bad_sticker_path, b"<svg>bad</svg>").unwrap();
+        let bad_stk_fx = core.on_panel_command(PanelCommand::ImportWardrobeSticker {
+            path: bad_sticker_path.to_string_lossy().into_owned(),
+            slot: WardrobeSlot::Neck,
+            name: None,
+        });
+        assert_eq!(bad_stk_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert!(core
+            .snapshot()
+            .wardrobe_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("导入失败") && n.contains("PNG")));
+        assert_eq!(core.wardrobe.equipped_slot(WardrobeSlot::Neck), None);
+
+        let mut oversized_png = Vec::new();
+        image::RgbaImage::from_pixel(2049, 8, image::Rgba([0xFF, 0x44, 0x88, 0xFF]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut oversized_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let oversized_file = profile_dir.join("too_wide.png");
+        fs::write(&oversized_file, &oversized_png).unwrap();
+        let over_fx = core.on_panel_command(PanelCommand::ImportWardrobeSticker {
+            path: oversized_file.to_string_lossy().into_owned(),
+            slot: WardrobeSlot::Neck,
+            name: None,
+        });
+        assert_eq!(over_fx, vec![DaemonEffect::BroadcastSnapshot]);
+        assert!(core
+            .snapshot()
+            .wardrobe_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("2048")));
+
+        let mut valid_png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0xFF, 0x44, 0x88, 0xF0]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut valid_png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let sticker_file = profile_dir.join("ruby_heart.png");
+        fs::write(&sticker_file, &valid_png_bytes).unwrap();
+
+        let stk_fx = core.on_panel_command(PanelCommand::ImportWardrobeSticker {
+            path: format!("file://{}", sticker_file.display()),
+            slot: WardrobeSlot::Neck,
+            name: Some("红心贴纸".to_string()),
+        });
+        assert!(stk_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert!(stk_fx.contains(&DaemonEffect::BroadcastSnapshot));
+        assert_eq!(core.wardrobe.imported_sidecar_accessories(None).len(), 1);
+        let stk_imported = core.wardrobe.imported_sidecar_accessories(None)[0].clone();
+        assert_eq!(stk_imported.community_mode.as_deref(), Some("sticker_2d"));
+        assert_eq!(
+            core.wardrobe.equipped_slot(WardrobeSlot::Neck),
+            Some(stk_imported.accessory_id.as_str())
+        );
+
+        let stk_sidecar_path =
+            accessory_sidecar_path_in(profile_dir, &stk_imported.accessory_id).unwrap();
+        assert!(stk_sidecar_path.is_file());
+
+        let rm_stk_fx = core.on_panel_command(PanelCommand::RemoveWardrobeAccessory {
+            item_id: stk_imported.id,
+        });
+        assert!(rm_stk_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert_eq!(core.wardrobe.equipped_slot(WardrobeSlot::Neck), None);
+        assert!(core.wardrobe.imported_accessories.is_empty());
+        assert!(!stk_sidecar_path.exists());
     }
 
     #[test]

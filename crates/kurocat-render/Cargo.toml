@@ -8,9 +8,10 @@ repository.workspace = true
 
 [features]
 default = ["renderer-3d"]
-renderer-3d = ["dep:glow", "dep:libc", "dep:gltf", "dep:image"]
+renderer-3d = ["dep:glow", "dep:libc", "dep:gltf"]
 
 [dependencies]
+image.workspace = true
 kurocat-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -20,7 +21,6 @@ cosmic-text = "0.19"
 glow = { version = "0.16", optional = true }
 libc = { version = "0.2", optional = true }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras"], optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

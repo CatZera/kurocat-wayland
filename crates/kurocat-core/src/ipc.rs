@@ -397,6 +397,12 @@ pub enum PanelCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    ImportWardrobeSticker {
+        path: String,
+        slot: WardrobeSlot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     RemoveWardrobeAccessory {
         item_id: String,
     },
@@ -505,6 +511,11 @@ mod tests {
                 path: "/tmp/star_crown.glb".to_string(),
                 slot: WardrobeSlot::HeadTop,
                 name: Some("星光皇冠".to_string()),
+            },
+            PanelCommand::ImportWardrobeSticker {
+                path: "/tmp/sakura_ribbon.png".to_string(),
+                slot: WardrobeSlot::Neck,
+                name: Some("樱花丝带".to_string()),
             },
             PanelCommand::RemoveWardrobeAccessory {
                 item_id: "acc-3d-headTop-community:glb-star-12345678".to_string(),

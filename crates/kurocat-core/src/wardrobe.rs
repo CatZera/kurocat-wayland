@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -17,12 +18,24 @@ use crate::profile::{atomic_write_bytes, ProfileError};
 /// Maximum permitted raw `.glb` binary payload size (12 MiB, ADR 0010).
 pub const MAX_GLB_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 
+/// Maximum permitted raw 2D sticker image file size (4 MiB).
+pub const MAX_STICKER_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted width or height (pixels) for a local 2D sticker image (`2048 x 2048`).
+pub const MAX_STICKER_IMAGE_DIM: u32 = 2048;
+
 /// Maximum permitted `wardrobe-accessories/<id>.json` sidecar JSON size (20 MiB: 16 MiB Base64
 /// for a 12 MiB `.glb` plus JSON envelope headroom).
 pub const MAX_SIDECAR_JSON_BYTES: usize = 20 * 1024 * 1024;
 
 /// Binary glTF 2.0 container magic header (`"glTF"`, `0x46546C67` little-endian).
 pub const GLB_MAGIC: [u8; 4] = *b"glTF";
+
+/// PNG 8-byte signature header (`\x89PNG\r\n\x1a\n`).
+pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// JPEG 3-byte SOI + marker prefix (`\xff\xd8\xff`).
+pub const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 /// Canonical `data:` URL prefix used inside `wardrobe-accessories/<id>.json` sidecars.
 pub const GLB_DATA_URL_PREFIX: &str = "data:model/gltf-binary;base64,";
@@ -839,6 +852,46 @@ impl WardrobeState {
             .collect()
     }
 
+    /// Return all imported sidecar accessories (`glb_3d`, `sticker_2d`, `procedural_3d`),
+    /// optionally filtered by `slot` and deduplicated by `(slot, accessory_id)` so multi-dimension
+    /// `sticker_2d` entries (`3d` + `2d`) appear once in UI lists.
+    pub fn imported_sidecar_accessories(
+        &self,
+        slot_filter: Option<WardrobeSlot>,
+    ) -> Vec<&WardrobeImportedAccessory> {
+        let mut out: Vec<&WardrobeImportedAccessory> = Vec::new();
+        for a in &self.imported_accessories {
+            let is_sidecar = a.has_community_spec
+                || matches!(
+                    a.community_mode.as_deref(),
+                    Some("glb_3d" | "sticker_2d" | "procedural_3d")
+                );
+            if !is_sidecar {
+                continue;
+            }
+            let Some(parsed_slot) = WardrobeSlot::from_wire_str(&a.slot) else {
+                continue;
+            };
+            if slot_filter.is_some_and(|wanted| wanted != parsed_slot) {
+                continue;
+            }
+            if let Some(existing_idx) = out.iter().position(|prev| {
+                WardrobeSlot::from_wire_str(&prev.slot) == Some(parsed_slot)
+                    && prev.accessory_id == a.accessory_id
+            }) {
+                // Prefer the `"3d"` entry when both `"3d"` and `"2d"` entries exist for `sticker_2d`.
+                if out[existing_idx].dimension.as_deref() == Some("2d")
+                    && a.dimension.as_deref() != Some("2d")
+                {
+                    out[existing_idx] = a;
+                }
+            } else {
+                out.push(a);
+            }
+        }
+        out
+    }
+
     /// Equip `item_id` (`Some("witch-hat")`, `Some("community:...")`, etc.) or unequip (`None` / blank) on `slot`.
     ///
     /// When `item_id` matches an imported sidecar accessory (`has_community_spec: true`), populates
@@ -857,8 +910,11 @@ impl WardrobeState {
             self.imported_accessories
                 .iter()
                 .find(|a| {
-                    a.has_community_spec
-                        && a.dimension.as_deref() != Some("2d")
+                    (a.has_community_spec
+                        || matches!(
+                            a.community_mode.as_deref(),
+                            Some("glb_3d" | "sticker_2d" | "procedural_3d")
+                        ))
                         && (a.accessory_id == wanted || a.id == wanted)
                         && (WardrobeSlot::from_wire_str(&a.slot) == Some(slot)
                             || WardrobeSlot::from_wire_str(&a.slot).is_none())
@@ -964,7 +1020,9 @@ impl WardrobeState {
     }
 
     /// Remove imported accessory entries matching `item_id` (by `entry.id` or `entry.accessory_id`)
-    /// in memory and unequip any slot currently wearing them, returning the removed entries.
+    /// in memory (including sibling `2d`/`3d` dimension entries sharing the same `(slot, accessory_id)`
+    /// for multi-dimension `sticker_2d` sidecars) and unequip any slot currently wearing them,
+    /// returning the removed entries.
     pub fn remove_imported_accessory_in_memory(
         &mut self,
         item_id: &str,
@@ -973,9 +1031,23 @@ impl WardrobeState {
         if clean.is_empty() {
             return Vec::new();
         }
+        let sibling_keys: Vec<(String, String)> = self
+            .imported_accessories
+            .iter()
+            .filter(|entry| {
+                (entry.id == clean || entry.accessory_id == clean) && entry.has_community_spec
+            })
+            .map(|entry| (entry.slot.clone(), entry.accessory_id.clone()))
+            .collect();
+
         let mut removed = Vec::new();
         self.imported_accessories.retain(|entry| {
-            if entry.id == clean || entry.accessory_id == clean {
+            let direct_match = entry.id == clean || entry.accessory_id == clean;
+            let sibling_match = entry.has_community_spec
+                && sibling_keys
+                    .iter()
+                    .any(|(slot, acc_id)| entry.slot == *slot && entry.accessory_id == *acc_id);
+            if direct_match || sibling_match {
                 removed.push(entry.clone());
                 false
             } else {
@@ -1317,17 +1389,95 @@ pub fn save_wardrobe_state(profile_dir: &Path, state: &WardrobeState) -> Result<
     save_wardrobe_state_to_path(&wardrobe_path_in(profile_dir), state)
 }
 
+/// Supported raster sticker image formats (`.png`, `.webp`, `.jpg`/`.jpeg`; SVG strictly rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StickerImageFormat {
+    Png,
+    Webp,
+    Jpeg,
+}
+
+impl StickerImageFormat {
+    /// Canonical IANA MIME type (`"image/png"`, `"image/webp"`, `"image/jpeg"`).
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    /// Canonical `data:` URL prefix (`"data:image/<mime>;base64,"`).
+    pub const fn data_url_prefix(self) -> &'static str {
+        match self {
+            Self::Png => "data:image/png;base64,",
+            Self::Webp => "data:image/webp;base64,",
+            Self::Jpeg => "data:image/jpeg;base64,",
+        }
+    }
+
+    #[inline]
+    const fn to_image_crate_format(self) -> ImageFormat {
+        match self {
+            Self::Png => ImageFormat::Png,
+            Self::Webp => ImageFormat::WebP,
+            Self::Jpeg => ImageFormat::Jpeg,
+        }
+    }
+}
+
+/// Validated metadata for a local 2D sticker image (`<= 4 MiB`, `<= 2048 x 2048` px).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedStickerMeta {
+    pub format: StickerImageFormat,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decoded straight-RGBA8 2D sticker image ready for 2D `tiny-skia` premultiplication or 3D GLES upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedStickerImage {
+    pub format: StickerImageFormat,
+    pub width: u32,
+    pub height: u32,
+    /// Straight RGBA8 pixels (`width * height * 4` bytes), row 0 at top of image.
+    pub rgba8: Vec<u8>,
+}
+
+impl DecodedStickerImage {
+    /// Convert straight `rgba8` pixels into premultiplied RGBA8 (`r,g,b <= a`) for `tiny_skia::Pixmap`.
+    pub fn to_premultiplied_rgba8(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.rgba8.len());
+        let (pixels, _) = self.rgba8.as_chunks::<4>();
+        for &[r, g, b, a] in pixels {
+            match a {
+                0 => out.extend_from_slice(&[0, 0, 0, 0]),
+                255 => out.extend_from_slice(&[r, g, b, 255]),
+                _ => {
+                    let a32 = u32::from(a);
+                    let pr = ((u32::from(r) * a32 + 127) / 255) as u8;
+                    let pg = ((u32::from(g) * a32 + 127) / 255) as u8;
+                    let pb = ((u32::from(b) * a32 + 127) / 255) as u8;
+                    out.extend_from_slice(&[pr, pg, pb, a]);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Structured errors returned when validating, reading, importing, or removing
-/// `.glb` **Wardrobe Loadout** sidecar accessories (`wardrobe-accessories/<id>.json`).
+/// `.glb`, `sticker_2d`, or `procedural_3d` **Wardrobe Loadout** sidecar accessories
+/// (`wardrobe-accessories/<id>.json`).
 #[derive(Debug, Error)]
 pub enum WardrobeSidecarError {
     #[error("invalid or empty accessory identifier: {0:?}")]
     InvalidAccessoryId(String),
-    #[error("unsupported sidecar mode {mode:?} (expected \"glb_3d\")")]
+    #[error("unsupported sidecar mode {mode:?} (expected \"glb_3d\", \"sticker_2d\", or \"procedural_3d\")")]
     UnsupportedMode { mode: String },
-    #[error("missing .glb base64 dataUrl payload in sidecar")]
+    #[error("missing base64 dataUrl payload in sidecar")]
     MissingPayload,
-    #[error("invalid base64 .glb payload: {0}")]
+    #[error("invalid base64 sidecar payload: {0}")]
     InvalidBase64(String),
     #[error("payload size ({size} bytes) exceeds limit ({max} bytes)")]
     PayloadTooLarge { size: usize, max: usize },
@@ -1337,7 +1487,19 @@ pub enum WardrobeSidecarError {
     UnsupportedGlbVersion(u32),
     #[error("malformed or truncated .glb container: {0}")]
     MalformedGlbContainer(String),
-    #[error("only .glb binary 3D files are supported: {0}")]
+    #[error("invalid sticker image magic header (expected PNG, WebP, or JPEG)")]
+    InvalidStickerMagic,
+    #[error("sticker image dimensions ({width}x{height} px) exceed {max_dim}x{max_dim} px limit")]
+    StickerDimensionsTooLarge {
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    },
+    #[error("malformed or corrupted sticker image: {0}")]
+    MalformedStickerImage(String),
+    #[error("procedural_3d sidecar contains no valid primitives")]
+    EmptyProceduralPrimitives,
+    #[error("unsupported wardrobe asset file extension: {0}")]
     UnsupportedFileExtension(PathBuf),
     #[error("I/O error at {path}: {source}")]
     Io {
@@ -1360,11 +1522,17 @@ impl WardrobeSidecarError {
     pub fn user_notice(&self) -> String {
         match self {
             Self::UnsupportedFileExtension(path) => format!(
-                "导入失败：仅支持 .glb 二进制 3D 模型文件 ({}) · Only .glb binary 3D files are supported",
+                "导入失败：仅支持 .glb (3D) 或 .png / .webp / .jpg 贴纸文件 ({}) · Only .glb or .png/.webp/.jpg files are supported",
                 path.display()
             ),
+            Self::PayloadTooLarge { size, max } if *max == MAX_STICKER_PAYLOAD_BYTES => format!(
+                "导入失败：贴纸图片体积 ({:.2} MiB) 超过 {:.0} MiB 上限 · Sticker exceeds {:.0} MiB limit",
+                (*size as f64) / (1024.0 * 1024.0),
+                (*max as f64) / (1024.0 * 1024.0),
+                (*max as f64) / (1024.0 * 1024.0),
+            ),
             Self::PayloadTooLarge { size, max } => format!(
-                "导入失败：.glb 模型体积 ({:.2} MiB) 超过 {:.0} MiB 上限 · .glb exceeds {:.0} MiB limit",
+                "导入失败：模型体积 ({:.2} MiB) 超过 {:.0} MiB 上限 · File exceeds {:.0} MiB limit",
                 (*size as f64) / (1024.0 * 1024.0),
                 (*max as f64) / (1024.0 * 1024.0),
                 (*max as f64) / (1024.0 * 1024.0),
@@ -1379,12 +1547,30 @@ impl WardrobeSidecarError {
             Self::MalformedGlbContainer(detail) => format!(
                 "导入失败：.glb 文件结构损坏或被截断 ({detail}) · Malformed or truncated .glb binary"
             ),
+            Self::InvalidStickerMagic => {
+                "导入失败：图片文件头无效，仅支持 PNG / WebP / JPEG 位图贴纸（不支持 SVG）· Invalid image magic (expected PNG, WebP, or JPEG)"
+                    .to_string()
+            }
+            Self::StickerDimensionsTooLarge {
+                width,
+                height,
+                max_dim,
+            } => format!(
+                "导入失败：贴纸分辨率 ({width}×{height} px) 超过 {max_dim}×{max_dim} px 上限 · Sticker exceeds {max_dim}x{max_dim} px limit"
+            ),
+            Self::MalformedStickerImage(detail) => format!(
+                "导入失败：贴纸图片损坏或无法解码 ({detail}) · Malformed or corrupted sticker image"
+            ),
+            Self::EmptyProceduralPrimitives => {
+                "导入失败：procedural_3d 饰品缺少有效几何图元 · Empty procedural_3d primitives"
+                    .to_string()
+            }
             Self::Io { path, source } if source.kind() == ErrorKind::NotFound => format!(
                 "导入失败：找不到文件 {} · File not found",
                 path.display()
             ),
             Self::Io { path, source } => format!(
-                "导入失败：无法读取 {} ({source}) · Failed reading .glb file",
+                "导入失败：无法读取 {} ({source}) · Failed reading file",
                 path.display()
             ),
             other => format!("导入失败：{other}"),
@@ -1674,6 +1860,103 @@ pub fn has_glb_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
 }
 
+/// Returns `true` when `path` ends with a case-insensitive `.png`, `.webp`, `.jpg`, or `.jpeg` extension.
+pub fn has_sticker_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+        })
+}
+
+/// Returns `true` when `path` has a supported local Wardrobe asset extension (`.glb`, `.png`, `.webp`, `.jpg`, `.jpeg`).
+pub fn has_wardrobe_asset_extension(path: &Path) -> bool {
+    has_glb_extension(path) || has_sticker_extension(path)
+}
+
+/// Inspect magic header bytes for PNG (`89 50 4E 47 0D 0A 1A 0A`), WebP (`RIFF....WEBP`), or JPEG (`FF D8 FF`).
+pub fn detect_sticker_magic(bytes: &[u8]) -> Option<StickerImageFormat> {
+    if bytes.len() >= PNG_MAGIC.len() && bytes[..8] == PNG_MAGIC {
+        Some(StickerImageFormat::Png)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(StickerImageFormat::Webp)
+    } else if bytes.len() >= JPEG_MAGIC.len() && bytes[..3] == JPEG_MAGIC {
+        Some(StickerImageFormat::Jpeg)
+    } else {
+        None
+    }
+}
+
+/// Decode and validate raw 2D sticker image bytes (`<= 4 MiB`, PNG/WebP/JPEG magic, clean image decode,
+/// and `1..=2048` px width & height) into straight RGBA8 pixels without panicking.
+pub fn decode_sticker_image_bytes(
+    bytes: &[u8],
+) -> Result<DecodedStickerImage, WardrobeSidecarError> {
+    if bytes.len() > MAX_STICKER_PAYLOAD_BYTES {
+        return Err(WardrobeSidecarError::PayloadTooLarge {
+            size: bytes.len(),
+            max: MAX_STICKER_PAYLOAD_BYTES,
+        });
+    }
+    let format = detect_sticker_magic(bytes).ok_or(WardrobeSidecarError::InvalidStickerMagic)?;
+    let img_fmt = format.to_image_crate_format();
+
+    let (width, height) = ImageReader::with_format(Cursor::new(bytes), img_fmt)
+        .into_dimensions()
+        .map_err(|err| WardrobeSidecarError::MalformedStickerImage(err.to_string()))?;
+    if width == 0 || height == 0 {
+        return Err(WardrobeSidecarError::MalformedStickerImage(
+            "image dimensions must be non-zero".to_string(),
+        ));
+    }
+    if width > MAX_STICKER_IMAGE_DIM || height > MAX_STICKER_IMAGE_DIM {
+        return Err(WardrobeSidecarError::StickerDimensionsTooLarge {
+            width,
+            height,
+            max_dim: MAX_STICKER_IMAGE_DIM,
+        });
+    }
+
+    // 2048 * 2048 * 4 = 16 MiB RGBA8; allow 32 MiB decode scratch headroom.
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_STICKER_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_STICKER_IMAGE_DIM);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), img_fmt);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|err| WardrobeSidecarError::MalformedStickerImage(err.to_string()))?;
+    if decoded.width() != width || decoded.height() != height {
+        return Err(WardrobeSidecarError::MalformedStickerImage(
+            "decoded dimensions did not match header dimensions".to_string(),
+        ));
+    }
+
+    Ok(DecodedStickerImage {
+        format,
+        width,
+        height,
+        rgba8: decoded.into_rgba8().into_raw(),
+    })
+}
+
+/// Validate raw 2D sticker image bytes (`<= 4 MiB`, PNG/WebP/JPEG magic, full image decoding, and `<= 2048` px width & height).
+pub fn validate_sticker_image_bytes(
+    bytes: &[u8],
+) -> Result<ValidatedStickerMeta, WardrobeSidecarError> {
+    let decoded = decode_sticker_image_bytes(bytes)?;
+    Ok(ValidatedStickerMeta {
+        format: decoded.format,
+        width: decoded.width,
+        height: decoded.height,
+    })
+}
+
 fn percent_decode_utf8_lossy(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1695,9 +1978,9 @@ fn percent_decode_utf8_lossy(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Normalize a user-entered local `.glb` file path (stripping matching quotes, decoding `file://`
-/// URIs from Wayland file managers, and expanding leading `~/` via `$HOME`).
-pub fn normalize_local_glb_path(raw: &str) -> String {
+/// Normalize a user-entered local Wardrobe asset file path (`.glb` or `.png`/`.webp`/`.jpg`),
+/// stripping matching quotes, decoding `file://` URIs from Wayland file managers, and expanding leading `~/`.
+pub fn normalize_local_asset_path(raw: &str) -> String {
     let mut s = raw.trim();
     if s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
@@ -1728,6 +2011,160 @@ pub fn normalize_local_glb_path(raw: &str) -> String {
     s.to_string()
 }
 
+/// Backward-compatible alias for [`normalize_local_asset_path`].
+#[inline]
+pub fn normalize_local_glb_path(raw: &str) -> String {
+    normalize_local_asset_path(raw)
+}
+
+/// Deterministic time-driven animation mode supported on custom sidecar accessories
+/// (`wardrobe-accessories/<id>.json` `anim` field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WardrobeSidecarAnim {
+    #[default]
+    None,
+    Float,
+    Bob,
+    Sway,
+    Spin,
+}
+
+impl WardrobeSidecarAnim {
+    /// Parse an official sidecar `anim` string (`"none"`, `"float"`, `"bob"`, `"sway"`, `"spin"`).
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "float" => Self::Float,
+            "bob" => Self::Bob,
+            "sway" => Self::Sway,
+            "spin" => Self::Spin,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Official primitive shape kinds inside `procedural_3d` sidecars (`AccessoryPrimitive.shape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WardrobeProceduralShape {
+    Sphere,
+    Ellipsoid,
+    Box,
+    RoundedBox,
+    Cylinder,
+    Cone,
+    Torus,
+    Capsule,
+}
+
+impl WardrobeProceduralShape {
+    /// Parse an official `ProceduralShape` string (e.g. `"sphere"`, `"roundedBox"`, `"torus"`).
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "sphere" => Some(Self::Sphere),
+            "ellipsoid" => Some(Self::Ellipsoid),
+            "box" => Some(Self::Box),
+            "roundedBox" | "rounded_box" => Some(Self::RoundedBox),
+            "cylinder" => Some(Self::Cylinder),
+            "cone" => Some(Self::Cone),
+            "torus" => Some(Self::Torus),
+            "capsule" => Some(Self::Capsule),
+            _ => None,
+        }
+    }
+}
+
+fn default_primitive_scale() -> [f64; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_procedural_color() -> String {
+    "#f5c842".to_string()
+}
+
+/// Single geometric primitive inside an official `mode: "procedural_3d"` sidecar (`AccessoryPrimitive`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeProceduralPrimitive {
+    pub shape: String,
+    #[serde(default)]
+    pub pos: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rot: Option<[f64; 3]>,
+    #[serde(default = "default_primitive_scale")]
+    pub scale: [f64; 3],
+    #[serde(default = "default_procedural_color")]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness: Option<f64>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl WardrobeProceduralPrimitive {
+    /// Parse `self.shape` into a [`WardrobeProceduralShape`] (defaulting unknown future shapes to `Sphere`
+    /// just like official KuroCat `createAccPrimitiveGeometry`).
+    pub fn parsed_shape(&self) -> WardrobeProceduralShape {
+        WardrobeProceduralShape::from_wire_str(&self.shape)
+            .unwrap_or(WardrobeProceduralShape::Sphere)
+    }
+}
+
+/// Nested `procedural3d` object inside official `wardrobe-accessories/<id>.json` (`AccessoryPackageSpec.procedural3d`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeSidecarProcedural3dSpec {
+    #[serde(default)]
+    pub primitives: Vec<WardrobeProceduralPrimitive>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Nested `sticker` object inside official `wardrobe-accessories/<id>.json` (`AccessoryPackageSpec.sticker`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeSidecarStickerSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y: Option<f64>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl WardrobeSidecarStickerSpec {
+    /// Clamped sticker scale multiplier (`0.3..=2.5`, defaulting to `1.0`), matching official KuroCat.
+    #[inline]
+    pub fn effective_scale(&self) -> f32 {
+        self.scale
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| v.clamp(0.3, 2.5))
+    }
+
+    /// Clamped horizontal sticker offset (`-2.0..=2.0`, defaulting to `0.0`).
+    #[inline]
+    pub fn effective_offset_x(&self) -> f32 {
+        self.offset_x
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(-2.0, 2.0))
+    }
+
+    /// Clamped vertical sticker offset (`-2.0..=2.0`, defaulting to `0.0`).
+    #[inline]
+    pub fn effective_offset_y(&self) -> f32 {
+        self.offset_y
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(-2.0, 2.0))
+    }
+}
+
 /// Nested `glb` object inside official `wardrobe-accessories/<id>.json` (`AccessoryPackageSpec.glb`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1748,9 +2185,10 @@ pub struct WardrobeSidecarGlbSpec {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Lossless representation of `<profile_dir>/wardrobe-accessories/<id>.json` (`mode: "glb_3d"`),
-/// supporting both official nested `glb.dataUrl` (`AccessoryPackageSpec`) and flat `dataUrl`
-/// payloads while preserving all unknown fields via `#[serde(flatten)]` (ADR 0002, ADR 0010).
+/// Lossless representation of `<profile_dir>/wardrobe-accessories/<id>.json`
+/// (`mode: "glb_3d" | "sticker_2d" | "procedural_3d"`), supporting official `AccessoryPackageSpec`
+/// (`glb`, `sticker`, `procedural3d`, `anim`) and flat `dataUrl` payloads while preserving all
+/// unknown fields via `#[serde(flatten)]` (ADR 0002, ADR 0010).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WardrobeAccessorySidecar {
@@ -1761,9 +2199,15 @@ pub struct WardrobeAccessorySidecar {
     pub slot: WardrobeSlot,
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glb: Option<WardrobeSidecarGlbSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<WardrobeSidecarStickerSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedural3d: Option<WardrobeSidecarProcedural3dSpec>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1783,16 +2227,58 @@ impl WardrobeAccessorySidecar {
             name: Some(name.into()),
             slot,
             mode: "glb_3d".to_string(),
+            anim: None,
             data_url: None,
             glb: Some(WardrobeSidecarGlbSpec {
                 data_url: Some(data_url),
                 ..Default::default()
             }),
+            sticker: None,
+            procedural3d: None,
             extra: serde_json::Map::new(),
         })
     }
 
-    /// Return the embedded Base64 `dataUrl` (or raw Base64) from either `glb.dataUrl` or top-level `dataUrl`.
+    /// Construct a canonical `mode: "sticker_2d"` sidecar wrapping validated PNG/WebP/JPEG sticker bytes.
+    pub fn from_sticker_bytes(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        slot: WardrobeSlot,
+        sticker_bytes: &[u8],
+    ) -> Result<Self, WardrobeSidecarError> {
+        let meta = validate_sticker_image_bytes(sticker_bytes)?;
+        let data_url = format!(
+            "{}{}",
+            meta.format.data_url_prefix(),
+            encode_base64(sticker_bytes)
+        );
+        Ok(Self {
+            id: Some(id.into()),
+            name: Some(name.into()),
+            slot,
+            mode: "sticker_2d".to_string(),
+            anim: None,
+            data_url: None,
+            glb: None,
+            sticker: Some(WardrobeSidecarStickerSpec {
+                data_url: Some(data_url),
+                ..Default::default()
+            }),
+            procedural3d: None,
+            extra: serde_json::Map::new(),
+        })
+    }
+
+    /// Parsed deterministic sidecar animation mode (`None`, `Float`, `Bob`, `Sway`, `Spin`).
+    #[inline]
+    pub fn parsed_anim(&self) -> WardrobeSidecarAnim {
+        self.anim
+            .as_deref()
+            .map(WardrobeSidecarAnim::from_wire_str)
+            .unwrap_or(WardrobeSidecarAnim::None)
+    }
+
+    /// Return the embedded `.glb` Base64 `dataUrl` (or raw Base64) from either `glb.dataUrl` or top-level `dataUrl`.
     pub fn effective_data_url(&self) -> Option<&str> {
         self.glb
             .as_ref()
@@ -1805,6 +2291,33 @@ impl WardrobeAccessorySidecar {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
+    }
+
+    /// Return the embedded `sticker_2d` Base64 `dataUrl` from `sticker.dataUrl` or top-level `dataUrl`
+    /// (strictly ignoring remote `http://` / `https://` URLs so zero network requests are ever attempted).
+    pub fn effective_sticker_data_url(&self) -> Option<&str> {
+        let candidate = self
+            .sticker
+            .as_ref()
+            .and_then(|s| s.data_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.data_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+        if candidate
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || candidate
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            return None;
+        }
+        Some(candidate)
     }
 
     /// Decode and validate the raw `.glb` binary bytes (<= 12 MiB, `glTF` v2 magic) from this sidecar.
@@ -1821,6 +2334,58 @@ impl WardrobeAccessorySidecar {
         let bytes = decode_base64_bounded(encoded, MAX_GLB_PAYLOAD_BYTES)?;
         validate_glb_container_bytes(&bytes)?;
         Ok(bytes)
+    }
+
+    /// Decode and validate raw 2D sticker image bytes (`<= 4 MiB`, PNG/WebP/JPEG, `<= 2048` px) from this sidecar.
+    pub fn decode_sticker_bytes(&self) -> Result<Vec<u8>, WardrobeSidecarError> {
+        let clean_mode = self.mode.trim();
+        if clean_mode != "sticker_2d" {
+            return Err(WardrobeSidecarError::UnsupportedMode {
+                mode: clean_mode.to_string(),
+            });
+        }
+        let encoded = self
+            .effective_sticker_data_url()
+            .ok_or(WardrobeSidecarError::MissingPayload)?;
+        let bytes = decode_base64_bounded(encoded, MAX_STICKER_PAYLOAD_BYTES)?;
+        validate_sticker_image_bytes(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Decode and validate a `mode: "sticker_2d"` sidecar directly into straight RGBA8 pixels.
+    pub fn decode_sticker_image(&self) -> Result<DecodedStickerImage, WardrobeSidecarError> {
+        let clean_mode = self.mode.trim();
+        if clean_mode != "sticker_2d" {
+            return Err(WardrobeSidecarError::UnsupportedMode {
+                mode: clean_mode.to_string(),
+            });
+        }
+        let encoded = self
+            .effective_sticker_data_url()
+            .ok_or(WardrobeSidecarError::MissingPayload)?;
+        let bytes = decode_base64_bounded(encoded, MAX_STICKER_PAYLOAD_BYTES)?;
+        decode_sticker_image_bytes(&bytes)
+    }
+
+    /// Validate that a `mode: "procedural_3d"` sidecar carries at least one primitive.
+    pub fn validate_procedural_3d(
+        &self,
+    ) -> Result<&[WardrobeProceduralPrimitive], WardrobeSidecarError> {
+        let clean_mode = self.mode.trim();
+        if clean_mode != "procedural_3d" {
+            return Err(WardrobeSidecarError::UnsupportedMode {
+                mode: clean_mode.to_string(),
+            });
+        }
+        let prims = self
+            .procedural3d
+            .as_ref()
+            .map(|p| p.primitives.as_slice())
+            .unwrap_or(&[]);
+        if prims.is_empty() {
+            return Err(WardrobeSidecarError::EmptyProceduralPrimitives);
+        }
+        Ok(prims)
     }
 }
 
@@ -1901,11 +2466,12 @@ fn read_bounded_sidecar_json_with_max(
     })
 }
 
-/// Read `<profile_dir>/wardrobe-accessories/<sanitized_id>.json` and extract its validated raw `.glb` bytes.
-pub fn load_accessory_sidecar(
+/// Read and parse `<profile_dir>/wardrobe-accessories/<sanitized_id>.json` (with 36-char legacy stem
+/// fallback) without requiring a specific `mode`, preserving all fields losslessly.
+pub fn load_raw_accessory_sidecar(
     profile_dir: &Path,
     accessory_id: &str,
-) -> Result<LoadedAccessorySidecar, WardrobeSidecarError> {
+) -> Result<(PathBuf, WardrobeAccessorySidecar), WardrobeSidecarError> {
     let primary_path = accessory_sidecar_path_in(profile_dir, accessory_id)
         .ok_or_else(|| WardrobeSidecarError::InvalidAccessoryId(accessory_id.to_string()))?;
 
@@ -1945,6 +2511,15 @@ pub fn load_accessory_sidecar(
             path: chosen_path.clone(),
             source,
         })?;
+    Ok((chosen_path, sidecar))
+}
+
+/// Read `<profile_dir>/wardrobe-accessories/<sanitized_id>.json` and extract its validated raw `.glb` bytes.
+pub fn load_accessory_sidecar(
+    profile_dir: &Path,
+    accessory_id: &str,
+) -> Result<LoadedAccessorySidecar, WardrobeSidecarError> {
+    let (chosen_path, sidecar) = load_raw_accessory_sidecar(profile_dir, accessory_id)?;
     let glb_bytes = sidecar.decode_glb_bytes()?;
     Ok(LoadedAccessorySidecar {
         path: chosen_path,
@@ -2151,6 +2726,171 @@ pub fn import_local_glb_accessory(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "model".to_string());
     import_glb_bytes_accessory(
+        profile_dir,
+        &bytes,
+        &stem_hint,
+        slot,
+        optional_name,
+        wardrobe_state,
+    )
+}
+
+/// Read and validate a local 2D sticker image file (`.png`, `.webp`, `.jpg`/`.jpeg`, `<= 4 MiB`,
+/// valid image magic, full clean decoding, and `<= 2048 x 2048` px) without allocating past `MAX_STICKER_PAYLOAD_BYTES`.
+pub fn read_validated_local_sticker_bytes(
+    file_path: &Path,
+) -> Result<Vec<u8>, WardrobeSidecarError> {
+    if !has_sticker_extension(file_path) {
+        return Err(WardrobeSidecarError::UnsupportedFileExtension(
+            file_path.to_path_buf(),
+        ));
+    }
+    let file = File::open(file_path).map_err(|source| WardrobeSidecarError::Io {
+        path: file_path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| WardrobeSidecarError::Io {
+        path: file_path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(WardrobeSidecarError::Io {
+            path: file_path.to_path_buf(),
+            source: std::io::Error::new(ErrorKind::InvalidInput, "path is not a regular file"),
+        });
+    }
+    if meta.len() > MAX_STICKER_PAYLOAD_BYTES as u64 {
+        return Err(WardrobeSidecarError::PayloadTooLarge {
+            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max: MAX_STICKER_PAYLOAD_BYTES,
+        });
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(MAX_STICKER_PAYLOAD_BYTES);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((MAX_STICKER_PAYLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|source| WardrobeSidecarError::Io {
+            path: file_path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() > MAX_STICKER_PAYLOAD_BYTES {
+        return Err(WardrobeSidecarError::PayloadTooLarge {
+            size: bytes.len(),
+            max: MAX_STICKER_PAYLOAD_BYTES,
+        });
+    }
+    validate_sticker_image_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+/// Import a validated 2D sticker image payload (`.png`/`.webp`/`.jpg`, `<= 4 MiB`, `<= 2048` px)
+/// into `<profile_dir>/wardrobe-accessories/<id>.json` (`mode: "sticker_2d"`), register its metadata
+/// for both `"3d"` and `"2d"` dimensions in `wardrobe_state.imported_accessories` (matching official
+/// KuroCat **Drop-In Profile** parity), equip it onto `slot`, and save `<profile_dir>/wardrobe.json`.
+pub fn import_sticker_bytes_accessory(
+    profile_dir: &Path,
+    bytes: &[u8],
+    stem_hint: &str,
+    slot: WardrobeSlot,
+    optional_name: Option<&str>,
+    wardrobe_state: &mut WardrobeState,
+) -> Result<WardrobeImportedAccessory, WardrobeSidecarError> {
+    let sidecar_slug = {
+        let raw_slug = slug_from_stem(stem_hint);
+        if raw_slug == "model" && !stem_hint.trim().eq_ignore_ascii_case("model") {
+            "sticker".to_string()
+        } else {
+            raw_slug
+        }
+    };
+    let hash8 = fnv1a_64_hex8(bytes);
+    // <= 33 chars ("community:stk-" + <=10 + "-" + 8) so upstream 36-char sanitize_cat_id matches 100%!
+    let accessory_id = format!("community:stk-{sidecar_slug}-{hash8}");
+
+    let fallback_name: String = stem_hint.trim().chars().take(32).collect();
+    let display_name: String = optional_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>())
+        .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name))
+        .unwrap_or_else(|| "自定义贴纸".to_string());
+
+    let sidecar =
+        WardrobeAccessorySidecar::from_sticker_bytes(&accessory_id, &display_name, slot, bytes)?;
+    save_accessory_sidecar(profile_dir, &accessory_id, &sidecar)?;
+
+    let now = now_unix_secs();
+    let slot_str = slot.as_wire_str();
+    let mut primary_entry: Option<WardrobeImportedAccessory> = None;
+
+    // Official KuroCat registers `sticker_2d` community sidecars in both `"3d"` and `"2d"` dimensions.
+    // Insert `"2d"` first then `"3d"` at index 0 so `"3d"` sits first in `imported_accessories`.
+    for dim in ["2d", "3d"] {
+        let entry_id = format!("acc-{dim}-{slot_str}-{accessory_id}");
+        let entry = if let Some(existing) =
+            wardrobe_state.imported_accessories.iter_mut().find(|a| {
+                a.has_community_spec
+                    && a.dimension.as_deref().unwrap_or("3d") == dim
+                    && a.slot == slot_str
+                    && a.accessory_id == accessory_id
+            }) {
+            existing.name = display_name.clone();
+            existing.community_mode = Some("sticker_2d".to_string());
+            existing.imported_at = existing.imported_at.saturating_add(1).max(now);
+            existing.clone()
+        } else {
+            let created = WardrobeImportedAccessory {
+                id: entry_id,
+                source_skin_id: None,
+                dimension: Some(dim.to_string()),
+                slot: slot_str.to_string(),
+                accessory_id: accessory_id.clone(),
+                name: display_name.clone(),
+                short_code: None,
+                community_mode: Some("sticker_2d".to_string()),
+                has_community_spec: true,
+                color: None,
+                accent: None,
+                transform: None,
+                has_custom_image: false,
+                image_hash: None,
+                imported_at: now,
+                extra: serde_json::Map::new(),
+            };
+            wardrobe_state
+                .imported_accessories
+                .insert(0, created.clone());
+            created
+        };
+        if dim == "3d" {
+            primary_entry = Some(entry);
+        }
+    }
+
+    wardrobe_state.equip_slot(slot, Some(accessory_id));
+    save_wardrobe_state(profile_dir, wardrobe_state)?;
+    Ok(primary_entry.expect("3d primary entry always populated"))
+}
+
+/// Validate a local `.png` / `.webp` / `.jpg` / `.jpeg` sticker image (`<= 4 MiB`, `<= 2048` px),
+/// write its `mode: "sticker_2d"` sidecar JSON atomically to `<profile_dir>/wardrobe-accessories/<id>.json`,
+/// register it in `wardrobe_state.imported_accessories`, equip `slot`, and save `<profile_dir>/wardrobe.json`.
+pub fn import_local_sticker_accessory(
+    profile_dir: &Path,
+    file_path: &Path,
+    slot: WardrobeSlot,
+    optional_name: Option<&str>,
+    wardrobe_state: &mut WardrobeState,
+) -> Result<WardrobeImportedAccessory, WardrobeSidecarError> {
+    let bytes = read_validated_local_sticker_bytes(file_path)?;
+    let stem_hint = file_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sticker".to_string());
+    import_sticker_bytes_accessory(
         profile_dir,
         &bytes,
         &stem_hint,
@@ -2845,5 +3585,276 @@ mod tests {
         assert_eq!(ws.equipped_slot(WardrobeSlot::Neck), None);
         assert!(ws.imported_accessories.is_empty());
         assert!(!sidecar_path.exists());
+    }
+
+    fn encode_test_sticker(width: u32, height: u32, fmt: ImageFormat) -> Vec<u8> {
+        let mut out = Vec::new();
+        match fmt {
+            ImageFormat::Jpeg => {
+                let img = image::RgbImage::from_fn(width, height, |x, y| {
+                    image::Rgb([(x * 31) as u8, (y * 17) as u8, 0xCC])
+                });
+                img.write_to(&mut Cursor::new(&mut out), ImageFormat::Jpeg)
+                    .expect("encode test jpeg");
+            }
+            _ => {
+                let img = image::RgbaImage::from_fn(width, height, |x, y| {
+                    image::Rgba([0xFF, (x * 23) as u8, (y * 19) as u8, 0xE0])
+                });
+                img.write_to(&mut Cursor::new(&mut out), fmt)
+                    .expect("encode test sticker");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn local_sticker_png_webp_jpg_import_validation_and_procedural_3d_sidecar_round_trips() {
+        let dir = tempdir().expect("temp profile dir");
+        let minigame_file = dir.path().join("aquarium.json");
+        fs::write(&minigame_file, "{\"fish\":7}\n").unwrap();
+
+        let png_bytes = encode_test_sticker(24, 16, ImageFormat::Png);
+        let webp_bytes = encode_test_sticker(20, 20, ImageFormat::WebP);
+        let jpg_bytes = encode_test_sticker(18, 12, ImageFormat::Jpeg);
+
+        // 1. Validate PNG, WebP, and JPEG decoding & metadata
+        assert_eq!(
+            validate_sticker_image_bytes(&png_bytes).unwrap(),
+            ValidatedStickerMeta {
+                format: StickerImageFormat::Png,
+                width: 24,
+                height: 16,
+            }
+        );
+        assert_eq!(
+            validate_sticker_image_bytes(&webp_bytes).unwrap(),
+            ValidatedStickerMeta {
+                format: StickerImageFormat::Webp,
+                width: 20,
+                height: 20,
+            }
+        );
+        assert_eq!(
+            validate_sticker_image_bytes(&jpg_bytes).unwrap(),
+            ValidatedStickerMeta {
+                format: StickerImageFormat::Jpeg,
+                width: 18,
+                height: 12,
+            }
+        );
+
+        // 2. Reject > 4 MiB, > 2048 px width/height, SVG/invalid magic, and truncated image payloads
+        let over_4mib = vec![0x89; MAX_STICKER_PAYLOAD_BYTES + 1];
+        assert!(matches!(
+            validate_sticker_image_bytes(&over_4mib),
+            Err(WardrobeSidecarError::PayloadTooLarge {
+                max: MAX_STICKER_PAYLOAD_BYTES,
+                ..
+            })
+        ));
+
+        let wide_2049_png = encode_test_sticker(MAX_STICKER_IMAGE_DIM + 1, 8, ImageFormat::Png);
+        assert!(wide_2049_png.len() < 64 * 1024);
+        assert!(matches!(
+            validate_sticker_image_bytes(&wide_2049_png),
+            Err(WardrobeSidecarError::StickerDimensionsTooLarge {
+                width: 2049,
+                height: 8,
+                max_dim: MAX_STICKER_IMAGE_DIM,
+            })
+        ));
+
+        let tall_2049_png = encode_test_sticker(8, MAX_STICKER_IMAGE_DIM + 1, ImageFormat::Png);
+        assert!(matches!(
+            validate_sticker_image_bytes(&tall_2049_png),
+            Err(WardrobeSidecarError::StickerDimensionsTooLarge {
+                width: 8,
+                height: 2049,
+                max_dim: MAX_STICKER_IMAGE_DIM,
+            })
+        ));
+
+        assert!(matches!(
+            validate_sticker_image_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Err(WardrobeSidecarError::InvalidStickerMagic)
+        ));
+
+        let mut truncated_png = png_bytes[..(png_bytes.len() / 2)].to_vec();
+        truncated_png.push(0x00);
+        assert!(matches!(
+            validate_sticker_image_bytes(&truncated_png),
+            Err(WardrobeSidecarError::MalformedStickerImage(_))
+        ));
+
+        // 3. Import `.png`, `.webp`, `.jpg` local files into `headTop`, `face`, `neck` and round-trip losslessly
+        let png_path = dir.path().join("Sakura_Clip.png");
+        let webp_path = dir.path().join("Star_Blush.webp");
+        let jpg_path = dir.path().join("Cozy_Tag.jpeg");
+        fs::write(&png_path, &png_bytes).unwrap();
+        fs::write(&webp_path, &webp_bytes).unwrap();
+        fs::write(&jpg_path, &jpg_bytes).unwrap();
+
+        let mut ws = WardrobeState::default();
+        ws.extra
+            .insert("unknownTopLevel".to_string(), json!({"v": 3}));
+
+        let imp_head = import_local_sticker_accessory(
+            dir.path(),
+            &png_path,
+            WardrobeSlot::HeadTop,
+            Some("樱花发夹"),
+            &mut ws,
+        )
+        .expect("import png sticker");
+        let imp_face = import_local_sticker_accessory(
+            dir.path(),
+            &webp_path,
+            WardrobeSlot::Face,
+            Some("星星腮红"),
+            &mut ws,
+        )
+        .expect("import webp sticker");
+        let imp_neck = import_local_sticker_accessory(
+            dir.path(),
+            &jpg_path,
+            WardrobeSlot::Neck,
+            None,
+            &mut ws,
+        )
+        .expect("import jpeg sticker");
+
+        assert!(imp_head.accessory_id.len() <= 36);
+        assert_eq!(imp_head.community_mode.as_deref(), Some("sticker_2d"));
+        assert_eq!(imp_neck.name, "Cozy_Tag");
+        // Both "3d" and "2d" dimension entries exist for official KuroCat Drop-In Profile parity,
+        // while `imported_sidecar_accessories` deduplicates them cleanly to 3 UI cards!
+        assert_eq!(ws.imported_accessories.len(), 6);
+        assert_eq!(ws.imported_sidecar_accessories(None).len(), 3);
+        assert_eq!(
+            ws.equipped_slot(WardrobeSlot::HeadTop),
+            Some(imp_head.accessory_id.as_str())
+        );
+        assert_eq!(
+            ws.equipped_slot(WardrobeSlot::Face),
+            Some(imp_face.accessory_id.as_str())
+        );
+        assert_eq!(
+            ws.equipped_slot(WardrobeSlot::Neck),
+            Some(imp_neck.accessory_id.as_str())
+        );
+
+        let reloaded_ws = load_wardrobe_state(dir.path()).expect("reload wardrobe.json");
+        assert_eq!(reloaded_ws, ws);
+
+        let (_, head_sidecar) =
+            load_raw_accessory_sidecar(dir.path(), &imp_head.accessory_id).unwrap();
+        assert_eq!(head_sidecar.mode, "sticker_2d");
+        assert_eq!(head_sidecar.decode_sticker_bytes().unwrap(), png_bytes);
+
+        // Removing `imp_head` removes BOTH 3d & 2d entries for headTop, unequips headTop, and deletes its sidecar
+        let head_sidecar_path =
+            accessory_sidecar_path_in(dir.path(), &imp_head.accessory_id).unwrap();
+        assert!(head_sidecar_path.is_file());
+        assert!(remove_imported_accessory(dir.path(), &imp_head.id, &mut ws).unwrap());
+        assert_eq!(ws.equipped_slot(WardrobeSlot::HeadTop), None);
+        assert_eq!(ws.imported_accessories.len(), 4);
+        assert_eq!(ws.imported_sidecar_accessories(None).len(), 2);
+        assert!(!head_sidecar_path.exists());
+
+        // 4. Official `sticker_2d` & `procedural_3d` sidecar fixtures with `anim` & unknown fields round-trip 100% losslessly!
+        let png_b64 = encode_base64(&png_bytes);
+        let official_sticker_json = format!(
+            r##"{{
+                "slot": "face",
+                "mode": "sticker_2d",
+                "anim": "bob",
+                "defaultColor": "#ff88aa",
+                "futureStickerMeta": {{"author": "Mochi"}},
+                "sticker": {{
+                    "assetId": "ast_stk_42",
+                    "url": "https://kurocat.org/api/v1/assets/ast_stk_42.png",
+                    "dataUrl": "data:image/png;base64,{png_b64}",
+                    "scale": 1.35,
+                    "offsetX": 0.05,
+                    "offsetY": -0.02,
+                    "customHint": true
+                }}
+            }}"##
+        );
+        let expected_sticker_val: serde_json::Value =
+            serde_json::from_str(&official_sticker_json).unwrap();
+        let parsed_sticker: WardrobeAccessorySidecar =
+            serde_json::from_str(&official_sticker_json).unwrap();
+        assert_eq!(parsed_sticker.parsed_anim(), WardrobeSidecarAnim::Bob);
+        assert_eq!(
+            parsed_sticker.sticker.as_ref().unwrap().effective_scale(),
+            1.35
+        );
+        assert_eq!(parsed_sticker.decode_sticker_image().unwrap().width, 24);
+        assert_eq!(
+            serde_json::to_value(&parsed_sticker).unwrap(),
+            expected_sticker_val
+        );
+
+        let official_proc_json = r##"{
+            "slot": "headTop",
+            "mode": "procedural_3d",
+            "anim": "spin",
+            "defaultColor": "#ffe066",
+            "defaultAccent": "#52f7d4",
+            "futureProcRoot": "preserved",
+            "procedural3d": {
+                "outlineColor": "#111218",
+                "primitives": [
+                    {
+                        "shape": "torus",
+                        "pos": [0.0, 0.22, 0.0],
+                        "rot": [1.5708, 0.0, 0.0],
+                        "scale": [0.48, 0.48, 0.48],
+                        "color": "#ffe066",
+                        "emissive": "#fff6c2",
+                        "roughness": 0.25,
+                        "extraPrimField": 99
+                    },
+                    {
+                        "shape": "roundedBox",
+                        "pos": [0.0, 0.34, 0.0],
+                        "scale": [0.14, 0.14, 0.14],
+                        "color": "#52f7d4"
+                    }
+                ]
+            }
+        }"##;
+        let expected_proc_val: serde_json::Value =
+            serde_json::from_str(official_proc_json).unwrap();
+        save_accessory_sidecar(
+            dir.path(),
+            "community:proc-halo-star",
+            &serde_json::from_str(official_proc_json).unwrap(),
+        )
+        .expect("save procedural_3d sidecar");
+
+        let (_, loaded_proc) =
+            load_raw_accessory_sidecar(dir.path(), "community:proc-halo-star").unwrap();
+        assert_eq!(loaded_proc.parsed_anim(), WardrobeSidecarAnim::Spin);
+        assert_eq!(loaded_proc.validate_procedural_3d().unwrap().len(), 2);
+        assert_eq!(
+            loaded_proc.validate_procedural_3d().unwrap()[0].parsed_shape(),
+            WardrobeProceduralShape::Torus
+        );
+        assert_eq!(
+            loaded_proc.validate_procedural_3d().unwrap()[1].parsed_shape(),
+            WardrobeProceduralShape::RoundedBox
+        );
+        assert_eq!(
+            serde_json::to_value(&loaded_proc).unwrap(),
+            expected_proc_val
+        );
+
+        assert_eq!(
+            fs::read_to_string(&minigame_file).unwrap(),
+            "{\"fish\":7}\n"
+        );
     }
 }
