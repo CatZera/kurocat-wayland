@@ -127,7 +127,7 @@ paru -S kurocat-wayland-bin
 paru -S kurocat-wayland
 ```
 
-> `kurocat-wayland` / `kurocat-wayland-bin` 使用独立的 `org.kurocat.wayland.desktop` 与二进制名，与官方 AUR 包 `kurocat-pet-bin` **零文件冲突、可同机并存**并无损共用 `~/.config/kuro-cat-pet/`（请勿同时运行两个客户端读写同一默认存档；如需双开测试可使用 `kurocat-wayland --profile <name>`）。
+> `kurocat-wayland` / `kurocat-wayland-bin` 使用独立的 `org.kurocat.wayland.desktop` 与二进制名，与官方 AUR 包 `kurocat-pet-bin` **零文件冲突、可同机并存**并无损共用 `~/.config/kuro-cat-pet/`（请勿同时运行两个客户端读写同一默认存档；如需双开测试可使用 `KUROCAT_DEV_PROFILE=<name> kurocat-wayland`）。
 
 ### 通用 Linux (`x86_64` GitHub Release 预编译包)
 
@@ -209,7 +209,7 @@ sudo setfacl -m "u:${USER}:r" /dev/input/event*
 
 <br />
 
-- **桌宠内联聊天**：左键点击猫咪桌面的小键盘或名牌（或在右键快捷菜单点击「内联聊天」）即可呼出内联输入框，支持 `fcitx5` Wayland 原生输入（`Enter` 发送、`Esc` 关闭）。
+- **桌宠内联聊天**：左键点击猫咪桌面的小键盘或名牌即可呼出内联输入框，支持 `fcitx5` Wayland 原生输入（`Enter` 发送、`Esc` 关闭）。
 - **面板快捷聊天**：如当前合成器不支持浮层输入法聚焦，可在 `kurocat-wayland --panel --tab visit` 底部直接使用快捷聊天框。
 
 </details>

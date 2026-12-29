@@ -7,7 +7,7 @@ use tiny_skia::{
     Transform,
 };
 
-use crate::renderer::{logical_size_from_physical, sanitize_scale, LogicalRect, RenderSurface};
+use crate::renderer::{sanitize_scale, LogicalRect, RenderSurface};
 use crate::text::{PhysicalClipRect, TextDrawParams, TextEngine};
 
 /// Logical width of the **Pet Context Menu** popup card (`1.0x` scale).
@@ -161,18 +161,11 @@ pub fn render_context_menu(
     if physical_w == 0 || physical_h == 0 {
         return RenderSurface::new(0, 0);
     }
-    let clean_scale = sanitize_scale(scale);
-    let (logical_w, logical_h) = logical_size_from_physical(physical_w, physical_h, clean_scale);
+    let _ = sanitize_scale(scale);
     let Some(mut pixmap) = Pixmap::new(physical_w, physical_h) else {
         return RenderSurface::new(0, 0);
     };
-    draw_context_menu_into(
-        &mut pixmap,
-        text_engine,
-        menu,
-        logical_w as f32,
-        logical_h as f32,
-    );
+    draw_context_menu_into(&mut pixmap, text_engine, menu);
     RenderSurface::from_premultiplied_rgba8(physical_w, physical_h, pixmap.take())
 }
 
@@ -181,8 +174,6 @@ pub(crate) fn draw_context_menu_into(
     pixmap: &mut Pixmap,
     text_engine: &mut TextEngine,
     menu: &ContextMenuState,
-    logical_w: f32,
-    logical_h: f32,
 ) {
     pixmap.fill(Color::TRANSPARENT);
     let surf_w = pixmap.width();
@@ -194,12 +185,9 @@ pub(crate) fn draw_context_menu_into(
     let layout = layout_context_menu(menu);
     let base_w = (layout.logical_width as f32).max(1.0);
     let base_h = (layout.logical_height as f32).max(1.0);
-    let target_lw = if logical_w > 1.0 { logical_w } else { base_w };
-    let target_lh = if logical_h > 1.0 { logical_h } else { base_h };
 
     let sx = (surf_w as f32) / base_w;
     let sy = (surf_h as f32) / base_h;
-    let _ = (target_lw, target_lh);
     let px_scale = (sx + sy) * 0.5;
     let xform = Transform::from_row(sx, 0.0, 0.0, sy, 0.0, 0.0);
 

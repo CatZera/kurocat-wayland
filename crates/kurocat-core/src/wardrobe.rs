@@ -578,6 +578,19 @@ pub struct WardrobeImportedAccessory {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl WardrobeImportedAccessory {
+    /// Returns `true` when this imported entry references a `wardrobe-accessories/<id>.json`
+    /// sidecar (`has_community_spec` or `community_mode` in `"glb_3d" | "sticker_2d" | "procedural_3d"`).
+    #[inline]
+    pub fn is_sidecar(&self) -> bool {
+        self.has_community_spec
+            || matches!(
+                self.community_mode.as_deref(),
+                Some("glb_3d" | "sticker_2d" | "procedural_3d")
+            )
+    }
+}
+
 /// Equipped **Wardrobe Loadout** object (`activeAccessories` in official `wardrobe.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -861,12 +874,7 @@ impl WardrobeState {
     ) -> Vec<&WardrobeImportedAccessory> {
         let mut out: Vec<&WardrobeImportedAccessory> = Vec::new();
         for a in &self.imported_accessories {
-            let is_sidecar = a.has_community_spec
-                || matches!(
-                    a.community_mode.as_deref(),
-                    Some("glb_3d" | "sticker_2d" | "procedural_3d")
-                );
-            if !is_sidecar {
+            if !a.is_sidecar() {
                 continue;
             }
             let Some(parsed_slot) = WardrobeSlot::from_wire_str(&a.slot) else {
@@ -910,11 +918,7 @@ impl WardrobeState {
             self.imported_accessories
                 .iter()
                 .find(|a| {
-                    (a.has_community_spec
-                        || matches!(
-                            a.community_mode.as_deref(),
-                            Some("glb_3d" | "sticker_2d" | "procedural_3d")
-                        ))
+                    a.is_sidecar()
                         && (a.accessory_id == wanted || a.id == wanted)
                         && (WardrobeSlot::from_wire_str(&a.slot) == Some(slot)
                             || WardrobeSlot::from_wire_str(&a.slot).is_none())
@@ -1035,7 +1039,7 @@ impl WardrobeState {
             .imported_accessories
             .iter()
             .filter(|entry| {
-                (entry.id == clean || entry.accessory_id == clean) && entry.has_community_spec
+                (entry.id == clean || entry.accessory_id == clean) && entry.is_sidecar()
             })
             .map(|entry| (entry.slot.clone(), entry.accessory_id.clone()))
             .collect();
@@ -1043,7 +1047,7 @@ impl WardrobeState {
         let mut removed = Vec::new();
         self.imported_accessories.retain(|entry| {
             let direct_match = entry.id == clean || entry.accessory_id == clean;
-            let sibling_match = entry.has_community_spec
+            let sibling_match = entry.is_sidecar()
                 && sibling_keys
                     .iter()
                     .any(|(slot, acc_id)| entry.slot == *slot && entry.accessory_id == *acc_id);
@@ -2673,7 +2677,7 @@ pub fn import_glb_bytes_accessory(
 
     let imported_entry = if let Some(existing) =
         wardrobe_state.imported_accessories.iter_mut().find(|a| {
-            a.has_community_spec
+            a.is_sidecar()
                 && a.dimension.as_deref() != Some("2d")
                 && a.slot == slot_str
                 && a.accessory_id == accessory_id
@@ -2832,7 +2836,7 @@ pub fn import_sticker_bytes_accessory(
         let entry_id = format!("acc-{dim}-{slot_str}-{accessory_id}");
         let entry = if let Some(existing) =
             wardrobe_state.imported_accessories.iter_mut().find(|a| {
-                a.has_community_spec
+                a.is_sidecar()
                     && a.dimension.as_deref().unwrap_or("3d") == dim
                     && a.slot == slot_str
                     && a.accessory_id == accessory_id
@@ -2913,11 +2917,11 @@ pub fn remove_imported_accessory(
     }
 
     for entry in &removed {
-        if entry.has_community_spec {
+        if entry.is_sidecar() {
             let still_referenced = wardrobe_state
                 .imported_accessories
                 .iter()
-                .any(|a| a.has_community_spec && a.accessory_id == entry.accessory_id);
+                .any(|a| a.is_sidecar() && a.accessory_id == entry.accessory_id);
             if !still_referenced {
                 if let Some(path) = accessory_sidecar_path_in(profile_dir, &entry.accessory_id) {
                     match fs::remove_file(&path) {
@@ -3856,5 +3860,57 @@ mod tests {
             fs::read_to_string(&minigame_file).unwrap(),
             "{\"fish\":7}\n"
         );
+    }
+
+    #[test]
+    fn sticker_sidecar_without_has_community_spec_flag_deletes_2d_and_3d_siblings_uniformly() {
+        let dir = tempdir().expect("temp profile dir");
+        let mut ws = WardrobeState::default();
+        let acc_id = "community:stk-upstream-bow";
+
+        for dim in ["3d", "2d"] {
+            let entry = WardrobeImportedAccessory {
+                id: format!("upstream-{dim}-{acc_id}"),
+                source_skin_id: None,
+                dimension: Some(dim.to_string()),
+                slot: "neck".to_string(),
+                accessory_id: acc_id.to_string(),
+                name: "上游贴纸蝴蝶结".to_string(),
+                short_code: None,
+                community_mode: Some("sticker_2d".to_string()),
+                has_community_spec: false,
+                color: None,
+                accent: None,
+                transform: None,
+                has_custom_image: false,
+                image_hash: None,
+                imported_at: 100,
+                extra: serde_json::Map::new(),
+            };
+            assert!(entry.is_sidecar());
+            ws.imported_accessories.push(entry);
+        }
+
+        // Write a dummy sidecar JSON file so on-disk removal is verified too.
+        let sidecar_path = accessory_sidecar_path_in(dir.path(), acc_id).unwrap();
+        fs::create_dir_all(sidecar_path.parent().unwrap()).unwrap();
+        fs::write(&sidecar_path, "{}\n").unwrap();
+
+        assert_eq!(ws.imported_sidecar_accessories(None).len(), 1);
+        assert!(ws.equip_slot(WardrobeSlot::Neck, Some(acc_id.to_string())));
+        assert_eq!(ws.equipped_slot(WardrobeSlot::Neck), Some(acc_id));
+
+        // Deleting by the 3D entry's `id` MUST remove BOTH `"3d"` and `"2d"` sibling entries,
+        // unequip Neck, and unlink the sidecar JSON file even when `has_community_spec == false`.
+        assert!(remove_imported_accessory(
+            dir.path(),
+            "upstream-3d-community:stk-upstream-bow",
+            &mut ws
+        )
+        .expect("remove upstream sticker_2d entry"));
+        assert!(ws.imported_accessories.is_empty());
+        assert!(ws.imported_sidecar_accessories(None).is_empty());
+        assert_eq!(ws.equipped_slot(WardrobeSlot::Neck), None);
+        assert!(!sidecar_path.exists());
     }
 }

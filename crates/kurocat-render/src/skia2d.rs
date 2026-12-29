@@ -27,6 +27,7 @@ pub struct TinySkia2dRenderer {
     sticker_cache: Sticker2dCache,
     hit_tile_logical_px: i32,
     scratch_pixmap: Option<Pixmap>,
+    menu_scratch_pixmap: Option<Pixmap>,
 }
 
 impl Default for TinySkia2dRenderer {
@@ -43,6 +44,7 @@ impl TinySkia2dRenderer {
             sticker_cache: Sticker2dCache::new(),
             hit_tile_logical_px: DEFAULT_HIT_TILE_LOGICAL_PX,
             scratch_pixmap: None,
+            menu_scratch_pixmap: None,
         }
     }
 
@@ -53,6 +55,7 @@ impl TinySkia2dRenderer {
             sticker_cache: Sticker2dCache::new(),
             hit_tile_logical_px: DEFAULT_HIT_TILE_LOGICAL_PX,
             scratch_pixmap: None,
+            menu_scratch_pixmap: None,
         }
     }
 
@@ -329,29 +332,86 @@ impl PetRenderer for TinySkia2dRenderer {
             return Ok(());
         }
 
-        let (lw, lh) = if geometry.logical_width > 0 && geometry.logical_height > 0 {
-            (geometry.logical_width, geometry.logical_height)
-        } else {
-            logical_size_from_physical(pw, ph, geometry.scale)
-        };
-
         let reuse_existing = self
-            .scratch_pixmap
+            .menu_scratch_pixmap
             .as_ref()
             .is_some_and(|p| p.width() == pw && p.height() == ph);
         if !reuse_existing {
-            self.scratch_pixmap = Pixmap::new(pw, ph);
+            self.menu_scratch_pixmap = Pixmap::new(pw, ph);
         }
 
-        let Some(pixmap) = &mut self.scratch_pixmap else {
+        let Some(pixmap) = &mut self.menu_scratch_pixmap else {
             return Ok(());
         };
 
-        draw_context_menu_into(pixmap, &mut self.text_engine, menu, lw as f32, lh as f32);
+        draw_context_menu_into(pixmap, &mut self.text_engine, menu);
 
         let rgba_bytes = pixmap.data();
         presenter.present_shm_argb8888(pw, ph, &mut |dst| {
             copy_rgba_to_argb8888_le(rgba_bytes, dst);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_menu::layout_context_menu;
+    use crate::renderer::PresentSurfaceId;
+    use kurocat_core::{ContextMenuTarget, DaemonSnapshot, PetState};
+
+    struct NoopShmPresenter;
+    impl SurfacePresenter for NoopShmPresenter {
+        fn present_shm_argb8888(
+            &mut self,
+            physical_w: u32,
+            physical_h: u32,
+            fill_argb_le: &mut dyn FnMut(&mut [u8]),
+        ) -> Result<(), PresentError> {
+            let mut buf = vec![0_u8; (physical_w * physical_h * 4) as usize];
+            fill_argb_le(&mut buf);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn present_context_menu_uses_dedicated_menu_scratch_pixmap_without_thrashing_pet_scratch() {
+        let mut renderer = TinySkia2dRenderer::new_headless_empty();
+        let mut presenter = NoopShmPresenter;
+        let scene = RenderScene::main(PetState::new("black"));
+        let snap = DaemonSnapshot::default();
+        let menu = ContextMenuState::new(ContextMenuTarget::Main, &snap);
+        let (mw, mh) = layout_context_menu(&menu).logical_size();
+
+        renderer
+            .present_frame(
+                &scene,
+                PresentGeometry::from_physical(PresentSurfaceId(1), 630, 660, 2.0),
+                &mut presenter,
+            )
+            .expect("present pet frame");
+        let pet_ptr_before = renderer
+            .scratch_pixmap
+            .as_ref()
+            .expect("pet scratch allocated")
+            .data()
+            .as_ptr();
+
+        renderer
+            .present_context_menu(
+                &menu,
+                PresentGeometry::from_physical(PresentSurfaceId(101), mw * 2, mh * 2, 2.0),
+                &mut presenter,
+            )
+            .expect("present context menu popup");
+
+        let pet_scratch = renderer.scratch_pixmap.as_ref().unwrap();
+        let menu_scratch = renderer.menu_scratch_pixmap.as_ref().unwrap();
+        assert_eq!((pet_scratch.width(), pet_scratch.height()), (630, 660));
+        assert_eq!(pet_scratch.data().as_ptr(), pet_ptr_before);
+        assert_eq!(
+            (menu_scratch.width(), menu_scratch.height()),
+            (mw * 2, mh * 2)
+        );
     }
 }

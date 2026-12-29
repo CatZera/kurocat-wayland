@@ -3044,7 +3044,7 @@ fn append_fish_pendulum_tag(
     };
     let back_uv = |x: f32, y: f32| -> [f32; 3] {
         let f = front_uv(x, y);
-        [(1.0 - f[0]).clamp(0.0, 1.0), f[1], 1.0]
+        [f[0], f[1], 1.0]
     };
 
     // Front face (+Z, UV-mapped for engraved inscription texture + diagonal glint)
@@ -3092,7 +3092,7 @@ fn append_fish_pendulum_tag(
         f_tail_c,
     ]);
 
-    // Back face (-Z, mirrored U so `-Z` views also read left-to-right with clean UVs)
+    // Back face (-Z, preserving U = f[0] so the asymmetric fish head/tail silhouette aligns cleanly)
     let b_body_c = push_cat_vertex(
         vertices,
         [body_center[0], body_center[1], -half_t],
@@ -3715,6 +3715,7 @@ mod tests {
 
         for v_idx in plaque.first_vertex..(plaque.first_vertex + plaque.vertex_count) {
             let base = v_idx * CAT_VERTEX_FLOATS;
+            let px = static_mesh.vertices[base];
             let nz = static_mesh.vertices[base + 5];
             let u = static_mesh.vertices[base + 6];
             let v = static_mesh.vertices[base + 7];
@@ -3723,6 +3724,13 @@ mod tests {
                 assert!(
                     (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v),
                     "fish_plaque UV out of [0, 1]: ({u}, {v})"
+                );
+                let plaque_sx = 0.40_f32 / 0.54_f32;
+                let expected_u =
+                    ((px - (-0.270 * plaque_sx)) / (0.545 * plaque_sx)).clamp(0.0, 1.0);
+                assert!(
+                    (u - expected_u).abs() < 1e-4,
+                    "expected front/back fish plaque U={expected_u} for x={px} (nz={nz}), got {u}"
                 );
                 u_min = u_min.min(u);
                 u_max = u_max.max(u);

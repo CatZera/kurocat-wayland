@@ -1241,6 +1241,66 @@ where
     }
 }
 
+/// Intent when adjusting a pet surface's Wayland keyboard focus / interactivity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardFocusIntent {
+    /// Disable keyboard interactivity (`KeyboardInteractivity::None` on `LayerSurface`).
+    Disable,
+    /// Promote a `LayerSurface` parent to `KeyboardInteractivity::OnDemand` for a child `xdg_popup`
+    /// WITHOUT requesting `xdg_activation_v1` (so async activation never races `xdg_popup.grab`).
+    PromoteParentForPopup,
+    /// Enable keyboard interactivity for inline chat (`KeyboardInteractivity::OnDemand` on
+    /// `LayerSurface`, PLUS an `xdg_activation_v1` token request with recent `(seat, serial)` on
+    /// BOTH `LayerSurface` and `XdgToplevel` so KDE Plasma 6 / KWin and GNOME Mutter grant focus).
+    InlineChat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyboardFocusPlan<Seat, Surface> {
+    layer_interactivity: Option<KeyboardInteractivity>,
+    activation_request: Option<ActivationRequestSpec<Seat, Surface>>,
+}
+
+fn plan_surface_keyboard_focus<Seat, Surface, F>(
+    surface_kind: PopupParentKind,
+    intent: KeyboardFocusIntent,
+    app_id: &str,
+    target_surface: Surface,
+    recent_input: &RecentInputSerialTracker<Seat, Surface>,
+    is_live_surface: F,
+) -> KeyboardFocusPlan<Seat, Surface>
+where
+    Seat: Clone,
+    Surface: Clone,
+    F: FnMut(&Surface) -> bool,
+{
+    let layer_interactivity = match (surface_kind, intent) {
+        (PopupParentKind::LayerSurface, KeyboardFocusIntent::Disable) => {
+            Some(KeyboardInteractivity::None)
+        }
+        (
+            PopupParentKind::LayerSurface,
+            KeyboardFocusIntent::PromoteParentForPopup | KeyboardFocusIntent::InlineChat,
+        ) => Some(KeyboardInteractivity::OnDemand),
+        (PopupParentKind::XdgToplevel, _) => None,
+    };
+
+    let activation_request = match intent {
+        KeyboardFocusIntent::InlineChat => Some(build_xdg_activation_request(
+            app_id,
+            target_surface,
+            recent_input,
+            is_live_surface,
+        )),
+        KeyboardFocusIntent::Disable | KeyboardFocusIntent::PromoteParentForPopup => None,
+    };
+
+    KeyboardFocusPlan {
+        layer_interactivity,
+        activation_request,
+    }
+}
+
 struct ShellState {
     conn: Connection,
     qh: QueueHandle<Self>,
@@ -1374,7 +1434,7 @@ impl ShellState {
 
     fn restore_parent_keyboard_after_popup(&mut self, parent_id: SurfaceId) {
         if !self.inline_chat.is_active_on(parent_id) {
-            self.set_surface_keyboard_interactivity(parent_id, false);
+            self.set_surface_keyboard_interactivity(parent_id, KeyboardFocusIntent::Disable);
             if let Some(mapped) = self.entry(parent_id).and_then(|e| e.mapped.as_ref()) {
                 if matches!(mapped.role, SurfaceRole::Layer(_)) && mapped.tracking.configured {
                     mapped.wl_surface().commit();
@@ -1454,11 +1514,25 @@ impl ShellState {
             return;
         };
 
+        let popup_size = layout_context_menu(&menu).logical_size();
+        let Some(positioner) = self.xdg_shell.as_ref().and_then(|xdg_shell| {
+            let wm_base_ver = xdg_shell.xdg_wm_base().version();
+            let spec = compute_popup_positioner_spec(x, y, parent_size, popup_size, wm_base_ver);
+            let positioner = XdgPositioner::new(xdg_shell).ok()?;
+            apply_popup_positioner_spec(&positioner, &spec);
+            Some(positioner)
+        }) else {
+            return;
+        };
+
         // Promote parent keyboard interactivity ONLY for LayerSurface so child xdg_popup receives
-        // arrow/Enter/Esc keys; on XdgToplevel (GracefulFallback), xdg_popup.grab already grants
-        // focus and requesting xdg_activation on the parent toplevel could cancel the popup grab.
+        // arrow/Enter/Esc keys without requesting xdg_activation_v1; on XdgToplevel (GracefulFallback),
+        // xdg_popup.grab already grants focus and xdg_activation could cancel the popup grab.
         if should_promote_parent_keyboard_for_popup(parent_kind) {
-            self.set_surface_keyboard_interactivity(parent_id, true);
+            self.set_surface_keyboard_interactivity(
+                parent_id,
+                KeyboardFocusIntent::PromoteParentForPopup,
+            );
             if let Some(mapped) = self.entry(parent_id).and_then(|e| e.mapped.as_ref()) {
                 if matches!(mapped.role, SurfaceRole::Layer(_)) && mapped.tracking.configured {
                     mapped.wl_surface().commit();
@@ -1466,12 +1540,12 @@ impl ShellState {
             }
         }
 
-        let popup_size = layout_context_menu(&menu).logical_size();
         let generation = self.popup_controller.allocate_generation();
         let present_id = PresentSurfaceId(self.next_present_surface_id);
         self.next_present_surface_id = self.next_present_surface_id.saturating_add(1);
 
         let wl_surface = self.compositor.create_surface(&self.qh);
+        let raw_wl_surface = wl_surface.clone();
         let viewport = self
             .viewporter
             .as_ref()
@@ -1489,11 +1563,6 @@ impl ShellState {
 
         let attached = (|| -> Option<(Popup, PopupParentKind)> {
             let xdg_shell = self.xdg_shell.as_ref()?;
-            let wm_base_ver = xdg_shell.xdg_wm_base().version();
-            let spec = compute_popup_positioner_spec(x, y, parent_size, popup_size, wm_base_ver);
-            let positioner = XdgPositioner::new(xdg_shell).ok()?;
-            apply_popup_positioner_spec(&positioner, &spec);
-
             let parent_entry = match parent_id {
                 SurfaceId::Main => Some(&self.main),
                 SurfaceId::VisitGuest => self.guest.as_ref(),
@@ -1528,6 +1597,9 @@ impl ShellState {
             }
             if let Some(vp) = viewport {
                 vp.destroy();
+            }
+            if wayland_client::Proxy::is_alive(&raw_wl_surface) {
+                raw_wl_surface.destroy();
             }
             self.restore_parent_keyboard_after_popup(parent_id);
             return;
@@ -1588,13 +1660,18 @@ impl ShellState {
             wait_for_configure: true,
         } = plan
         {
+            let mut repositioned = false;
             if let (Some(xdg_shell), Some(slot)) =
                 (self.xdg_shell.as_ref(), self.popup_controller.active())
             {
                 if let Ok(positioner) = XdgPositioner::new(xdg_shell) {
                     apply_popup_positioner_spec(&positioner, &spec);
                     slot.handle.popup.reposition(&positioner, token);
+                    repositioned = true;
                 }
+            }
+            if !repositioned {
+                self.popup_controller.cancel_pending_reposition();
             }
         }
     }
@@ -1977,10 +2054,19 @@ impl ShellState {
             }
         }
         self.output_affinity.replace_outputs(tracked);
+        let mut foreign_changed = false;
+        if let Some(destroyed) = excluding_destroyed {
+            if self.foreign_toplevel.remove_output(&destroyed.id()) {
+                foreign_changed = true;
+            }
+        }
         if self
             .foreign_toplevel
             .sync_output_names(foreign_output_names)
         {
+            foreign_changed = true;
+        }
+        if foreign_changed {
             self.emit_foreign_toplevel_if_changed();
         }
 
@@ -2224,35 +2310,40 @@ impl ShellState {
         }
     }
 
-    fn set_surface_keyboard_interactivity(&mut self, id: SurfaceId, active: bool) {
+    fn set_surface_keyboard_interactivity(&mut self, id: SurfaceId, intent: KeyboardFocusIntent) {
         let Some(entry) = self.entry(id) else {
             return;
         };
         let Some(mapped) = &entry.mapped else {
             return;
         };
-        match &mapped.role {
-            SurfaceRole::Layer(ls) => {
-                ls.set_keyboard_interactivity(if active {
-                    KeyboardInteractivity::OnDemand
-                } else {
-                    KeyboardInteractivity::None
-                });
+        let surface_kind = match &mapped.role {
+            SurfaceRole::Layer(_) => PopupParentKind::LayerSurface,
+            SurfaceRole::Toplevel(_) => PopupParentKind::XdgToplevel,
+        };
+        let target_wl_surface = mapped.wl_surface().clone();
+        let plan = plan_surface_keyboard_focus(
+            surface_kind,
+            intent,
+            id.app_id(),
+            target_wl_surface,
+            &self.recent_input_serial,
+            |surf| self.is_live_client_wl_surface(surf),
+        );
+
+        if let (SurfaceRole::Layer(ls), Some(interactivity)) =
+            (&mapped.role, plan.layer_interactivity)
+        {
+            ls.set_keyboard_interactivity(interactivity);
+            if intent == KeyboardFocusIntent::InlineChat
+                && mapped.tracking.configured
+                && mapped.tracking.has_presented_buffer
+            {
+                mapped.wl_surface().commit();
             }
-            SurfaceRole::Toplevel(win) => {
-                if active {
-                    let target_wl_surface = win.wl_surface().clone();
-                    let req = build_xdg_activation_request(
-                        id.app_id(),
-                        target_wl_surface,
-                        &self.recent_input_serial,
-                        |surf| self.is_live_client_wl_surface(surf),
-                    );
-                    if let Some(activation) = &self.xdg_activation {
-                        activation.request_token_with_data(&self.qh, req);
-                    }
-                }
-            }
+        }
+        if let (Some(activation), Some(req)) = (&self.xdg_activation, plan.activation_request) {
+            activation.request_token_with_data(&self.qh, req);
         }
     }
 
@@ -2273,20 +2364,20 @@ impl ShellState {
                 return;
             }
             if let Some(prev_surface) = self.inline_chat.open(surface) {
-                self.set_surface_keyboard_interactivity(prev_surface, false);
+                self.set_surface_keyboard_interactivity(prev_surface, KeyboardFocusIntent::Disable);
                 self.refresh_surface_inline_chat_scene(prev_surface);
                 self.events.push_back(WaylandEvent::InlineChatClosed {
                     surface: prev_surface,
                 });
             }
 
-            self.set_surface_keyboard_interactivity(surface, true);
+            self.set_surface_keyboard_interactivity(surface, KeyboardFocusIntent::InlineChat);
             self.refresh_surface_inline_chat_scene(surface);
             self.sync_text_input_for_surface(surface, ChangeCause::Other);
         } else if self.inline_chat.is_active_on(surface) {
             self.inline_chat.close();
             self.text_input.disable();
-            self.set_surface_keyboard_interactivity(surface, false);
+            self.set_surface_keyboard_interactivity(surface, KeyboardFocusIntent::Disable);
             self.refresh_surface_inline_chat_scene(surface);
             if emit_close_event {
                 self.events
@@ -2893,7 +2984,7 @@ impl ShellState {
             }
             InlineChatAction::Submitted { surface, text } => {
                 self.text_input.disable();
-                self.set_surface_keyboard_interactivity(surface, false);
+                self.set_surface_keyboard_interactivity(surface, KeyboardFocusIntent::Disable);
                 self.refresh_surface_inline_chat_scene(surface);
                 self.events
                     .push_back(WaylandEvent::InlineChatSubmitted { surface, text });
@@ -2902,7 +2993,7 @@ impl ShellState {
             }
             InlineChatAction::Closed { surface } => {
                 self.text_input.disable();
-                self.set_surface_keyboard_interactivity(surface, false);
+                self.set_surface_keyboard_interactivity(surface, KeyboardFocusIntent::Disable);
                 self.refresh_surface_inline_chat_scene(surface);
                 self.events
                     .push_back(WaylandEvent::InlineChatClosed { surface });
@@ -3120,8 +3211,10 @@ impl ActivationHandler for ShellState {
 
     fn new_token(&mut self, token: String, data: &Self::RequestData) {
         if let Some(activation) = &self.xdg_activation {
-            if self.surface_id_for_wl(&data.target_surface).is_some() {
-                activation.activate::<Self>(&data.target_surface, token);
+            if let Some(surface_id) = self.surface_id_for_wl(&data.target_surface) {
+                if self.inline_chat.is_active_on(surface_id) && !self.popup_controller.is_open() {
+                    activation.activate::<Self>(&data.target_surface, token);
+                }
             }
         }
     }
@@ -3539,6 +3632,17 @@ impl PointerHandler for ShellState {
                             self.finish_or_cancel_active_drag(surface_id);
                         } else {
                             self.active_drag = None;
+                            // Restore tight click-through hit-mask immediately if pre-threshold
+                            // drag-leave grace had temporarily expanded the surface input region.
+                            if self.sync_surface_input_region(surface_id) {
+                                if let Some(mapped) =
+                                    self.entry(surface_id).and_then(|e| e.mapped.as_ref())
+                                {
+                                    if mapped.tracking.configured {
+                                        mapped.wl_surface().commit();
+                                    }
+                                }
+                            }
                             // < 6px tap: prioritize clicked cat in Free / CoType stack and queue hit-test.
                             let want_main_top = surface_id == SurfaceId::Main;
                             if self.guest.is_some()
@@ -5777,5 +5881,147 @@ mod tests {
         assert!(tracker.latest().is_some());
         tracker.clear_for_seat(&7);
         assert!(tracker.latest().is_none());
+    }
+
+    #[test]
+    fn inline_chat_requests_xdg_activation_for_both_layer_and_toplevel_while_popup_never_activates_parent(
+    ) {
+        let mut tracker = RecentInputSerialTracker::<u32, &'static str>::new();
+        tracker.record(3, 884, Some("main_wl_surface"));
+
+        // 1. Inline chat on LayerSurface (KDE Plasma 6 / KWin & wlr-layer-shell):
+        //    sets KeyboardInteractivity::OnDemand AND requests xdg_activation_v1 with (seat, serial)!
+        let layer_chat = plan_surface_keyboard_focus(
+            PopupParentKind::LayerSurface,
+            KeyboardFocusIntent::InlineChat,
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| *s == "main_wl_surface",
+        );
+        assert_eq!(
+            layer_chat.layer_interactivity,
+            Some(KeyboardInteractivity::OnDemand)
+        );
+        assert_eq!(
+            layer_chat.activation_request,
+            Some(ActivationRequestSpec {
+                app_id: Some("org.kurocat.wayland".to_string()),
+                seat_and_serial: Some((3, 884)),
+                requesting_surface: Some("main_wl_surface"),
+                target_surface: "main_wl_surface",
+            })
+        );
+
+        // 2. Inline chat on XdgToplevel (GNOME Mutter GracefulFallback):
+        //    requests xdg_activation_v1 with (seat, serial) without layer interactivity.
+        let toplevel_chat = plan_surface_keyboard_focus(
+            PopupParentKind::XdgToplevel,
+            KeyboardFocusIntent::InlineChat,
+            SurfaceId::VisitGuest.app_id(),
+            "guest_wl_surface",
+            &tracker,
+            |s| matches!(*s, "main_wl_surface" | "guest_wl_surface"),
+        );
+        assert_eq!(toplevel_chat.layer_interactivity, None);
+        assert_eq!(
+            toplevel_chat.activation_request,
+            Some(ActivationRequestSpec {
+                app_id: Some("org.kurocat.wayland.guest".to_string()),
+                seat_and_serial: Some((3, 884)),
+                requesting_surface: Some("main_wl_surface"),
+                target_surface: "guest_wl_surface",
+            })
+        );
+
+        // 3. Opening a context menu popup promotes LayerSurface parent to OnDemand WITHOUT
+        //    requesting xdg_activation_v1 (so async activation NEVER races xdg_popup.grab),
+        //    and does neither on XdgToplevel!
+        let layer_popup = plan_surface_keyboard_focus(
+            PopupParentKind::LayerSurface,
+            KeyboardFocusIntent::PromoteParentForPopup,
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| *s == "main_wl_surface",
+        );
+        assert_eq!(
+            layer_popup.layer_interactivity,
+            Some(KeyboardInteractivity::OnDemand)
+        );
+        assert_eq!(layer_popup.activation_request, None);
+
+        let toplevel_popup = plan_surface_keyboard_focus(
+            PopupParentKind::XdgToplevel,
+            KeyboardFocusIntent::PromoteParentForPopup,
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| *s == "main_wl_surface",
+        );
+        assert_eq!(toplevel_popup.layer_interactivity, None);
+        assert_eq!(toplevel_popup.activation_request, None);
+
+        // 4. Disabling restores LayerSurface to KeyboardInteractivity::None with no activation.
+        let layer_disable = plan_surface_keyboard_focus(
+            PopupParentKind::LayerSurface,
+            KeyboardFocusIntent::Disable,
+            SurfaceId::Main.app_id(),
+            "main_wl_surface",
+            &tracker,
+            |s| *s == "main_wl_surface",
+        );
+        assert_eq!(
+            layer_disable.layer_interactivity,
+            Some(KeyboardInteractivity::None)
+        );
+        assert_eq!(layer_disable.activation_request, None);
+    }
+
+    #[test]
+    fn pre_threshold_drag_leave_grace_tap_release_restores_click_through_hit_mask_region() {
+        let hit_mask = vec![LogicalRect::new(60, 80, 180, 170)];
+        let mut session = LayerDragSession::new((1200, 650), (120.0, 140.0));
+        assert!(!session.crossed_threshold());
+        assert!(!session.is_pending_leave());
+
+        // 1. Before leave, surface input region equals the tight analytic hit-mask
+        let initial_region = effective_input_region(&hit_mask, 315, 330, false, false, false);
+        assert_eq!(initial_region, hit_mask);
+
+        // 2. Momentary pointer leave before crossing 6px threshold enters HoldInGrace,
+        //    causing `is_dragging` (`crossed_threshold() || is_pending_leave()`) to expand
+        //    the surface input region to full `315x330` bounds.
+        assert!(matches!(
+            session.on_pointer_leave(
+                Instant::now(),
+                OverlayMode::OverlaySurface,
+                GrabCoordinateMode::LiveSurfaceOrigin,
+                DRAG_LEAVE_GRACE_DURATION,
+            ),
+            DragLeaveDecision::HoldInGrace { .. }
+        ));
+        assert!(session.is_pending_leave());
+        let grace_dragging = session.crossed_threshold() || session.is_pending_leave();
+        let expanded_region =
+            effective_input_region(&hit_mask, 315, 330, grace_dragging, false, false);
+        assert_eq!(expanded_region, vec![LogicalRect::new(0, 0, 315, 330)]);
+
+        // 3. Re-enter with < 6px motion + BTN_LEFT release clears `active_drag` (`is_dragging = false`),
+        //    and `sync_surface_input_region` detects `expanded_region != restored_region` and restores `hit_mask`!
+        session.on_pointer_reenter();
+        let mut coord_mode = GrabCoordinateMode::LiveSurfaceOrigin;
+        let step = session.on_motion(
+            (122.0, 141.0),
+            (315.0, 330.0),
+            (1920.0, 1080.0),
+            &mut coord_mode,
+        );
+        assert!(!step.just_started_drag);
+        assert!(!session.crossed_threshold());
+
+        let restored_region = effective_input_region(&hit_mask, 315, 330, false, false, false);
+        assert_ne!(expanded_region, restored_region);
+        assert_eq!(restored_region, hit_mask);
     }
 }

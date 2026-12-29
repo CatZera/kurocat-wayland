@@ -599,10 +599,13 @@ impl DaemonCore {
             self.active_render_mode = active_mode;
             self.render_fallback_notice = fallback_notice;
             let mut effects = Vec::new();
-            if mode_changed && self.visit.phase == VisitSessionPhase::Visiting {
-                effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
-                    appearance: self.local_visit_appearance(),
-                }));
+            if mode_changed {
+                self.sync_open_context_menu(&mut effects);
+                if self.visit.phase == VisitSessionPhase::Visiting {
+                    effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                        appearance: self.local_visit_appearance(),
+                    }));
+                }
             }
             effects.push(DaemonEffect::BroadcastSnapshot);
             effects
@@ -1184,6 +1187,11 @@ impl DaemonCore {
 
     fn sync_open_context_menu(&mut self, effects: &mut Vec<DaemonEffect>) {
         if self.active_context_menu.is_none() {
+            return;
+        }
+        if self.settings.click_through_locked || !self.effective_visible() {
+            self.active_context_menu = None;
+            effects.push(DaemonEffect::shell(ShellCommand::CloseContextMenu));
             return;
         }
         let snap = self.snapshot();
@@ -1927,7 +1935,7 @@ impl DaemonCore {
 
     /// Process a [`TrayAction`] dispatched by the D-Bus StatusNotifierItem tray.
     pub fn on_tray_action(&mut self, action: TrayAction) -> Vec<DaemonEffect> {
-        match action {
+        let mut effects = match action {
             TrayAction::OpenPanel => vec![DaemonEffect::open_panel()],
             TrayAction::TogglePetVisible => self.on_panel_command(PanelCommand::SetPetVisible {
                 visible: !self.pet_visible,
@@ -1974,7 +1982,9 @@ impl DaemonCore {
             }
             TrayAction::ResetPosition => self.reset_position(),
             TrayAction::Quit => vec![DaemonEffect::Shutdown],
-        }
+        };
+        self.sync_open_context_menu(&mut effects);
+        effects
     }
 
     /// Process a raw [`PanelToDaemon`] IPC message from `PanelIpcServer`.
@@ -3009,6 +3019,7 @@ impl DaemonCore {
             }
         }
 
+        self.sync_open_context_menu(&mut effects);
         effects
     }
 
@@ -3297,6 +3308,7 @@ impl DaemonCore {
                         }));
                     }
                 }
+                self.sync_open_context_menu(&mut effects);
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             VisitEvent::RemoteBubble { text, .. } => {
@@ -3562,6 +3574,7 @@ impl DaemonCore {
             | VisitEvent::OtherRelay { .. } => {}
         }
 
+        self.sync_open_context_menu(&mut effects);
         effects
     }
 }
@@ -3794,21 +3807,97 @@ impl<R: PetRenderer> DaemonShellDriver<R> for WaylandShell {
     }
 }
 
+trait RuntimePetRenderer: PetRenderer {
+    fn active_mode(&self) -> RenderMode;
+    fn fallback_notice(&self) -> Option<&str>;
+    fn set_desired_mode(&mut self, mode: RenderMode) -> bool;
+}
+
+impl RuntimePetRenderer for HybridPetRenderer {
+    #[inline]
+    fn active_mode(&self) -> RenderMode {
+        HybridPetRenderer::active_mode(self)
+    }
+
+    #[inline]
+    fn fallback_notice(&self) -> Option<&str> {
+        HybridPetRenderer::fallback_notice(self)
+    }
+
+    #[inline]
+    fn set_desired_mode(&mut self, mode: RenderMode) -> bool {
+        HybridPetRenderer::set_desired_mode(self, mode)
+    }
+}
+
 /// Release all live mapped surfaces on the old backend strictly BEFORE switching
-/// [`HybridPetRenderer`] to `mode`, then sync active/fallback renderer status back into `core`.
-fn apply_render_mode_switch<S: DaemonShellDriver<HybridPetRenderer>>(
+/// `renderer` to `mode`, then sync active/fallback renderer status back into `core`
+/// and return any resulting follow-up [`DaemonEffect`]s (e.g. corrective `v_skin` + snapshot).
+fn apply_render_mode_switch<S, R>(
     shell: &mut S,
-    renderer: &mut HybridPetRenderer,
+    renderer: &mut R,
     core: &mut DaemonCore,
     mode: RenderMode,
-) -> bool {
+) -> Vec<DaemonEffect>
+where
+    S: DaemonShellDriver<R>,
+    R: RuntimePetRenderer,
+{
     shell.release_all_surfaces(renderer);
     renderer.set_desired_mode(mode);
-    let sync_fx = core.sync_renderer_state(
+    core.sync_renderer_state(
         renderer.active_mode(),
         renderer.fallback_notice().map(ToString::to_string),
-    );
-    !sync_fx.is_empty()
+    )
+}
+
+/// Resolve any [`DaemonEffect::SetRenderMode`] switches in `effects` against `(shell, renderer, core)`
+/// strictly before dispatching outbound [`VisitCommand::SendSkin`] effects, refreshing and
+/// deduplicating any `SendSkin` in the batch to the true post-switch `core.local_visit_appearance()`
+/// so an immediate 3D -> 2D fallback never transmits a stale `renderMode: "3d"` packet.
+fn resolve_effects_with_render_mode_switches<S, R>(
+    effects: Vec<DaemonEffect>,
+    core: &mut DaemonCore,
+    shell: &mut S,
+    renderer: &mut R,
+) -> Vec<DaemonEffect>
+where
+    S: DaemonShellDriver<R>,
+    R: RuntimePetRenderer,
+{
+    if !effects
+        .iter()
+        .any(|fx| matches!(fx, DaemonEffect::SetRenderMode(_)))
+    {
+        return effects;
+    }
+
+    let mut pending_effects = Vec::with_capacity(effects.len() + 2);
+    for fx in effects {
+        if let DaemonEffect::SetRenderMode(mode) = fx {
+            pending_effects.extend(apply_render_mode_switch(shell, renderer, core, mode));
+        } else {
+            pending_effects.push(fx);
+        }
+    }
+
+    let latest_appearance = core.local_visit_appearance();
+    let mut emitted_send_skin = false;
+    let mut resolved = Vec::with_capacity(pending_effects.len());
+    for fx in pending_effects {
+        match fx {
+            DaemonEffect::Visit(cmd) if matches!(cmd.as_ref(), VisitCommand::SendSkin { .. }) => {
+                if !emitted_send_skin {
+                    emitted_send_skin = true;
+                    resolved.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                        appearance: latest_appearance.clone(),
+                    }));
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
 }
 
 fn run_shell_loop_with_teardown<S, R, StepFn>(
@@ -4048,6 +4137,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                             tray: &mut TrayController,
                             panel_mgr: &mut PanelProcessManager,
                             shutdown_requested: &AtomicBool| {
+        let effects = resolve_effects_with_render_mode_switches(effects, core, shell, renderer);
         let mut need_save = false;
         let mut need_save_wardrobe = false;
         let mut need_broadcast = false;
@@ -4079,10 +4169,8 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 DaemonEffect::SetExpressionHotkeys(enabled) => {
                     evdev_handle.set_expression_hotkeys_enabled(enabled);
                 }
-                DaemonEffect::SetRenderMode(mode) => {
-                    if apply_render_mode_switch(shell, renderer, core, mode) {
-                        need_broadcast = true;
-                    }
+                DaemonEffect::SetRenderMode(_) => {
+                    unreachable!("SetRenderMode effects are pre-resolved by resolve_effects_with_render_mode_switches");
                 }
                 DaemonEffect::SaveSettings => {
                     need_save = true;
@@ -6377,7 +6465,7 @@ mod tests {
         let mut renderer = HybridPetRenderer::new(RenderMode::TwoD);
 
         // 2. apply_render_mode_switch releases all surfaces while renderer is STILL in TwoD, THEN flips to ThreeD
-        let switched_broadcast =
+        let switched_fx =
             apply_render_mode_switch(&mut shell, &mut renderer, &mut core, RenderMode::ThreeD);
         assert_eq!(
             shell.observed_release_modes,
@@ -6420,7 +6508,8 @@ mod tests {
             renderer.fallback_notice().map(ToString::to_string),
         );
         assert!(
-            switched_broadcast || sync_fx == vec![DaemonEffect::BroadcastSnapshot],
+            switched_fx.contains(&DaemonEffect::BroadcastSnapshot)
+                || sync_fx == vec![DaemonEffect::BroadcastSnapshot],
             "fallback notice must trigger BroadcastSnapshot on either immediate or lazy 2D fallback"
         );
         let snap = core.snapshot();
@@ -7902,5 +7991,334 @@ mod tests {
         save_settings_in(dir.path(), &core.settings).expect("save settings");
         let reloaded = load_settings_or_default_in(dir.path());
         assert_eq!(reloaded.niri_hide_app_ids(), vec!["mpv", "OBS"]);
+    }
+
+    #[test]
+    fn set_render_mode_3d_with_immediate_2d_fallback_during_active_visit_emits_2d_v_skin_never_stale_3d(
+    ) {
+        use kurocat_render::{
+            PresentError, PresentGeometry, PresentSurfaceId, RenderScene, RenderSurface,
+            RenderedFrame, SurfacePresenter,
+        };
+        use kurocat_visit::VisitRenderDim;
+
+        struct ImmediateFallbackRenderer {
+            desired: RenderMode,
+            active: RenderMode,
+            notice: Option<String>,
+        }
+
+        impl ImmediateFallbackRenderer {
+            fn new() -> Self {
+                Self {
+                    desired: RenderMode::TwoD,
+                    active: RenderMode::TwoD,
+                    notice: None,
+                }
+            }
+        }
+
+        impl PetRenderer for ImmediateFallbackRenderer {
+            fn render_frame(
+                &mut self,
+                _scene: &RenderScene,
+                physical_w: u32,
+                physical_h: u32,
+                scale: f32,
+            ) -> RenderedFrame {
+                RenderedFrame {
+                    surface: RenderSurface::new(physical_w, physical_h),
+                    logical_width: physical_w as i32,
+                    logical_height: physical_h as i32,
+                    scale,
+                    hit_mask: Vec::new(),
+                }
+            }
+
+            fn present_frame(
+                &mut self,
+                _scene: &RenderScene,
+                _geometry: PresentGeometry,
+                _presenter: &mut dyn SurfacePresenter,
+            ) -> Result<(), PresentError> {
+                Ok(())
+            }
+        }
+
+        impl RuntimePetRenderer for ImmediateFallbackRenderer {
+            fn active_mode(&self) -> RenderMode {
+                self.active
+            }
+
+            fn fallback_notice(&self) -> Option<&str> {
+                self.notice.as_deref()
+            }
+
+            fn set_desired_mode(&mut self, mode: RenderMode) -> bool {
+                self.desired = mode;
+                if mode == RenderMode::ThreeD {
+                    self.active = RenderMode::TwoD;
+                    self.notice = Some("immediate 3D->2D fallback".to_string());
+                } else {
+                    self.active = RenderMode::TwoD;
+                    self.notice = None;
+                }
+                true
+            }
+        }
+
+        struct NoopDriver;
+        impl<R: PetRenderer> DaemonShellDriver<R> for NoopDriver {
+            fn should_exit(&self) -> bool {
+                true
+            }
+
+            fn step(
+                &mut self,
+                _renderer: &mut R,
+                _timeout: Option<Duration>,
+            ) -> Result<Vec<WaylandEvent>, WaylandError> {
+                Ok(Vec::new())
+            }
+
+            fn release_all_surfaces(&mut self, renderer: &mut R) {
+                renderer.release_surface(PresentSurfaceId(1));
+            }
+
+            fn shutdown(&mut self, renderer: &mut R) {
+                self.release_all_surfaces(renderer);
+            }
+        }
+
+        let mut core = DaemonCore::new(
+            ProfileSettings::default(),
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::Active {
+                keyboards: 1,
+                pointers: 1,
+            },
+        );
+        let room = VisitRoomInfo {
+            room_id: "room-fallback-skin".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-8P2Q9W4".to_string(),
+                nick: "团子".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+        assert_eq!(core.visit.phase, VisitSessionPhase::Visiting);
+
+        let mut shell = NoopDriver;
+        let mut renderer = ImmediateFallbackRenderer::new();
+
+        // 1. SetRenderMode(ThreeD) while Visiting when renderer immediately falls back to TwoD:
+        //    resolved outbound effects MUST contain only renderMode == "2d" (never stale "3d")!
+        let raw_fx = core.on_panel_command(PanelCommand::SetRenderMode {
+            mode: RenderMode::ThreeD,
+        });
+        let resolved_fx =
+            resolve_effects_with_render_mode_switches(raw_fx, &mut core, &mut shell, &mut renderer);
+
+        let sent_skins: Vec<_> = resolved_fx
+            .iter()
+            .filter_map(|fx| match fx {
+                DaemonEffect::Visit(cmd) => match cmd.as_ref() {
+                    VisitCommand::SendSkin { appearance } => Some(appearance.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent_skins.len(),
+            1,
+            "expected exactly 1 deduplicated SendSkin"
+        );
+        assert_eq!(sent_skins[0].render_mode, Some(VisitRenderDim::TwoD));
+        assert_eq!(core.active_render_mode, RenderMode::TwoD);
+        assert_eq!(
+            core.snapshot().render_fallback_notice.as_deref(),
+            Some("immediate 3D->2D fallback")
+        );
+
+        // 2. UpdateSettings changing breed + renderMode: "3d" under immediate fallback also emits
+        //    updated breed with renderMode: "2d" (never stale "3d")!
+        let mut updated_settings = core.settings.clone();
+        updated_settings.set_render_mode_enum(RenderMode::TwoD);
+        let _ = resolve_effects_with_render_mode_switches(
+            core.on_panel_command(PanelCommand::UpdateSettings {
+                settings: Box::new(updated_settings.clone()),
+            }),
+            &mut core,
+            &mut shell,
+            &mut renderer,
+        );
+        updated_settings.cat_breed = "calico".to_string();
+        updated_settings.set_render_mode_enum(RenderMode::ThreeD);
+        let resolved_update_fx = resolve_effects_with_render_mode_switches(
+            core.on_panel_command(PanelCommand::UpdateSettings {
+                settings: Box::new(updated_settings),
+            }),
+            &mut core,
+            &mut shell,
+            &mut renderer,
+        );
+        let update_skins: Vec<_> = resolved_update_fx
+            .iter()
+            .filter_map(|fx| match fx {
+                DaemonEffect::Visit(cmd) => match cmd.as_ref() {
+                    VisitCommand::SendSkin { appearance } => Some(appearance.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(update_skins.len(), 1);
+        assert_eq!(update_skins[0].skin.id, "calico");
+        assert_eq!(update_skins[0].render_mode, Some(VisitRenderDim::TwoD));
+    }
+
+    #[test]
+    fn open_context_menu_live_syncs_on_remote_prop_tray_actions_and_panel_commands() {
+        use kurocat_core::ContextMenuSection;
+        use kurocat_visit::VisitWireProp;
+
+        let mut core = DaemonCore::new(
+            ProfileSettings::default(),
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::Active {
+                keyboards: 1,
+                pointers: 1,
+            },
+        );
+        let room = VisitRoomInfo {
+            room_id: "room-live-menu".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-5N8Q2M4".to_string(),
+                nick: "麻薯".to_string(),
+                breed: "ragdoll".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "any".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let _ = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: None,
+        });
+
+        let extract_updated_menu = |effects: &[DaemonEffect]| -> Option<ContextMenuState> {
+            effects.iter().find_map(|fx| match fx {
+                DaemonEffect::Shell(cmd) => match cmd.as_ref() {
+                    ShellCommand::UpdateContextMenu { menu } => Some((**menu).clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+
+        // 1. Open Main context menu (expand Breed) -> TrayAction & PanelCommand immediately push UpdateContextMenu
+        let _ = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
+            surface: SurfaceId::Main,
+            x: 100.0,
+            y: 120.0,
+            serial: 77,
+        });
+        {
+            let snap = core.snapshot();
+            let (_, menu) = core.active_context_menu.as_mut().unwrap();
+            menu.toggle_section(ContextMenuSection::Breed, &snap);
+        }
+
+        let tray_fx = core.on_tray_action(TrayAction::SetBreed("calico"));
+        let updated_main =
+            extract_updated_menu(&tray_fx).expect("TrayAction::SetBreed must sync open Main menu");
+        assert!(updated_main.entries().iter().any(|e| {
+            e.as_item().is_some_and(|item| {
+                item.action == ContextMenuAction::SetBreed("calico".to_string())
+                    && item.checked == Some(true)
+            })
+        }));
+
+        let mute_fx = core.on_tray_action(TrayAction::ToggleMuted);
+        let muted_main = extract_updated_menu(&mute_fx)
+            .expect("TrayAction::ToggleMuted must sync open Main menu");
+        assert!(muted_main.entries().iter().any(|e| {
+            e.as_item().is_some_and(|item| {
+                matches!(item.action, ContextMenuAction::SetSoundMuted(false))
+                    && item.checked == Some(true)
+            })
+        }));
+
+        let mode_fx = core.on_panel_command(PanelCommand::SetRenderMode {
+            mode: RenderMode::ThreeD,
+        });
+        let mode_main = extract_updated_menu(&mode_fx)
+            .expect("PanelCommand::SetRenderMode must sync open Main menu");
+        assert!(mode_main.entries().iter().any(|e| e
+            .as_item()
+            .is_some_and(|item| item.badge.as_deref() == Some("3D"))));
+
+        // 2. Open Guest context menu (expand CompanionProp) -> VisitEvent::RemoteProp & PanelCommand::VisitSetDockMode sync immediately
+        let _ = core.on_wayland_event(WaylandEvent::ContextMenuRequested {
+            surface: SurfaceId::VisitGuest,
+            x: 90.0,
+            y: 110.0,
+            serial: 88,
+        });
+        {
+            let snap = core.snapshot();
+            let (_, menu) = core.active_context_menu.as_mut().unwrap();
+            menu.toggle_section(ContextMenuSection::CompanionProp, &snap);
+        }
+
+        let remote_prop_fx = core.on_visit_event(VisitEvent::RemoteProp {
+            prop: VisitWireProp::Cafe,
+            detach: false,
+        });
+        let updated_guest = extract_updated_menu(&remote_prop_fx)
+            .expect("VisitEvent::RemoteProp must sync open Guest menu");
+        assert!(updated_guest.entries().iter().any(|e| {
+            e.as_item().is_some_and(|item| {
+                item.action == ContextMenuAction::SetCompanionProp(CompanionProp::Cafe)
+                    && item.checked == Some(true)
+            })
+        }));
+
+        {
+            let snap = core.snapshot();
+            let (_, menu) = core.active_context_menu.as_mut().unwrap();
+            menu.toggle_section(ContextMenuSection::DockMode, &snap);
+        }
+        let dock_fx = core.on_panel_command(PanelCommand::VisitSetDockMode {
+            mode: GuestDockMode::CoType,
+        });
+        let dock_guest = extract_updated_menu(&dock_fx)
+            .expect("PanelCommand::VisitSetDockMode must sync open Guest menu");
+        assert!(dock_guest.entries().iter().any(|e| {
+            e.as_item().is_some_and(|item| {
+                item.action == ContextMenuAction::SetDockMode(GuestDockMode::CoType)
+                    && item.checked == Some(true)
+            })
+        }));
     }
 }

@@ -149,11 +149,12 @@ impl<T: Eq + Hash + Clone, O: Eq + Hash + Clone> ForeignToplevelTracker<T, O> {
         self.toplevels.len()
     }
 
-    /// Synchronize the complete map of live `wl_output` keys to resolved connector names
-    /// (e.g. `"eDP-1"`, `"DP-2"`), pruning destroyed outputs and re-resolving any outputs
-    /// whose connector names arrived after `output_enter`.
+    /// Synchronize the map of known `wl_output` keys to resolved connector names
+    /// (e.g. `"eDP-1"`, `"DP-2"`), re-resolving any outputs whose connector names
+    /// arrived after `output_enter` without erasing not-yet-named `wl_output` handles.
     ///
-    /// Returns `true` if `output_names` or any toplevel's output set changed.
+    /// Destroyed outputs must be pruned explicitly via [`Self::remove_output`] on `output_destroyed`.
+    /// Returns `true` if `output_names` changed.
     pub fn sync_output_names(&mut self, outputs: impl IntoIterator<Item = (O, String)>) -> bool {
         let mut next_map = HashMap::new();
         for (key, raw_name) in outputs {
@@ -163,22 +164,8 @@ impl<T: Eq + Hash + Clone, O: Eq + Hash + Clone> ForeignToplevelTracker<T, O> {
             }
         }
 
-        let mut changed = self.output_names != next_map;
+        let changed = self.output_names != next_map;
         self.output_names = next_map;
-
-        for entry in self.toplevels.values_mut() {
-            let before_committed = entry.outputs.len();
-            entry
-                .outputs
-                .retain(|out| self.output_names.contains_key(out));
-            if entry.outputs.len() != before_committed {
-                changed = true;
-            }
-            entry
-                .pending_outputs
-                .retain(|out| self.output_names.contains_key(out));
-        }
-
         changed
     }
 
@@ -548,8 +535,8 @@ mod tests {
             BTreeSet::from(["eDP-1".to_string()])
         );
 
-        // 3. Hot-unplugging output 10 prunes stale output immediately even without output_leave
-        assert!(tracker.sync_output_names([(30, "HDMI-A-1".to_string())]));
+        // 3. Hot-unplugging output 10 via `remove_output` prunes stale output immediately even without output_leave
+        assert!(tracker.remove_output(&10));
         assert!(tracker.project_state().fullscreen_outputs.is_empty());
 
         // Re-enter output 30, then close toplevel #7 (`Event::Closed`) -> cleans up completely
@@ -573,6 +560,65 @@ mod tests {
         assert_eq!(
             tracker.project_state(),
             CompositorAwarenessState::unavailable()
+        );
+    }
+
+    #[test]
+    fn multi_monitor_startup_and_hotplug_race_preserves_unlisted_output_enter_until_named() {
+        let mut tracker = ForeignToplevelTracker::<u64, u32>::new(true);
+
+        // 1. Committed toplevel #1 enters `out_B` (20) and commits Fullscreen BEFORE `out_B` has
+        //    finished `wl_output.done` / `OutputState::info(&out_B)`, while uncommitted toplevel #2
+        //    has `out_B` staged in `pending_outputs`.
+        tracker.on_toplevel_created(1);
+        tracker.on_app_id(&1, "mpv");
+        tracker.on_output_enter(&1, 20);
+        tracker.on_state_bytes(
+            &1,
+            &encode_foreign_toplevel_states(&[
+                WlrForeignToplevelState::Fullscreen,
+                WlrForeignToplevelState::Activated,
+            ]),
+        );
+        assert!(tracker.on_done(&1));
+
+        tracker.on_toplevel_created(2);
+        tracker.on_app_id(&2, "gamescope");
+        tracker.on_output_enter(&2, 20);
+        tracker.on_state_bytes(
+            &2,
+            &encode_foreign_toplevel_states(&[WlrForeignToplevelState::Fullscreen]),
+        );
+
+        // 2. `out_A` (10) fires `new_output` first, running `sync_output_names` with ONLY `out_A`:
+        //    this MUST NOT erase `out_B` (20) from toplevel #1's `outputs` or toplevel #2's `pending_outputs`!
+        assert!(tracker.sync_output_names([(10, "eDP-1".to_string())]));
+        assert!(tracker.project_state().fullscreen_outputs.is_empty());
+
+        // 3. `out_B` (20) later finishes `wl_output.done` and gets named `"DP-2"` via `sync_output_names`:
+        //    fullscreen toplevel #1 on `out_B` MUST immediately appear in `fullscreen_outputs`!
+        assert!(tracker.sync_output_names([(10, "eDP-1".to_string()), (20, "DP-2".to_string())]));
+        assert_eq!(
+            tracker.project_state().fullscreen_outputs,
+            BTreeSet::from(["DP-2".to_string()])
+        );
+
+        // Toplevel #2's staged `pending_outputs` for `out_B` was also preserved intact across the race.
+        tracker.on_toplevel_closed(&1);
+        assert!(tracker.project_state().fullscreen_outputs.is_empty());
+        assert!(tracker.on_done(&2));
+        assert_eq!(
+            tracker.project_state().fullscreen_outputs,
+            BTreeSet::from(["DP-2".to_string()])
+        );
+
+        // 4. Only `remove_output(&20)` (on `OutputHandler::output_destroyed`) prunes `out_B` permanently.
+        assert!(tracker.remove_output(&20));
+        assert!(tracker.project_state().fullscreen_outputs.is_empty());
+        assert!(tracker.sync_output_names([(10, "eDP-1".to_string()), (20, "DP-2".to_string())]));
+        assert!(
+            tracker.project_state().fullscreen_outputs.is_empty(),
+            "destroyed output pruned via remove_output must not resurrect without a new output_enter"
         );
     }
 }

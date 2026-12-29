@@ -271,6 +271,10 @@ impl<P> PopupSlotController<P> {
     }
 
     /// Record `PopupHandler::configure` for `generation`, unlocking `wl_shm` presentation.
+    ///
+    /// Note: unrelated `ConfigureKind::Reactive` configures (`reposition_token == None`) do NOT
+    /// clear an in-flight `awaiting_reposition_token`; presentation stays gated until a matching
+    /// `Reposition { token >= pending }` arrives (initial open starts with `awaiting_reposition_token == None`).
     pub fn on_configure(&mut self, generation: u64, reposition_token: Option<u32>) -> bool {
         let Some(slot) = self.active.as_mut() else {
             return false;
@@ -287,12 +291,18 @@ impl<P> PopupSlotController<P> {
             {
                 slot.present.awaiting_reposition_token = None;
             }
-        } else {
-            slot.present.awaiting_reposition_token = None;
         }
         slot.present.needs_redraw = true;
         slot.present.force_immediate_present = true;
         true
+    }
+
+    /// Clear `awaiting_reposition_token` if dispatching `xdg_popup.reposition` failed locally
+    /// (e.g. `XdgPositioner::new` error) so the popup can never be permanently wedged.
+    pub fn cancel_pending_reposition(&mut self) {
+        if let Some(slot) = self.active.as_mut() {
+            slot.present.awaiting_reposition_token = None;
+        }
     }
 
     /// Record `PopupHandler::done` (compositor outside-click or `Esc` dismissal) for `generation`.
@@ -759,5 +769,157 @@ mod tests {
         assert!(should_grab_popup_with_serial(true, 42));
         assert!(!should_grab_popup_with_serial(true, 0));
         assert!(!should_grab_popup_with_serial(false, 42));
+    }
+
+    #[test]
+    fn reactive_configure_does_not_clear_awaiting_reposition_token_and_failed_positioner_unwedges_cleanly(
+    ) {
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut ctrl: PopupSlotController<RecordingPopupHandle> = PopupSlotController::new();
+        let snap = DaemonSnapshot::default();
+        let mut renderer = TinySkia2dRenderer::new_headless_empty();
+        let mut target = MockPopupPresentTarget::default();
+
+        let main_menu = ContextMenuState::new(ContextMenuTarget::Main, &snap);
+        let main_size = layout_context_menu(&main_menu).logical_size();
+        let gen = ctrl.allocate_generation();
+        ctrl.install_opened(
+            gen,
+            SurfaceId::Main,
+            PopupParentKind::LayerSurface,
+            (120.0, 140.0),
+            main_size,
+            main_menu,
+            RecordingPopupHandle {
+                gen,
+                kind: PopupParentKind::LayerSurface,
+                log,
+            },
+        );
+        assert!(ctrl.on_configure(gen, None));
+        {
+            let slot = ctrl.active_mut().unwrap();
+            assert!(coordinate_popup_present(
+                &slot.menu,
+                &mut slot.present,
+                PresentSurfaceId(201),
+                120,
+                &mut renderer,
+                &mut target,
+            )
+            .unwrap());
+        }
+        assert_eq!(target.commits, 1);
+
+        // 1. Expand Breed accordion -> `awaiting_reposition_token = Some(1)`
+        let mut expanded_breed = ctrl.active().unwrap().menu.clone();
+        expanded_breed.toggle_section(ContextMenuSection::Breed, &snap);
+        let expanded_size = layout_context_menu(&expanded_breed).logical_size();
+        match ctrl.update_menu(expanded_breed, (315, 330), 5, 5) {
+            PopupUpdatePlan::RepositionAndResize {
+                token,
+                wait_for_configure,
+                ..
+            } => {
+                assert_eq!(token, 1);
+                assert!(wait_for_configure);
+            }
+            other => panic!("expected RepositionAndResize, got {other:?}"),
+        }
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            Some(1)
+        );
+
+        // 2. Unrelated `ConfigureKind::Reactive` (`reposition_token == None`) arrives BEFORE
+        //    `Reposition { token: 1 }` -> MUST NOT clear `awaiting_reposition_token` or commit early!
+        assert!(ctrl.on_configure(gen, None));
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            Some(1)
+        );
+        {
+            let slot = ctrl.active_mut().unwrap();
+            assert!(!coordinate_popup_present(
+                &slot.menu,
+                &mut slot.present,
+                PresentSurfaceId(201),
+                120,
+                &mut renderer,
+                &mut target,
+            )
+            .unwrap());
+        }
+        assert_eq!(target.commits, 1);
+
+        // 3. Collapse Breed before token 1 arrives -> token 2 (`awaiting_reposition_token = Some(2)`).
+        //    Stale `Reposition { token: 1 }` and another `Reactive` (`None`) stay gated until `Some(2)`!
+        let mut collapsed = ctrl.active().unwrap().menu.clone();
+        collapsed.toggle_section(ContextMenuSection::Breed, &snap);
+        match ctrl.update_menu(collapsed, (315, 330), 5, 5) {
+            PopupUpdatePlan::RepositionAndResize { token, .. } => assert_eq!(token, 2),
+            other => panic!("expected RepositionAndResize token 2, got {other:?}"),
+        }
+        assert!(ctrl.on_configure(gen, Some(1)));
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            Some(2)
+        );
+        assert!(ctrl.on_configure(gen, None));
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            Some(2)
+        );
+        assert!(ctrl.on_configure(gen, Some(2)));
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            None
+        );
+        {
+            let slot = ctrl.active_mut().unwrap();
+            assert!(coordinate_popup_present(
+                &slot.menu,
+                &mut slot.present,
+                PresentSurfaceId(201),
+                120,
+                &mut renderer,
+                &mut target,
+            )
+            .unwrap());
+        }
+        assert_eq!(target.commits, 2);
+        assert_eq!(target.last_geometry, Some(main_size));
+
+        // 4. If `XdgPositioner::new` fails after `update_menu`, `cancel_pending_reposition()`
+        //    clears `awaiting_reposition_token` so presentation is never permanently wedged.
+        let mut re_expanded = ctrl.active().unwrap().menu.clone();
+        re_expanded.toggle_section(ContextMenuSection::Breed, &snap);
+        match ctrl.update_menu(re_expanded, (315, 330), 5, 5) {
+            PopupUpdatePlan::RepositionAndResize { token, .. } => assert_eq!(token, 3),
+            other => panic!("expected RepositionAndResize token 3, got {other:?}"),
+        }
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            Some(3)
+        );
+        ctrl.cancel_pending_reposition();
+        assert_eq!(
+            ctrl.active().unwrap().present.awaiting_reposition_token,
+            None
+        );
+        {
+            let slot = ctrl.active_mut().unwrap();
+            assert!(coordinate_popup_present(
+                &slot.menu,
+                &mut slot.present,
+                PresentSurfaceId(201),
+                120,
+                &mut renderer,
+                &mut target,
+            )
+            .unwrap());
+        }
+        assert_eq!(target.commits, 3);
+        assert_eq!(target.last_geometry, Some(expanded_size));
     }
 }

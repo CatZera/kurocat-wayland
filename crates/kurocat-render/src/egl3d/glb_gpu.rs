@@ -263,17 +263,8 @@ impl GlbGpuCache {
                     asset.anim,
                     pose,
                 );
-                let slot_tint = main
-                    .wardrobe
-                    .slot_color(slot)
-                    .and_then(parse_hex_rgb_u8)
-                    .map_or([1.0, 1.0, 1.0], |[r, g, b]| {
-                        srgb_rgb_to_linear([
-                            f32::from(r) / 255.0,
-                            f32::from(g) / 255.0,
-                            f32::from(b) / 255.0,
-                        ])
-                    });
+                let slot_tint =
+                    resolve_sidecar_slot_tint_3d(&asset.kind, main.wardrobe.slot_color(slot));
                 self.active_draws.push(ActiveGlbDraw {
                     key,
                     model,
@@ -692,6 +683,31 @@ unsafe fn upload_glb_to_gpu(
     })
 }
 
+/// Resolve linear RGB `slot_tint` multiplier for a 3D sidecar accessory.
+///
+/// Only `CustomSidecar3dKind::Glb` applies user `slot_color` tinting; `Sticker` and
+/// `Procedural3d` always use neutral `[1.0, 1.0, 1.0]` so 2D/3D stickers render with
+/// identical original image colors and `procedural_3d` primitives preserve authored hex colors.
+pub(crate) fn resolve_sidecar_slot_tint_3d(
+    kind: &CustomSidecar3dKind,
+    slot_color_hex: Option<&str>,
+) -> [f32; 3] {
+    match kind {
+        CustomSidecar3dKind::Glb(_) => {
+            slot_color_hex
+                .and_then(parse_hex_rgb_u8)
+                .map_or([1.0, 1.0, 1.0], |[r, g, b]| {
+                    srgb_rgb_to_linear([
+                        f32::from(r) / 255.0,
+                        f32::from(g) / 255.0,
+                        f32::from(b) / 255.0,
+                    ])
+                })
+        }
+        CustomSidecar3dKind::Sticker(_) | CustomSidecar3dKind::Procedural3d => [1.0, 1.0, 1.0],
+    }
+}
+
 unsafe fn destroy_gpu_asset(gl: &glow::Context, asset: CachedGlbGpuAsset) {
     for tex in asset.textures {
         gl.delete_texture(tex);
@@ -699,4 +715,30 @@ unsafe fn destroy_gpu_asset(gl: &glow::Context, asset: CachedGlbGpuAsset) {
     gl.delete_buffer(asset.ibo);
     gl.delete_buffer(asset.vbo);
     gl.delete_vertex_array(asset.vao);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sticker_and_procedural_3d_sidecars_preserve_neutral_white_slot_tint_while_glb_tints() {
+        assert_eq!(
+            resolve_sidecar_slot_tint_3d(&CustomSidecar3dKind::Sticker(None), Some("#3d7fd6")),
+            [1.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            resolve_sidecar_slot_tint_3d(&CustomSidecar3dKind::Procedural3d, Some("#e87ea1")),
+            [1.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            resolve_sidecar_slot_tint_3d(&CustomSidecar3dKind::Glb(None), None),
+            [1.0, 1.0, 1.0]
+        );
+
+        let glb_tinted =
+            resolve_sidecar_slot_tint_3d(&CustomSidecar3dKind::Glb(None), Some("#3d7fd6"));
+        assert_ne!(glb_tinted, [1.0, 1.0, 1.0]);
+        assert!(glb_tinted[2] > glb_tinted[0]);
+    }
 }
