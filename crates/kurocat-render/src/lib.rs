@@ -1775,4 +1775,185 @@ mod tests {
             .expect("Guest Typing Feedback badge overlay must render");
         assert_valid_overlay_surface("guest_typing_badge", &badge_overlay, 120);
     }
+
+    #[test]
+    fn renders_all_12_builtin_wardrobe_accessories_headset_and_guest_fish_tag_in_2d_with_hit_mask_invariants(
+    ) {
+        use kurocat_core::{
+            NameTagMaterial, WardrobeSlot, WardrobeState, WardrobeTransform, BUILTIN_ACCESSORIES,
+        };
+
+        let mut renderer = TinySkia2dRenderer::new();
+        let base_main = MainPetScene::new(PetState::new("ragdoll"));
+        let base_main_frame =
+            renderer.render_frame(&RenderScene::Main(base_main.clone()), 315, 330, 1.0);
+
+        let base_guest_state = GuestPetState::new("KC-7K9M3P2", "糯米团", "calico", true);
+        let base_guest = GuestPetScene::new(base_guest_state.clone());
+        let base_guest_frame =
+            renderer.render_frame(&RenderScene::Guest(base_guest.clone()), 315, 330, 1.0);
+
+        let assert_recall_and_invariants = |label: &str, frame: &RenderedFrame| {
+            assert_transparent_corners_and_premultiplied(&frame.surface);
+            assert_compact_valid_hit_mask(frame);
+            let mut visible = 0_usize;
+            let mut covered = 0_usize;
+            for py in 0..frame.surface.height {
+                for px in 0..frame.surface.width {
+                    if frame.surface.alpha_at(px, py) >= DEFAULT_HIT_ALPHA_THRESHOLD {
+                        visible += 1;
+                        if frame
+                            .hit_mask
+                            .iter()
+                            .any(|r| r.contains(px as i32, py as i32))
+                        {
+                            covered += 1;
+                        }
+                    }
+                }
+            }
+            let recall = (covered as f64) / (visible.max(1) as f64);
+            assert!(
+                recall >= 0.985,
+                "2D wardrobe scene `{label}` analytic hit-mask recall {:.4} < 0.985 ({covered}/{visible})",
+                recall
+            );
+        };
+
+        assert_eq!(BUILTIN_ACCESSORIES.len(), 12);
+
+        // 1. Every one of the 12 official built-in accessories renders visibly on BOTH Main and Guest in 2D
+        for item in BUILTIN_ACCESSORIES {
+            let mut ws = WardrobeState::default();
+            assert!(ws.equip_slot(item.slot, Some(item.id.to_string())));
+
+            let main_acc = RenderScene::Main(base_main.clone().with_wardrobe(ws.clone()));
+            let mf = renderer.render_frame(&main_acc, 315, 330, 1.0);
+            assert_ne!(
+                mf.surface.pixels, base_main_frame.surface.pixels,
+                "2D MainPetScene must visibly render built-in accessory `{}`",
+                item.id
+            );
+            assert_recall_and_invariants(&format!("main:{}", item.id), &mf);
+
+            let guest_acc = RenderScene::Guest(base_guest.clone().with_wardrobe(ws));
+            let gf = renderer.render_frame(&guest_acc, 315, 330, 1.0);
+            assert_ne!(
+                gf.surface.pixels, base_guest_frame.surface.pixels,
+                "2D GuestPetScene must visibly render built-in accessory `{}`",
+                item.id
+            );
+            assert_recall_and_invariants(&format!("guest:{}", item.id), &gf);
+        }
+
+        // 2. Built-in `headset` renders visibly on BOTH Main and Guest in 2D
+        let mut hs_ws = WardrobeState::default();
+        hs_ws.set_headset_enabled(true);
+        let main_hs = renderer.render_frame(
+            &RenderScene::Main(base_main.clone().with_wardrobe(hs_ws.clone())),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(main_hs.surface.pixels, base_main_frame.surface.pixels);
+        assert_recall_and_invariants("main:headset", &main_hs);
+
+        let guest_hs = renderer.render_frame(
+            &RenderScene::Guest(base_guest.clone().with_wardrobe(hs_ws)),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(guest_hs.surface.pixels, base_guest_frame.surface.pixels);
+        assert_recall_and_invariants("guest:headset", &guest_hs);
+
+        // 3. Slot colors, clamped `(x, y, scale)` transforms, and CatPose head/neck motion visibly drive 2D pixels
+        let mut styled_a = WardrobeState::default();
+        styled_a.equip_slot(WardrobeSlot::HeadTop, Some("fish-clip".to_string()));
+        styled_a.equip_slot(WardrobeSlot::Face, Some("heart-blush".to_string()));
+        styled_a.equip_slot(WardrobeSlot::Neck, Some("red-bowtie".to_string()));
+        styled_a.set_headset_enabled(true);
+        let frame_default_style = renderer.render_frame(
+            &RenderScene::Main(base_main.clone().with_wardrobe(styled_a.clone())),
+            315,
+            330,
+            1.0,
+        );
+
+        let mut styled_b = styled_a.clone();
+        styled_b.set_slot_color(WardrobeSlot::HeadTop, "#ff4488", Some("#52f7d4"));
+        styled_b.set_slot_color(WardrobeSlot::Neck, "#3d7fd6", Some("#ffe066"));
+        let frame_recolored = renderer.render_frame(
+            &RenderScene::Main(base_main.clone().with_wardrobe(styled_b.clone())),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(
+            frame_default_style.surface.pixels, frame_recolored.surface.pixels,
+            "2D wardrobe renderer must honor custom slot primary/accent colors"
+        );
+
+        let mut styled_tf = styled_b.clone();
+        styled_tf.set_slot_transform(
+            WardrobeSlot::HeadTop,
+            WardrobeTransform::new(0.45, 0.35, 1.35),
+        );
+        let frame_transformed = renderer.render_frame(
+            &RenderScene::Main(base_main.clone().with_wardrobe(styled_tf.clone())),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(
+            frame_recolored.surface.pixels, frame_transformed.surface.pixels,
+            "2D wardrobe renderer must honor clamped (x, y, scale) slot transforms"
+        );
+        assert_recall_and_invariants("main:styled_transformed", &frame_transformed);
+
+        let mut leaning_pet = PetState::new("ragdoll");
+        leaning_pet.on_mouse_move(0.15, 0.45);
+        for _ in 0..16 {
+            leaning_pet.tick(1.0 / 30.0);
+        }
+        let frame_leaning = renderer.render_frame(
+            &RenderScene::Main(MainPetScene::new(leaning_pet).with_wardrobe(styled_tf)),
+            315,
+            330,
+            1.0,
+        );
+        assert_ne!(
+            frame_transformed.surface.pixels, frame_leaning.surface.pixels,
+            "2D accessories must move organically with live CatPose head/neck motion"
+        );
+        assert_recall_and_invariants("main:leaning_wardrobe", &frame_leaning);
+
+        // 4. Visiting guest collar-hung fish name tag renders in 2D, hits `HitZone::NameTag`,
+        //    and emits engraved 3D Overlay Quad glyphs!
+        let guest_with_fish = RenderScene::Guest(
+            GuestPetScene::new(GuestPetState::new("KC-7K9M3P2", "", "calico", false))
+                .with_show_name_tag(false)
+                .with_name_tag("Tuanzi")
+                .with_name_tag_material(NameTagMaterial::Gold),
+        );
+        let guest_no_fish = RenderScene::Guest(
+            GuestPetScene::new(GuestPetState::new("KC-7K9M3P2", "", "calico", false))
+                .with_show_name_tag(false),
+        );
+        let f_guest_fish = renderer.render_frame(&guest_with_fish, 315, 330, 1.0);
+        let f_guest_bare = renderer.render_frame(&guest_no_fish, 315, 330, 1.0);
+        assert_ne!(
+            f_guest_fish.surface.pixels, f_guest_bare.surface.pixels,
+            "GuestPetScene must draw collar-hung fish name tag in 2D when non-empty"
+        );
+        assert_recall_and_invariants("guest:fish_name_tag", &f_guest_fish);
+        assert_eq!(
+            renderer.hit_test(&guest_with_fish, 157.5, 152.0, 315.0, 330.0),
+            HitZone::NameTag
+        );
+        let guest_fish_overlay = renderer
+            .render_scene_overlays(&guest_with_fish, 630, 660, 2.0)
+            .expect("guest fish name tag must emit 3D Overlay Quad engraved text");
+        assert!(guest_fish_overlay.as_bytes().iter().any(|&b| b != 0));
+    }
 }

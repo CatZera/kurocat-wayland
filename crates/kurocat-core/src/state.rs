@@ -19,9 +19,10 @@ use crate::keyboard::{
 };
 use crate::profile::{
     canonical_tail_key_id, normalize_opacity, normalize_scale, KeyboardOrientation,
-    ProfileSettings, TailKeyMode, DEFAULT_TAIL_KEY_IDS,
+    NameTagMaterial, ProfileSettings, TailKeyMode, DEFAULT_TAIL_KEY_IDS,
 };
 use crate::rig::{CatPose, CatRig, FpsPacingTier};
+use crate::wardrobe::AccessoryLoadout;
 
 fn default_show_key_bubbles() -> bool {
     true
@@ -782,6 +783,15 @@ pub struct GuestPetState {
     /// Optional collar color shared via Visit `v_skin` or configured locally.
     #[serde(default)]
     pub collar_color: CollarColor,
+    /// Optional visible collar-hung fish name tag synced via Visit `room_joined` / `v_skin`.
+    #[serde(default)]
+    pub name_tag: Option<String>,
+    /// Metallic / enamel material for the guest's collar-hung fish name tag.
+    #[serde(default)]
+    pub name_tag_material: NameTagMaterial,
+    /// Built-in **Wardrobe Loadout** synced via Visit `room_joined` / `v_skin`.
+    #[serde(default)]
+    pub wardrobe: AccessoryLoadout,
     /// Most recent interactive click target while a guest reaction is active.
     #[serde(default)]
     pub last_click_target: Option<ClickTarget>,
@@ -818,6 +828,9 @@ impl GuestPetState {
             blink_phase: 0.0,
             tail_sway_phase: 0.0,
             collar_color: CollarColor::None,
+            name_tag: None,
+            name_tag_material: NameTagMaterial::Silver,
+            wardrobe: AccessoryLoadout::default(),
             last_click_target: None,
             rig: CatRig::new(),
         }

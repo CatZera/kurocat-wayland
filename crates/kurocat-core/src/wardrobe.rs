@@ -1,6 +1,6 @@
 //! Lossless **Wardrobe Loadout** (`~/.config/kuro-cat-pet/wardrobe.json`) and
 //! `wardrobe-accessories/` sidecar metadata, transform clamping, color presets,
-//! and catalog definitions for all 10 official built-in 3D accessories + `headset`
+//! and catalog definitions for all 12 official built-in 2D/3D accessories + `headset`
 //! (ADR 0002, ADR 0010).
 
 use std::collections::BTreeMap;
@@ -254,7 +254,7 @@ impl WardrobeTransform {
     }
 }
 
-/// Catalog metadata for one of the 10 official built-in procedural 3D accessories.
+/// Catalog metadata for one of the 12 official built-in 2D/3D accessories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinAccessoryMeta {
     pub id: &'static str,
@@ -278,7 +278,7 @@ pub struct BuiltinHeadsetMeta {
     pub emoji: &'static str,
 }
 
-/// Metadata for the built-in 3D neon gaming headset (`headset: bool`).
+/// Metadata for the built-in 2D/3D neon gaming headset (`headset: bool`).
 pub const BUILTIN_HEADSET_META: BuiltinHeadsetMeta = BuiltinHeadsetMeta {
     id: HEADSET_SLOT_KEY,
     name_zh: "霓虹电竞耳机",
@@ -287,8 +287,8 @@ pub const BUILTIN_HEADSET_META: BuiltinHeadsetMeta = BuiltinHeadsetMeta {
     emoji: "🎧",
 };
 
-/// Complete catalog of all 10 official built-in 3D accessories across `headTop` (7), `face` (2), and `neck` (1).
-pub const BUILTIN_3D_ACCESSORIES: [BuiltinAccessoryMeta; 10] = [
+/// Complete catalog of all 12 official built-in 2D/3D accessories across `headTop` (8), `face` (3), and `neck` (1).
+pub const BUILTIN_ACCESSORIES: [BuiltinAccessoryMeta; 12] = [
     BuiltinAccessoryMeta {
         id: "witch-hat",
         slot: WardrobeSlot::HeadTop,
@@ -345,6 +345,17 @@ pub const BUILTIN_3D_ACCESSORIES: [BuiltinAccessoryMeta; 10] = [
         recolorable: true,
     },
     BuiltinAccessoryMeta {
+        id: "fish-clip",
+        slot: WardrobeSlot::HeadTop,
+        name_zh: "招财小鱼发卡",
+        name_en: "Fish Clip",
+        description_zh: "斜别在右耳旁的立体蓝金小鱼干发夹，不遮耳朵细节又超俏皮。",
+        emoji: "🐟",
+        default_color: "#48b8e8",
+        default_accent: "#ffe27a",
+        recolorable: true,
+    },
+    BuiltinAccessoryMeta {
         id: "chef-hat",
         slot: WardrobeSlot::HeadTop,
         name_zh: "小主厨高帽",
@@ -389,6 +400,17 @@ pub const BUILTIN_3D_ACCESSORIES: [BuiltinAccessoryMeta; 10] = [
         recolorable: false,
     },
     BuiltinAccessoryMeta {
+        id: "heart-blush",
+        slot: WardrobeSlot::Face,
+        name_zh: "星光爱心腮红贴",
+        name_en: "Heart Blush",
+        description_zh: "双颊点缀可爱小桃心与星星贴纸，甜度超标。",
+        emoji: "💖",
+        default_color: "#ff7fa8",
+        default_accent: "#ffe27a",
+        recolorable: false,
+    },
+    BuiltinAccessoryMeta {
         id: "red-bowtie",
         slot: WardrobeSlot::Neck,
         name_zh: "绅士丝绒蝴蝶领结",
@@ -400,6 +422,9 @@ pub const BUILTIN_3D_ACCESSORIES: [BuiltinAccessoryMeta; 10] = [
         recolorable: true,
     },
 ];
+
+/// Backward-compatible alias for [`BUILTIN_ACCESSORIES`] (all 12 built-ins render in both 2D and 3D).
+pub const BUILTIN_3D_ACCESSORIES: [BuiltinAccessoryMeta; 12] = BUILTIN_ACCESSORIES;
 
 /// Curated primary + accent color preset swatch shown in the **Panel Process** Wardrobe tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,23 +487,29 @@ pub const WARDROBE_COLOR_PRESETS: [WardrobeColorPreset; 8] = [
     },
 ];
 
-/// Look up catalog metadata for a built-in 3D accessory ID (e.g. `"witch-hat"`, `"pixel-shades"`).
+/// Look up catalog metadata for a built-in 2D/3D accessory ID (e.g. `"witch-hat"`, `"fish-clip"`, `"heart-blush"`).
 pub fn builtin_accessory_meta(id: &str) -> Option<&'static BuiltinAccessoryMeta> {
     let clean = id.trim();
-    BUILTIN_3D_ACCESSORIES.iter().find(|item| item.id == clean)
+    BUILTIN_ACCESSORIES.iter().find(|item| item.id == clean)
 }
 
-/// Return all built-in 3D accessories belonging to `slot`.
+/// Return all built-in 2D/3D accessories belonging to `slot`.
 pub fn builtin_accessories_for_slot(slot: WardrobeSlot) -> Vec<&'static BuiltinAccessoryMeta> {
-    BUILTIN_3D_ACCESSORIES
+    BUILTIN_ACCESSORIES
         .iter()
         .filter(|item| item.slot == slot)
         .collect()
 }
 
-/// Returns `true` when `id` is a built-in 3D accessory valid for `slot`.
-pub fn is_builtin_3d_accessory_for_slot(slot: WardrobeSlot, id: &str) -> bool {
+/// Returns `true` when `id` is an official built-in 2D/3D accessory valid for `slot`.
+pub fn is_builtin_accessory_for_slot(slot: WardrobeSlot, id: &str) -> bool {
     builtin_accessory_meta(id).is_some_and(|meta| meta.slot == slot)
+}
+
+/// Backward-compatible alias for [`is_builtin_accessory_for_slot`].
+#[inline]
+pub fn is_builtin_3d_accessory_for_slot(slot: WardrobeSlot, id: &str) -> bool {
+    is_builtin_accessory_for_slot(slot, id)
 }
 
 /// Compact equipped community / local `.glb` sidecar reference inside `AccessoryLoadout.community_slot_meta`.
@@ -602,6 +633,102 @@ impl AccessoryLoadout {
             tf.normalize();
         }
     }
+
+    /// Consume and return a normalized [`AccessoryLoadout`].
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
+    /// Return the currently equipped built-in or custom accessory ID on `slot`, if any.
+    pub fn equipped_slot(&self, slot: WardrobeSlot) -> Option<&str> {
+        let direct = match slot {
+            WardrobeSlot::HeadTop => self.head_top.as_deref(),
+            WardrobeSlot::Face => self.face.as_deref(),
+            WardrobeSlot::Neck => self.neck.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+        direct.or_else(|| {
+            self.community_slot_meta
+                .get(slot.as_wire_str())
+                .map(|m| m.id.trim())
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    /// Whether the neon gaming headset is currently enabled.
+    #[inline]
+    pub fn headset_enabled(&self) -> bool {
+        self.headset
+    }
+
+    /// Explicit custom primary color override (`#rrggbb`) configured on `slot`, if any.
+    pub fn slot_color(&self, slot: WardrobeSlot) -> Option<&str> {
+        match slot {
+            WardrobeSlot::HeadTop => self.head_top_color.as_deref(),
+            WardrobeSlot::Face => self.face_color.as_deref(),
+            WardrobeSlot::Neck => self.neck_color.as_deref(),
+        }
+    }
+
+    /// Explicit custom accent color override (`#rrggbb`) configured on `slot`, if any.
+    pub fn slot_accent(&self, slot: WardrobeSlot) -> Option<&str> {
+        match slot {
+            WardrobeSlot::HeadTop => self.head_top_accent.as_deref(),
+            WardrobeSlot::Face => self.face_accent.as_deref(),
+            WardrobeSlot::Neck => self.neck_accent.as_deref(),
+        }
+    }
+
+    /// Effective `(primary_hex, accent_hex)` colors for `slot`, combining user overrides
+    /// with the equipped built-in accessory's catalog defaults.
+    pub fn effective_slot_colors(&self, slot: WardrobeSlot) -> (String, String) {
+        let meta = self.equipped_slot(slot).and_then(builtin_accessory_meta);
+        let (fallback_col, fallback_acc) = match (meta, slot) {
+            (Some(m), _) => (m.default_color, m.default_accent),
+            (None, WardrobeSlot::HeadTop) => ("#2d214a", "#f5c842"),
+            (None, WardrobeSlot::Face) => ("#111218", "#ffffff"),
+            (None, WardrobeSlot::Neck) => ("#d93b48", "#f5c842"),
+        };
+
+        let col = self
+            .slot_color(slot)
+            .and_then(normalize_hex_color)
+            .unwrap_or_else(|| fallback_col.to_string());
+        let acc = self
+            .slot_accent(slot)
+            .and_then(normalize_hex_color)
+            .unwrap_or_else(|| fallback_acc.to_string());
+        (col, acc)
+    }
+
+    /// Clamped [`WardrobeTransform`] for `slot` (defaulting to `(0.0, 0.0, 1.0)` when unset).
+    pub fn slot_transform(&self, slot: WardrobeSlot) -> WardrobeTransform {
+        self.transforms
+            .get(slot.as_wire_str())
+            .copied()
+            .map(WardrobeTransform::normalized)
+            .unwrap_or_default()
+    }
+
+    /// Clamped [`WardrobeTransform`] for the `headset` slot (defaulting to `(0.0, 0.0, 1.0)`).
+    pub fn headset_transform(&self) -> WardrobeTransform {
+        self.transforms
+            .get(HEADSET_SLOT_KEY)
+            .copied()
+            .map(WardrobeTransform::normalized)
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when `headset` or any `headTop` / `face` / `neck` accessory is equipped.
+    pub fn has_any_equipped(&self) -> bool {
+        self.headset_enabled()
+            || WardrobeSlot::ALL
+                .into_iter()
+                .any(|slot| self.equipped_slot(slot).is_some())
+    }
 }
 
 /// Lossless `Drop-In Profile` representation of `~/.config/kuro-cat-pet/wardrobe.json` (ADR 0002, ADR 0010).
@@ -644,6 +771,15 @@ impl Default for WardrobeState {
 }
 
 impl WardrobeState {
+    /// Wrap a standalone [`AccessoryLoadout`] (e.g. synced from a visiting friend) into a [`WardrobeState`].
+    pub fn from_loadout(mut loadout: AccessoryLoadout) -> Self {
+        loadout.normalize();
+        Self {
+            active_accessories: loadout,
+            ..Self::default()
+        }
+    }
+
     /// Normalize `plaza_base_url`, active loadout fields, and imported accessory transforms in place
     /// while preserving all unknown fields in `extra`.
     pub fn normalize(&mut self) {
@@ -669,21 +805,7 @@ impl WardrobeState {
 
     /// Return the currently equipped built-in or custom accessory ID on `slot`, if any.
     pub fn equipped_slot(&self, slot: WardrobeSlot) -> Option<&str> {
-        let direct = match slot {
-            WardrobeSlot::HeadTop => self.active_accessories.head_top.as_deref(),
-            WardrobeSlot::Face => self.active_accessories.face.as_deref(),
-            WardrobeSlot::Neck => self.active_accessories.neck.as_deref(),
-        }
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-        direct.or_else(|| {
-            self.active_accessories
-                .community_slot_meta
-                .get(slot.as_wire_str())
-                .map(|m| m.id.trim())
-                .filter(|s| !s.is_empty())
-        })
+        self.active_accessories.equipped_slot(slot)
     }
 
     /// Look up an imported accessory entry matching either `entry.id` or `entry.accessory_id`.
@@ -1033,6 +1155,32 @@ impl WardrobeState {
                 self.active_accessories
                     .transforms
                     .insert(key.to_string(), clamped);
+                true
+            }
+        }
+    }
+
+    /// Update the anchor [`WardrobeTransform`] for the `headset` toggle (clamped safely; removes
+    /// default `(0, 0, 1)` entries so `wardrobe.json` stays compact). Returns `true` when changed.
+    pub fn set_headset_transform(&mut self, transform: WardrobeTransform) -> bool {
+        let clamped = transform.normalized();
+        if clamped.is_default() {
+            self.active_accessories
+                .transforms
+                .remove(HEADSET_SLOT_KEY)
+                .is_some()
+        } else {
+            let prev = self
+                .active_accessories
+                .transforms
+                .get(HEADSET_SLOT_KEY)
+                .copied();
+            if prev == Some(clamped) {
+                false
+            } else {
+                self.active_accessories
+                    .transforms
+                    .insert(HEADSET_SLOT_KEY.to_string(), clamped);
                 true
             }
         }
@@ -2055,9 +2203,11 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn builtin_3d_catalog_contains_all_10_official_items_across_slots_plus_headset() {
-        assert_eq!(BUILTIN_3D_ACCESSORIES.len(), 10);
+    fn builtin_catalog_contains_all_12_official_items_across_slots_plus_headset() {
+        assert_eq!(BUILTIN_ACCESSORIES.len(), 12);
+        assert_eq!(BUILTIN_3D_ACCESSORIES.len(), 12);
         assert_eq!(BUILTIN_HEADSET_META.id, "headset");
+        assert_eq!(crate::profile::ProfileSettings::default().render_mode, "2d");
 
         let head_top_ids: Vec<&str> = builtin_accessories_for_slot(WardrobeSlot::HeadTop)
             .into_iter()
@@ -2071,6 +2221,7 @@ mod tests {
                 "sprout",
                 "halo",
                 "straw-hat",
+                "fish-clip",
                 "chef-hat",
                 "bucket-hat",
             ]
@@ -2080,7 +2231,10 @@ mod tests {
             .into_iter()
             .map(|m| m.id)
             .collect();
-        assert_eq!(face_ids, vec!["pixel-shades", "round-glasses"]);
+        assert_eq!(
+            face_ids,
+            vec!["pixel-shades", "round-glasses", "heart-blush"]
+        );
 
         let neck_ids: Vec<&str> = builtin_accessories_for_slot(WardrobeSlot::Neck)
             .into_iter()
@@ -2088,7 +2242,8 @@ mod tests {
             .collect();
         assert_eq!(neck_ids, vec!["red-bowtie"]);
 
-        for item in BUILTIN_3D_ACCESSORIES {
+        let dir = tempdir().expect("temp wardrobe dir");
+        for item in BUILTIN_ACCESSORIES {
             assert!(
                 parse_hex_rgb_u8(item.default_color).is_some(),
                 "invalid default_color on {}",
@@ -2099,7 +2254,21 @@ mod tests {
                 "invalid default_accent on {}",
                 item.id
             );
+            assert!(is_builtin_accessory_for_slot(item.slot, item.id));
             assert!(is_builtin_3d_accessory_for_slot(item.slot, item.id));
+
+            let mut ws = WardrobeState::default();
+            assert!(ws.equip_slot(item.slot, Some(item.id.to_string())));
+            ws.set_headset_enabled(true);
+            ws.set_slot_transform(item.slot, WardrobeTransform::new(0.15, -0.20, 1.10));
+            save_wardrobe_state(dir.path(), &ws).expect("save wardrobe.json");
+            let reloaded = load_wardrobe_state(dir.path()).expect("reload wardrobe.json");
+            assert_eq!(reloaded.equipped_slot(item.slot), Some(item.id));
+            assert!(reloaded.headset_enabled());
+            assert_eq!(
+                reloaded.slot_transform(item.slot),
+                WardrobeTransform::new(0.15, -0.20, 1.10)
+            );
         }
 
         for preset in WARDROBE_COLOR_PRESETS {

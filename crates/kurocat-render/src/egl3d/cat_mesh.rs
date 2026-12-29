@@ -1027,14 +1027,18 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
                 None
             };
             let g_paws = guest_prop_paw_targets_3d(g, orient);
+            let has_tag = guest_scene
+                .name_tag
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
             (
                 g.breed.as_str(),
                 p,
                 GUEST_CAT_WORLD_X,
                 g.prop == CompanionProp::Keyboard,
                 g.collar_color,
-                false,
-                NameTagMaterial::Silver,
+                has_tag,
+                guest_scene.name_tag_material,
                 keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.30, 0.48),
                 keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.70, 0.48),
                 [GUEST_CAT_WORLD_X - 1.16, 0.10, 1.06],

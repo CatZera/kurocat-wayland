@@ -1,7 +1,7 @@
 //! Procedural 3D **Wardrobe Loadout** meshes and deterministic `CatPose` / `CatAnchors3d`
-//! attachment & float/sway animation evaluator for all 10 official built-in 3D accessories
-//! (`witch-hat`, `beret`, `sprout`, `halo`, `straw-hat`, `chef-hat`, `bucket-hat`,
-//! `pixel-shades`, `round-glasses`, `red-bowtie`) plus the `headset` toggle (ADR 0008, ADR 0010).
+//! attachment & float/sway animation evaluator for all 12 official built-in 2D/3D accessories
+//! (`witch-hat`, `beret`, `sprout`, `halo`, `straw-hat`, `fish-clip`, `chef-hat`, `bucket-hat`,
+//! `pixel-shades`, `round-glasses`, `heart-blush`, `red-bowtie`) plus the `headset` toggle (ADR 0008, ADR 0010).
 
 #![forbid(unsafe_code)]
 
@@ -10,8 +10,8 @@ use core::f32::consts::{FRAC_PI_2, PI, TAU};
 use kurocat_core::{parse_hex_rgb_u8, CatPose, WardrobeSlot, WardrobeState};
 
 use super::cat_mesh::{
-    pear_radius_at_y, sample_catmull_rom_3d, CatAnchors3d, MeshRange, StudioMaterial3d,
-    CAT_VERTEX_FLOATS, COLLAR_Y, PART_SOLID_OR_DECAL, Z_SCALE,
+    pear_radius_at_y, pear_surface_z, sample_catmull_rom_3d, CatAnchors3d, MeshRange,
+    StudioMaterial3d, CAT_VERTEX_FLOATS, COLLAR_Y, PART_SOLID_OR_DECAL, Z_SCALE,
 };
 use super::mesh::{
     add3, cross3, dot3, hex_rgb, length3, lerp, lerp3, mat3_mul_vec3, mat4_identity, mat4_mul,
@@ -48,7 +48,7 @@ pub struct HeadsetMeshParts3d {
     pub mic_led: MeshRange,
 }
 
-/// Static GPU-resident mesh atlas containing all 10 built-in 3D accessories + `headset`.
+/// Static GPU-resident mesh atlas containing all 12 built-in 2D/3D accessories + `headset`.
 #[derive(Debug, Clone)]
 pub struct StaticWardrobeMesh3d {
     pub vertices: Vec<f32>,
@@ -58,10 +58,12 @@ pub struct StaticWardrobeMesh3d {
     pub sprout: AccessoryMeshParts3d,
     pub halo: AccessoryMeshParts3d,
     pub straw_hat: AccessoryMeshParts3d,
+    pub fish_clip: AccessoryMeshParts3d,
     pub chef_hat: AccessoryMeshParts3d,
     pub bucket_hat: AccessoryMeshParts3d,
     pub pixel_shades: AccessoryMeshParts3d,
     pub round_glasses: AccessoryMeshParts3d,
+    pub heart_blush: AccessoryMeshParts3d,
     pub red_bowtie_bow: AccessoryMeshParts3d,
     pub red_bowtie_strap: MeshRange,
     pub headset: HeadsetMeshParts3d,
@@ -74,7 +76,7 @@ impl StaticWardrobeMesh3d {
         self.vertices.len() / CAT_VERTEX_FLOATS
     }
 
-    /// Look up the [`AccessoryMeshParts3d`] for any of the 10 official built-in 3D accessory IDs.
+    /// Look up the [`AccessoryMeshParts3d`] for any of the 12 official built-in accessory IDs.
     pub fn parts_for_builtin(&self, id: &str) -> Option<AccessoryMeshParts3d> {
         match id.trim() {
             "witch-hat" => Some(self.witch_hat),
@@ -82,10 +84,12 @@ impl StaticWardrobeMesh3d {
             "sprout" => Some(self.sprout),
             "halo" => Some(self.halo),
             "straw-hat" => Some(self.straw_hat),
+            "fish-clip" => Some(self.fish_clip),
             "chef-hat" => Some(self.chef_hat),
             "bucket-hat" => Some(self.bucket_hat),
             "pixel-shades" => Some(self.pixel_shades),
             "round-glasses" => Some(self.round_glasses),
+            "heart-blush" => Some(self.heart_blush),
             "red-bowtie" => Some(self.red_bowtie_bow),
             _ => None,
         }
@@ -279,6 +283,18 @@ pub fn evaluate_wardrobe_draws_3d(
                     studio_mat(acc_rgb, 0.32, 26.0, 0.26, lerp3(acc_rgb, [1.0; 3], 0.42)),
                     studio_mat(acc_rgb, 0.32, 26.0, 0.26, [1.0; 3]),
                 ),
+                "fish-clip" => (
+                    mat4_trs_yxz(
+                        [0.24, -0.050 + breath_bob, 0.25],
+                        0.18,
+                        0.38,
+                        -0.35 + subtle_sway,
+                        [1.0; 3],
+                    ),
+                    studio_mat(col_rgb, 0.32, 26.0, 0.28, lerp3(col_rgb, [1.0; 3], 0.42)),
+                    studio_mat(acc_rgb, 0.46, 30.0, 0.30, hex_rgb(0xFFF4CC)),
+                    studio_mat(hex_rgb(0x151720), 0.42, 28.0, 0.20, hex_rgb(0x8A9BB8)),
+                ),
                 "chef-hat" => (
                     mat4_trs_yxz(
                         [0.0, -0.005 + breath_bob, 0.0],
@@ -389,6 +405,34 @@ pub fn evaluate_wardrobe_draws_3d(
                             alpha: 0.24,
                         });
                         translucent_len += 1;
+                    }
+                }
+                "heart-blush" => {
+                    let heart_rgb = hex_str_to_rgb(&col_hex, 0xFF7FA8);
+                    let star_rgb = hex_str_to_rgb(&acc_hex, 0xFFE27A);
+                    let heart_mat = studio_mat(
+                        heart_rgb,
+                        0.36,
+                        26.0,
+                        0.32,
+                        lerp3(heart_rgb, [1.0; 3], 0.46),
+                    );
+                    let star_mat = studio_mat(star_rgb, 0.56, 32.0, 0.34, hex_rgb(0xFFF8D8));
+                    if parts.primary.index_count > 0 {
+                        out.push(WardrobeDrawCall3d {
+                            range: parts.primary,
+                            model: face_model,
+                            material: heart_mat,
+                            alpha: 1.0,
+                        });
+                    }
+                    if parts.accent.index_count > 0 {
+                        out.push(WardrobeDrawCall3d {
+                            range: parts.accent,
+                            model: face_model,
+                            material: star_mat,
+                            alpha: 1.0,
+                        });
                     }
                 }
                 _ => {}
@@ -504,21 +548,23 @@ fn push_xform_vertex(
     idx
 }
 
-/// Build the complete static GPU-resident mesh atlas for all 10 official built-in 3D accessories
+/// Build the complete static GPU-resident mesh atlas for all 12 official built-in 2D/3D accessories
 /// plus the sculpted neon gaming `headset`.
 pub fn build_static_wardrobe_mesh_3d() -> StaticWardrobeMesh3d {
-    let mut v = Vec::with_capacity(6_400 * CAT_VERTEX_FLOATS);
-    let mut idx = Vec::with_capacity(32_000);
+    let mut v = Vec::with_capacity(7_600 * CAT_VERTEX_FLOATS);
+    let mut idx = Vec::with_capacity(38_000);
 
     let witch_hat = build_witch_hat(&mut v, &mut idx);
     let beret = build_beret(&mut v, &mut idx);
     let sprout = build_sprout(&mut v, &mut idx);
     let halo = build_halo(&mut v, &mut idx);
     let straw_hat = build_straw_hat(&mut v, &mut idx);
+    let fish_clip = build_fish_clip(&mut v, &mut idx);
     let chef_hat = build_chef_hat(&mut v, &mut idx);
     let bucket_hat = build_bucket_hat(&mut v, &mut idx);
     let pixel_shades = build_pixel_shades(&mut v, &mut idx);
     let round_glasses = build_round_glasses(&mut v, &mut idx);
+    let heart_blush = build_heart_blush(&mut v, &mut idx);
     let (red_bowtie_bow, red_bowtie_strap) = build_red_bowtie(&mut v, &mut idx);
     let headset = build_headset(&mut v, &mut idx);
 
@@ -535,10 +581,12 @@ pub fn build_static_wardrobe_mesh_3d() -> StaticWardrobeMesh3d {
         sprout,
         halo,
         straw_hat,
+        fish_clip,
         chef_hat,
         bucket_hat,
         pixel_shades,
         round_glasses,
+        heart_blush,
         red_bowtie_bow,
         red_bowtie_strap,
         headset,
@@ -815,6 +863,64 @@ fn build_straw_hat(v: &mut Vec<f32>, idx: &mut Vec<u16>) -> AccessoryMeshParts3d
     }
 }
 
+fn build_fish_clip(v: &mut Vec<f32>, idx: &mut Vec<u16>) -> AccessoryMeshParts3d {
+    // Primary: plump sculpted fish hair-clip body (mounted beside right ear via `evaluate_wardrobe_draws_3d`)
+    let s = begin_range(v, idx);
+    append_sphere(
+        v,
+        idx,
+        mat4_trs_yxz([0.0, 0.0, 0.0], 0.0, 0.0, 0.0, [1.45, 0.82, 0.42]),
+        0.105,
+        12,
+        16,
+        PI,
+    );
+    let primary = end_range(s, v, idx);
+
+    // Accent: flared 4-sided tail fin + dorsal fin + hairclip pin bar
+    let s = begin_range(v, idx);
+    append_frustum(
+        v,
+        idx,
+        mat4_trs_yxz([0.16, 0.0, 0.0], 0.0, 0.0, -FRAC_PI_2, [1.0, 1.0, 0.45]),
+        0.0,
+        0.078,
+        0.11,
+        4,
+        false,
+        true,
+    );
+    append_sphere(
+        v,
+        idx,
+        mat4_trs_yxz([0.01, 0.08, 0.0], 0.0, 0.0, 0.0, [1.10, 0.55, 0.35]),
+        0.048,
+        8,
+        10,
+        PI,
+    );
+    let accent = end_range(s, v, idx);
+
+    // Detail: glossy dark fish eye bead
+    let s = begin_range(v, idx);
+    append_sphere(
+        v,
+        idx,
+        mat4_translation([-0.075, 0.015, 0.042]),
+        0.022,
+        8,
+        10,
+        PI,
+    );
+    let detail = end_range(s, v, idx);
+
+    AccessoryMeshParts3d {
+        primary,
+        accent,
+        detail,
+    }
+}
+
 fn build_chef_hat(v: &mut Vec<f32>, idx: &mut Vec<u16>) -> AccessoryMeshParts3d {
     // Primary: crisp chef headband + 5 puffy cloud pleats
     let s = begin_range(v, idx);
@@ -1032,6 +1138,63 @@ fn build_round_glasses(v: &mut Vec<f32>, idx: &mut Vec<u16>) -> AccessoryMeshPar
             mat4_translation([cx, dy_eye, dz_front - 0.003]),
             0.148,
             24,
+        );
+    }
+    let accent = end_range(s, v, idx);
+
+    AccessoryMeshParts3d {
+        primary,
+        accent,
+        detail: MeshRange::default(),
+    }
+}
+
+fn build_heart_blush(v: &mut Vec<f32>, idx: &mut Vec<u16>) -> AccessoryMeshParts3d {
+    // `anchors.face` sits at `head_mount` + `[0.0, 0.095, pear_surface_z(0.0, 0.095) + 0.026]`.
+    let face_anchor_y = 0.095_f32;
+    let face_anchor_z = pear_surface_z(0.0, face_anchor_y) + 0.026;
+    let cheek_head_y = -0.055_f32;
+    let dy = cheek_head_y - face_anchor_y;
+
+    // Primary: twin sculpted 3D heart cheek blush stickers conforming flush to left & right cheeks
+    let s = begin_range(v, idx);
+    for side in [-1.0_f32, 1.0] {
+        let cx = side * 0.310;
+        let dz = (pear_surface_z(cx, cheek_head_y) + 0.036) - face_anchor_z;
+        let cheek_parent = mat4_trs_yxz([cx, dy, dz], 0.05, side * 0.45, -side * 0.10, [1.0; 3]);
+
+        // Left & right plump heart lobes + tapered lower heart tip
+        for lobe_sign in [-1.0_f32, 1.0] {
+            let lobe_xf = mat4_mul(
+                cheek_parent,
+                mat4_trs_yxz(
+                    [lobe_sign * 0.024, 0.016, 0.0],
+                    0.0,
+                    0.0,
+                    -lobe_sign * 0.28,
+                    [0.86, 0.94, 0.40],
+                ),
+            );
+            append_sphere(v, idx, lobe_xf, 0.036, 10, 12, PI);
+        }
+        let tip_xf = mat4_mul(
+            cheek_parent,
+            mat4_trs_yxz([0.0, -0.016, 0.0], 0.0, 0.0, PI, [1.10, 1.0, 0.38]),
+        );
+        append_frustum(v, idx, tip_xf, 0.004, 0.045, 0.056, 12, true, true);
+    }
+    let primary = end_range(s, v, idx);
+
+    // Accent: sparkling golden star charm beside each heart sticker
+    let s = begin_range(v, idx);
+    for side in [-1.0_f32, 1.0] {
+        let cx = side * 0.310;
+        let dz = (pear_surface_z(cx, cheek_head_y) + 0.036) - face_anchor_z;
+        append_octahedron(
+            v,
+            idx,
+            mat4_translation([cx + side * 0.064, dy + 0.056, dz - 0.008]),
+            0.028,
         );
     }
     let accent = end_range(s, v, idx);
@@ -2110,6 +2273,45 @@ mod tests {
         assert!(
             bow_lean_x > bow_rest_x + 0.05,
             "red-bowtie must track live deformed neck anchor on spine lean ({bow_rest_x} -> {bow_lean_x})"
+        );
+
+        // 4. Guest 3D scene evaluates `fish-clip` + `heart-blush` + `headset` on `GUEST_CAT_WORLD_X`
+        //    anchors AND enables 3D `show_fish_tag` when `GuestPetScene.name_tag` is set!
+        let guest_state = kurocat_core::GuestPetState::new("KC-7K9M3P2", "糯米团", "calico", false);
+        let mut guest_ws = WardrobeState::default();
+        guest_ws.equip_slot(WardrobeSlot::HeadTop, Some("fish-clip".to_string()));
+        guest_ws.set_slot_color(WardrobeSlot::HeadTop, "#ff6699", Some("#ffe066"));
+        guest_ws.equip_slot(WardrobeSlot::Face, Some("heart-blush".to_string()));
+        guest_ws.set_headset_enabled(true);
+        let guest_scene = crate::renderer::RenderScene::Guest(
+            crate::renderer::GuestPetScene::new(guest_state)
+                .with_wardrobe(guest_ws.clone())
+                .with_name_tag("Tuanzi")
+                .with_name_tag_material(kurocat_core::NameTagMaterial::Gold),
+        );
+        let eval_guest = crate::egl3d::cat_mesh::evaluate_cat_frame_3d(&guest_scene, 315.0 / 330.0);
+        assert!(eval_guest.show_fish_tag);
+        assert!(eval_guest.show_collar);
+
+        let mut guest_draws = Vec::new();
+        evaluate_wardrobe_draws_3d(
+            &atlas,
+            &guest_ws,
+            &CatPose::default(),
+            &eval_guest.anchors,
+            &mut guest_draws,
+        );
+        assert!(
+            guest_draws
+                .iter()
+                .any(|d| d.range == atlas.fish_clip.primary),
+            "expected fish-clip primary 3D draw on Guest scene"
+        );
+        assert!(
+            guest_draws
+                .iter()
+                .any(|d| d.range == atlas.heart_blush.primary),
+            "expected heart-blush primary 3D draw on Guest scene"
         );
     }
 }

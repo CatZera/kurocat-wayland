@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use kurocat_core::{
-    CollarColor, ContextMenuState, GuestPetState, KeyboardOrientation, NameTagMaterial, PetState,
-    ProfileSettings, WardrobeState,
+    AccessoryLoadout, CollarColor, ContextMenuState, GuestPetState, KeyboardOrientation,
+    NameTagMaterial, PetState, ProfileSettings, WardrobeState,
 };
 use thiserror::Error;
 
@@ -522,6 +522,12 @@ pub struct GuestPetScene {
     pub opacity: f32,
     /// Show the visiting friend's `nick` name tag pill when non-empty.
     pub show_name_tag: bool,
+    /// Optional visible collar-hung fish name tag synced via Visit (`VisitCatAppearance.name_tag`).
+    pub name_tag: Option<String>,
+    /// Metallic / enamel material for the guest's collar-hung fish name tag.
+    pub name_tag_material: NameTagMaterial,
+    /// Equipped built-in **Wardrobe Loadout** synced from the visiting friend.
+    pub wardrobe: WardrobeState,
     /// Light/silver keyboard theme when `guest.prop == CompanionProp::Keyboard`.
     pub white_keyboard: bool,
     /// Desk keyboard orientation when `guest.prop == CompanionProp::Keyboard` (`"cat"` by default).
@@ -531,12 +537,24 @@ pub struct GuestPetScene {
 }
 
 impl GuestPetScene {
-    /// Construct a `GuestPetScene` around `guest` with full opacity and visible nickname pill.
+    /// Construct a `GuestPetScene` around `guest` with full opacity, visible nickname pill,
+    /// and any synced built-in wardrobe / collar fish name tag already present on `guest`.
     pub fn new(guest: GuestPetState) -> Self {
+        let name_tag = guest
+            .name_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let name_tag_material = guest.name_tag_material;
+        let wardrobe = WardrobeState::from_loadout(guest.wardrobe.clone());
         Self {
             guest,
             opacity: 1.0,
             show_name_tag: true,
+            name_tag,
+            name_tag_material,
+            wardrobe,
             white_keyboard: false,
             keyboard_orientation: KeyboardOrientation::Cat,
             inline_chat: None,
@@ -556,6 +574,43 @@ impl GuestPetScene {
     /// Toggle visibility of the visiting friend's nickname tag pill.
     pub fn with_show_name_tag(mut self, show_name_tag: bool) -> Self {
         self.show_name_tag = show_name_tag;
+        self
+    }
+
+    /// Display a visible collar-hung fish name tag on the visiting guest cat.
+    pub fn with_name_tag(mut self, name_tag: impl Into<String>) -> Self {
+        let trimmed = name_tag.into().trim().to_string();
+        self.name_tag = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    /// Set an optional collar-hung fish name tag on the visiting guest cat.
+    pub fn with_optional_name_tag(mut self, name_tag: Option<String>) -> Self {
+        self.name_tag = name_tag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Set the metallic / enamel material of the visiting guest cat's collar-hung fish name tag.
+    pub fn with_name_tag_material(mut self, material: NameTagMaterial) -> Self {
+        self.name_tag_material = material;
+        self
+    }
+
+    /// Attach a synced **Wardrobe Loadout** (`WardrobeState`) onto this guest scene.
+    pub fn with_wardrobe(mut self, wardrobe: WardrobeState) -> Self {
+        self.wardrobe = wardrobe;
+        self
+    }
+
+    /// Attach a synced [`AccessoryLoadout`] onto this guest scene.
+    pub fn with_loadout(mut self, loadout: AccessoryLoadout) -> Self {
+        self.wardrobe = WardrobeState::from_loadout(loadout);
         self
     }
 

@@ -10,9 +10,10 @@ use kurocat_core::keyboard::{
     KEYBOARD_KEYS_65, KEY_GRID_65_ROWS, KEY_GRID_65_UNITS,
 };
 use kurocat_core::{
-    BreedPalette, BreedPattern, CatPose, CollarColor, CompanionProp, FloatingKeyBubble,
-    GuestPetState, KeyboardOrientation, NameTagMaterial, PawSide, PetExpression, PetState, Rgba,
-    SpeechBubble, CANONICAL_CAT_HEIGHT, CANONICAL_CAT_TOP_Y,
+    builtin_accessory_meta, parse_hex_rgb_u8, BreedPalette, BreedPattern, CatPose, CollarColor,
+    CompanionProp, FloatingKeyBubble, GuestPetState, KeyboardOrientation, NameTagMaterial, PawSide,
+    PetExpression, PetState, Rgba, SpeechBubble, WardrobeSlot, WardrobeState, CANONICAL_CAT_HEIGHT,
+    CANONICAL_CAT_TOP_Y,
 };
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
@@ -482,6 +483,11 @@ impl SceneLayout {
         } else {
             None
         };
+        let fish_label = guest_scene
+            .name_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         Self::build(
             cat_cx,
             pose,
@@ -490,7 +496,7 @@ impl SceneLayout {
             keyboard_quad,
             None,
             guest_scene.keyboard_orientation,
-            None,
+            fish_label,
             guest_name_tag_rect,
         )
     }
@@ -818,6 +824,7 @@ pub(crate) fn hit_test_main(
         logical_y,
         logical_w,
         logical_h,
+        &main.wardrobe,
         || SceneLayout::from_main(main),
         |layout, dx, dy| point_in_main_forelimbs(main, layout, dx, dy),
     )
@@ -837,6 +844,7 @@ pub(crate) fn hit_test_guest(
         logical_y,
         logical_w,
         logical_h,
+        &guest.wardrobe,
         || SceneLayout::from_guest(guest),
         |layout, dx, dy| point_in_guest_forelimbs(guest, layout, dx, dy),
     )
@@ -864,6 +872,7 @@ fn hit_test_layout(
     logical_y: f32,
     logical_w: f32,
     logical_h: f32,
+    wardrobe: &WardrobeState,
     build_layout: impl FnOnce() -> SceneLayout,
     in_forelimbs: impl FnOnce(&SceneLayout, f32, f32) -> bool,
 ) -> HitZone {
@@ -944,13 +953,16 @@ fn hit_test_layout(
         return HitZone::Tail;
     }
 
-    // 6. Head & rounded ears zone (forehead, cheeks above jaw, and both live rounded ears)
-    if point_in_cat_head(&layout, dx, dy) {
+    // 6. Head & rounded ears zone (forehead, cheeks above jaw, rounded ears, and equipped hats/headset)
+    if point_in_cat_head(&layout, dx, dy) || point_in_head_wardrobe_2d(&layout, wardrobe, dx, dy) {
         return HitZone::Head;
     }
 
-    // 7. Continuous pear-shaped mochi torso, forelimbs & hind paws
-    if point_in_cat_torso(&layout, dx, dy) || in_forelimbs(&layout, dx, dy) {
+    // 7. Continuous pear-shaped mochi torso, forelimbs, hind paws & neckwear
+    if point_in_cat_torso(&layout, dx, dy)
+        || in_forelimbs(&layout, dx, dy)
+        || point_in_neck_wardrobe_2d(&layout, wardrobe, dx, dy)
+    {
         return HitZone::Body;
     }
 
@@ -1398,6 +1410,7 @@ pub(crate) fn for_each_scene_analytic_primitive(
 
             emit_arm_and_paw_analytic(&mut emit, layout.left_shoulder, left_paw, -1.0);
             emit_arm_and_paw_analytic(&mut emit, layout.right_shoulder, right_paw, 1.0);
+            emit_wardrobe_2d_analytic(&mut emit, &layout, &main.wardrobe);
 
             if main.show_key_bubbles && !pet.key_bubbles.is_empty() {
                 emit_floating_key_bubbles_analytic(&mut emit, &pet.key_bubbles);
@@ -1476,6 +1489,7 @@ pub(crate) fn for_each_scene_analytic_primitive(
                 ForepawTarget::grounded(r_pt, r_pulse),
                 1.0,
             );
+            emit_wardrobe_2d_analytic(&mut emit, &layout, &guest_scene.wardrobe);
 
             if guest.show_guest_typing && guest.typing_badge_alpha() > 0.004 {
                 emit_inflated_pill(&mut emit, TYPING_BADGE_DESIGN_RECT, 0.8, 12.7);
@@ -1985,6 +1999,10 @@ pub(crate) fn has_active_scene_overlays(scene: &RenderScene) -> bool {
                 || guest.chat_bubble.is_some()
                 || guest_scene.inline_chat.is_some()
                 || (guest_scene.show_name_tag && !guest.nick.trim().is_empty())
+                || guest_scene
+                    .name_tag
+                    .as_deref()
+                    .is_some_and(|tag| !tag.trim().is_empty())
         }
     }
 }
@@ -2005,7 +2023,7 @@ fn draw_scene_overlays(
             draw_main_scene_overlays(pixmap, text_engine, main, layout, vp, true)
         }
         RenderScene::Guest(guest_scene) => {
-            draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp)
+            draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp, true)
         }
     }
 }
@@ -2071,6 +2089,7 @@ fn draw_guest_scene_overlays(
     guest_scene: &GuestPetScene,
     layout: &SceneLayout,
     vp: &ViewportTransform,
+    include_guest_fish_tag_label: bool,
 ) -> bool {
     let palette = &layout.palette;
     let guest = &guest_scene.guest;
@@ -2113,6 +2132,26 @@ fn draw_guest_scene_overlays(
             vp,
         );
         drew_any = true;
+    }
+    if include_guest_fish_tag_label {
+        if let (Some(tag), Some(fish)) = (
+            guest_scene
+                .name_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            layout.collar_fish_tag,
+        ) {
+            draw_fish_tag_engraved_label(
+                pixmap,
+                text_engine,
+                fish,
+                tag,
+                guest_scene.name_tag_material,
+                vp,
+            );
+            drew_any = true;
+        }
     }
 
     drew_any
@@ -2293,6 +2332,9 @@ fn draw_main_scene(
         );
     }
 
+    // 5aa. Built-in 2D/3D **Wardrobe Loadout** accessories (12 slotted items + neon gaming `headset`)
+    draw_wardrobe_2d(pixmap, layout, &main.wardrobe, xf);
+
     // 5b..7. Shared 2D overlays (floating keycap bubbles, speech bubble, inline-chat composer)
     let _ = draw_main_scene_overlays(pixmap, text_engine, main, layout, vp, false);
 
@@ -2347,20 +2389,28 @@ fn draw_guest_scene(
         xf,
     );
 
-    // 5a. Optional guest collar & tiny bell
-    if layout.collar_color != CollarColor::None {
+    // 5a. Optional guest collar, tiny bell, and synced fish-shaped pendulum name tag
+    let fish_label = guest_scene
+        .name_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if layout.collar_color != CollarColor::None || fish_label.is_some() {
         draw_collar_and_fish_tag(
             pixmap,
             text_engine,
             layout,
-            None,
-            NameTagMaterial::Silver,
+            fish_label,
+            guest_scene.name_tag_material,
             vp,
         );
     }
 
+    // 5aa. Synced built-in 2D/3D **Wardrobe Loadout** accessories + `headset` on visiting guest cat
+    draw_wardrobe_2d(pixmap, layout, &guest_scene.wardrobe, xf);
+
     // 6..8. Shared 2D overlays (Guest Typing Feedback badge, chat bubble, inline chat / nickname pill)
-    let _ = draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp);
+    let _ = draw_guest_scene_overlays(pixmap, text_engine, guest_scene, layout, vp, false);
 
     let opacity = if guest_scene.opacity.is_finite() {
         guest_scene.opacity.clamp(0.05, 1.0)
@@ -3627,6 +3677,1099 @@ fn draw_collar_and_fish_tag(
         xf,
     );
     fill_circle(pixmap, pivot.0, pivot.1 + 1.0, 0.85, strap_edge, xf);
+}
+
+// ---------------------------------------------------------------------------
+// 2D Built-In Wardrobe Loadout (12 Official Slotted Accessories + Headset)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct LocalFrame2d {
+    origin: (f32, f32),
+    sin_a: f32,
+    cos_a: f32,
+    scale: f32,
+}
+
+impl LocalFrame2d {
+    #[inline]
+    fn new(origin: (f32, f32), angle_rad: f32, scale: f32) -> Self {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        Self {
+            origin,
+            sin_a,
+            cos_a,
+            scale: scale.clamp(0.5, 1.8),
+        }
+    }
+
+    #[inline]
+    fn child(self, lx: f32, ly: f32, d_angle: f32) -> Self {
+        let mapped = self.map_pt(lx, ly);
+        let base_ang = self.sin_a.atan2(self.cos_a);
+        Self::new(mapped, base_ang + d_angle, self.scale)
+    }
+
+    #[inline]
+    fn skia_transform(self, viewport_xf: Transform) -> Transform {
+        let sc = self.scale;
+        let local_xf = Transform::from_row(
+            sc * self.cos_a,
+            sc * self.sin_a,
+            -sc * self.sin_a,
+            sc * self.cos_a,
+            self.origin.0,
+            self.origin.1,
+        );
+        local_xf.post_concat(viewport_xf)
+    }
+
+    #[inline]
+    fn map_pt(self, lx: f32, ly: f32) -> (f32, f32) {
+        let sx = lx * self.scale;
+        let sy = ly * self.scale;
+        (
+            self.origin.0 + sx * self.cos_a - sy * self.sin_a,
+            self.origin.1 + sx * self.sin_a + sy * self.cos_a,
+        )
+    }
+
+    #[inline]
+    fn unmap_pt(self, dx: f32, dy: f32) -> (f32, f32) {
+        let ox = dx - self.origin.0;
+        let oy = dy - self.origin.1;
+        let inv_s = 1.0 / self.scale.max(0.1);
+        (
+            (ox * self.cos_a + oy * self.sin_a) * inv_s,
+            (-ox * self.sin_a + oy * self.cos_a) * inv_s,
+        )
+    }
+}
+
+#[inline]
+fn hex_to_rgba(raw: &str, fallback: Rgba) -> Rgba {
+    match parse_hex_rgb_u8(raw) {
+        Some([r, g, b]) => [r, g, b, 0xFF],
+        None => fallback,
+    }
+}
+
+#[inline]
+fn safe_analytic_pt(pt: (f32, f32), radius: f32) -> (f32, f32) {
+    let min_x = (9.5 + radius).min(150.0);
+    let max_x = (CANONICAL_LOGICAL_WIDTH - 9.5 - radius).max(165.0);
+    (pt.0.clamp(min_x, max_x), pt.1.clamp(2.0, 322.0))
+}
+
+#[inline]
+fn emit_safe_capsule(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    frame: LocalFrame2d,
+    a: (f32, f32),
+    b: (f32, f32),
+    local_radius: f32,
+) {
+    let r = (local_radius * frame.scale).clamp(1.0, 28.0);
+    let da = safe_analytic_pt(frame.map_pt(a.0, a.1), r);
+    let db = safe_analytic_pt(frame.map_pt(b.0, b.1), r);
+    emit(AnalyticPrimitive::Capsule {
+        a: da,
+        b: db,
+        radius: r,
+    });
+}
+
+#[inline]
+fn emit_safe_triangle(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    frame: LocalFrame2d,
+    pts: [(f32, f32); 3],
+) {
+    emit(AnalyticPrimitive::Triangle {
+        pts: [
+            safe_analytic_pt(frame.map_pt(pts[0].0, pts[0].1), 1.5),
+            safe_analytic_pt(frame.map_pt(pts[1].0, pts[1].1), 1.5),
+            safe_analytic_pt(frame.map_pt(pts[2].0, pts[2].1), 1.5),
+        ],
+    });
+}
+
+#[inline]
+fn headset_frame_2d(layout: &SceneLayout, wardrobe: &WardrobeState) -> LocalFrame2d {
+    let ht = wardrobe.headset_transform();
+    let base = layout.head_pt(layout.parallax.0 * 0.25 + ht.x * 32.0, -ht.y * 32.0);
+    LocalFrame2d::new(base, layout.pose.head_tilt, ht.scale)
+}
+
+#[inline]
+fn head_top_frame_2d(layout: &SceneLayout, wardrobe: &WardrobeState) -> LocalFrame2d {
+    let ht = wardrobe.slot_transform(WardrobeSlot::HeadTop);
+    let breath_bob = -layout.pose.breath_wave * 0.8;
+    let base = layout.head_pt(
+        layout.parallax.0 * 0.25 + ht.x * 34.0,
+        -22.5 + breath_bob - ht.y * 34.0,
+    );
+    LocalFrame2d::new(base, layout.pose.head_tilt, ht.scale)
+}
+
+#[inline]
+fn face_frame_2d(layout: &SceneLayout, wardrobe: &WardrobeState) -> LocalFrame2d {
+    let ft = wardrobe.slot_transform(WardrobeSlot::Face);
+    let base = layout.face_pt(ft.x * 30.0, 1.2 - ft.y * 28.0);
+    LocalFrame2d::new(base, layout.pose.head_tilt, ft.scale)
+}
+
+#[inline]
+fn neck_frame_2d(layout: &SceneLayout, wardrobe: &WardrobeState) -> (LocalFrame2d, f32) {
+    let nl = layout.left_pts[3];
+    let nr = layout.right_pts[3];
+    let dx = nr.0 - nl.0;
+    let dy = nr.1 - nl.1;
+    let neck_hw = (dx.hypot(dy) * 0.5).clamp(30.0, 48.0);
+    let base_angle =
+        dy.atan2(dx.max(1.0)) + layout.pose.tag_swing_angle * 0.14 + layout.pose.typing_sway * 0.03;
+    let nt = wardrobe.slot_transform(WardrobeSlot::Neck);
+    let (sin_n, cos_n) = base_angle.sin_cos();
+    let ox = nt.x * 26.0;
+    let oy = -nt.y * 24.0;
+    let origin = (
+        (nl.0 + nr.0) * 0.5 + ox * cos_n - oy * sin_n,
+        (nl.1 + nr.1) * 0.5 + 3.2 + ox * sin_n + oy * cos_n,
+    );
+    (LocalFrame2d::new(origin, base_angle, nt.scale), neck_hw)
+}
+
+fn emit_wardrobe_2d_analytic(
+    emit: &mut impl FnMut(AnalyticPrimitive),
+    layout: &SceneLayout,
+    wardrobe: &WardrobeState,
+) {
+    if !wardrobe.has_any_equipped() {
+        return;
+    }
+
+    let ws = layout.width_scale;
+    let pose = &layout.pose;
+    let subtle_sway = -pose.typing_sway * 0.032 - pose.scruff_swing.clamp(-1.5, 1.5) * 0.025;
+
+    if wardrobe.headset_enabled() {
+        let hf = headset_frame_2d(layout, wardrobe);
+        let cx = 44.2 * ws;
+        emit_safe_capsule(emit, hf, (-cx, 0.0), (-36.0 * ws, -20.5), 6.2);
+        emit_safe_capsule(emit, hf, (-36.0 * ws, -20.5), (0.0, -32.0), 6.4);
+        emit_safe_capsule(emit, hf, (0.0, -32.0), (36.0 * ws, -20.5), 6.4);
+        emit_safe_capsule(emit, hf, (36.0 * ws, -20.5), (cx, 0.0), 6.2);
+        for sign in [-1.0_f32, 1.0] {
+            emit_safe_capsule(emit, hf, (sign * cx, -10.5), (sign * cx, 13.5), 8.2);
+        }
+        emit_safe_capsule(emit, hf, (-42.0 * ws, 11.5), (-20.0, 19.5), 5.0);
+    }
+
+    if let Some(head_id) = wardrobe
+        .equipped_slot(WardrobeSlot::HeadTop)
+        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop))
+    {
+        let crown_f = head_top_frame_2d(layout, wardrobe);
+        match head_id {
+            "witch-hat" => {
+                let f = crown_f.child(0.0, 0.0, -0.08 + subtle_sway);
+                emit_safe_capsule(emit, f, (-32.0, 2.0), (32.0, 2.0), 9.5);
+                emit_safe_triangle(emit, f, [(-22.0, 2.0), (11.5, -43.0), (22.0, 2.0)]);
+                emit_safe_capsule(emit, f, (-3.0, -18.0), (11.5, -42.0), 6.8);
+            }
+            "beret" => {
+                let f = crown_f.child(4.5, -2.0, 0.15 + subtle_sway);
+                emit_safe_capsule(emit, f, (-19.0, 0.0), (19.0, 0.0), 14.5);
+                emit_safe_capsule(emit, f, (0.0, -12.0), (3.0, -20.0), 4.2);
+            }
+            "sprout" => {
+                let sway_ang = (pose.elapsed_secs * 3.12).sin() * 0.095
+                    - pose.head_tilt * 0.28
+                    - pose.typing_sway * 0.20;
+                let f = crown_f.child(0.0, 0.0, sway_ang);
+                emit_safe_capsule(emit, f, (0.0, 3.0), (0.0, -19.0), 4.2);
+                emit_safe_capsule(emit, f, (-15.5, -19.5), (15.5, -19.5), 7.8);
+            }
+            "halo" => {
+                let hover_y = -20.5 + (pose.elapsed_secs * 2.6).sin() * 2.8;
+                let f = crown_f.child(0.0, hover_y, -pose.head_tilt * 0.15);
+                emit_safe_capsule(emit, f, (-18.5, 0.0), (18.5, 0.0), 8.6);
+            }
+            "straw-hat" => {
+                let f = crown_f.child(0.0, 0.0, -0.04 + subtle_sway);
+                emit_safe_capsule(emit, f, (-33.5, 2.5), (33.5, 2.5), 9.8);
+                emit_safe_capsule(emit, f, (-12.5, -9.0), (12.5, -9.0), 13.5);
+            }
+            "fish-clip" => {
+                let f = crown_f.child(22.5 * ws, 3.5, 0.36 + subtle_sway);
+                emit_safe_capsule(emit, f, (-9.0, 0.0), (16.5, 0.0), 9.2);
+            }
+            "chef-hat" => {
+                let f = crown_f.child(0.0, -1.5, 0.03 + subtle_sway);
+                emit_safe_capsule(emit, f, (-14.0, -5.0), (14.0, -5.0), 9.5);
+                emit_safe_capsule(emit, f, (-13.5, -16.5), (13.5, -16.5), 13.2);
+                emit_safe_capsule(emit, f, (0.0, -21.0), (0.0, -21.0), 15.2);
+            }
+            "bucket-hat" => {
+                let f = crown_f.child(0.0, 1.5, -0.05 + subtle_sway);
+                emit_safe_capsule(emit, f, (-30.0, 6.0), (30.0, 6.0), 7.8);
+                emit_safe_capsule(emit, f, (-19.0, -8.0), (19.0, -8.0), 10.2);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(face_id) = wardrobe
+        .equipped_slot(WardrobeSlot::Face)
+        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::Face))
+    {
+        let ff = face_frame_2d(layout, wardrobe);
+        let eye_x = 0.37 * 45.0 * ws;
+        match face_id {
+            "pixel-shades" => {
+                emit_safe_capsule(emit, ff, (-34.0 * ws, -2.0), (34.0 * ws, -2.0), 10.8);
+            }
+            "round-glasses" => {
+                emit_safe_capsule(emit, ff, (-eye_x, 0.0), (eye_x, 0.0), 14.2);
+                emit_safe_capsule(emit, ff, (-40.0 * ws, -1.0), (40.0 * ws, -1.0), 3.6);
+            }
+            "heart-blush" => {
+                for sign in [-1.0_f32, 1.0] {
+                    emit_safe_capsule(
+                        emit,
+                        ff,
+                        (sign * 26.5 * ws, 10.8),
+                        (sign * 33.0 * ws, 6.0),
+                        8.2,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if wardrobe.equipped_slot(WardrobeSlot::Neck) == Some("red-bowtie") {
+        let (nf, neck_hw) = neck_frame_2d(layout, wardrobe);
+        let strap_x = (neck_hw - 5.0) / nf.scale.max(0.75);
+        emit_safe_capsule(emit, nf, (-strap_x, -1.0), (strap_x, -1.0), 5.6);
+        emit_safe_capsule(emit, nf, (-13.5, 1.8), (13.5, 1.8), 9.6);
+    }
+}
+
+fn point_in_head_wardrobe_2d(
+    layout: &SceneLayout,
+    wardrobe: &WardrobeState,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    let ws = layout.width_scale;
+    if wardrobe.headset_enabled() {
+        let hf = headset_frame_2d(layout, wardrobe);
+        let p = hf.unmap_pt(dx, dy);
+        let cx = 44.2 * ws;
+        for sign in [-1.0_f32, 1.0] {
+            if dist_sq_to_segment(p, (sign * cx, -11.0), (sign * cx, 14.0)) <= 8.5 * 8.5 {
+                return true;
+            }
+        }
+        if dist_sq_to_segment(p, (-36.0 * ws, -20.5), (0.0, -32.0)) <= 7.0 * 7.0
+            || dist_sq_to_segment(p, (0.0, -32.0), (36.0 * ws, -20.5)) <= 7.0 * 7.0
+        {
+            return true;
+        }
+    }
+
+    if let Some(head_id) = wardrobe
+        .equipped_slot(WardrobeSlot::HeadTop)
+        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop))
+    {
+        let subtle_sway =
+            -layout.pose.typing_sway * 0.032 - layout.pose.scruff_swing.clamp(-1.5, 1.5) * 0.025;
+        let crown_f = head_top_frame_2d(layout, wardrobe);
+        let hit = match head_id {
+            "witch-hat" => {
+                let p = crown_f
+                    .child(0.0, 0.0, -0.08 + subtle_sway)
+                    .unmap_pt(dx, dy);
+                point_in_triangle(p, [(-24.0, 3.0), (11.5, -43.0), (24.0, 3.0)])
+                    || dist_sq_to_segment(p, (-32.0, 2.0), (32.0, 2.0)) <= 9.0 * 9.0
+            }
+            "beret" => {
+                let p = crown_f
+                    .child(4.5, -2.0, 0.15 + subtle_sway)
+                    .unmap_pt(dx, dy);
+                (p.0 / 32.0).powi(2) + (p.1 / 14.5).powi(2) <= 1.0
+            }
+            "sprout" => {
+                let sway_ang = (layout.pose.elapsed_secs * 3.12).sin() * 0.095
+                    - layout.pose.head_tilt * 0.28
+                    - layout.pose.typing_sway * 0.20;
+                let p = crown_f.child(0.0, 0.0, sway_ang).unmap_pt(dx, dy);
+                dist_sq_to_segment(p, (0.0, 3.0), (0.0, -19.0)) <= 5.0 * 5.0
+                    || dist_sq_to_segment(p, (-16.0, -19.5), (16.0, -19.5)) <= 7.5 * 7.5
+            }
+            "halo" => {
+                let hover_y = -20.5 + (layout.pose.elapsed_secs * 2.6).sin() * 2.8;
+                let p = crown_f
+                    .child(0.0, hover_y, -layout.pose.head_tilt * 0.15)
+                    .unmap_pt(dx, dy);
+                (p.0 / 25.5).powi(2) + (p.1 / 8.8).powi(2) <= 1.0
+            }
+            "straw-hat" => {
+                let p = crown_f
+                    .child(0.0, 0.0, -0.04 + subtle_sway)
+                    .unmap_pt(dx, dy);
+                (p.0 / 42.0).powi(2) + ((p.1 - 2.5) / 9.5).powi(2) <= 1.0
+                    || (p.0 / 22.5).powi(2) + ((p.1 + 3.0) / 19.5).powi(2) <= 1.0
+            }
+            "fish-clip" => {
+                let p = crown_f
+                    .child(22.5 * ws, 3.5, 0.36 + subtle_sway)
+                    .unmap_pt(dx, dy);
+                dist_sq_to_segment(p, (-9.0, 0.0), (17.0, 0.0)) <= 8.8 * 8.8
+            }
+            "chef-hat" => {
+                let p = crown_f
+                    .child(0.0, -1.5, 0.03 + subtle_sway)
+                    .unmap_pt(dx, dy);
+                dist_sq_to_segment(p, (-13.5, -16.5), (13.5, -16.5)) <= 13.0 * 13.0
+                    || dist_sq_to_segment(p, (-14.0, -5.0), (14.0, -5.0)) <= 9.5 * 9.5
+                    || (p.0 * p.0 + (p.1 + 21.0).powi(2)) <= 15.0 * 15.0
+            }
+            "bucket-hat" => {
+                let p = crown_f
+                    .child(0.0, 1.5, -0.05 + subtle_sway)
+                    .unmap_pt(dx, dy);
+                p.0.abs() <= 37.0 && (-17.5..=11.0).contains(&p.1)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+
+    if let Some(face_id) = wardrobe
+        .equipped_slot(WardrobeSlot::Face)
+        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::Face))
+    {
+        let p = face_frame_2d(layout, wardrobe).unmap_pt(dx, dy);
+        let hit = match face_id {
+            "pixel-shades" => p.0.abs() <= 36.0 * ws && (-11.0..=8.0).contains(&p.1),
+            "round-glasses" => {
+                let eye_x = 0.37 * 45.0 * ws;
+                dist_sq_to_segment(p, (-eye_x, 0.0), (eye_x, 0.0)) <= 14.0 * 14.0
+            }
+            "heart-blush" => {
+                dist_sq_to_segment(p, (-27.0 * ws, 11.0), (-33.0 * ws, 6.0)) <= 8.0 * 8.0
+                    || dist_sq_to_segment(p, (27.0 * ws, 11.0), (33.0 * ws, 6.0)) <= 8.0 * 8.0
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn point_in_neck_wardrobe_2d(
+    layout: &SceneLayout,
+    wardrobe: &WardrobeState,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    if wardrobe.equipped_slot(WardrobeSlot::Neck) == Some("red-bowtie") {
+        let (nf, _) = neck_frame_2d(layout, wardrobe);
+        let p = nf.unmap_pt(dx, dy);
+        return dist_sq_to_segment(p, (-14.0, 1.8), (14.0, 1.8)) <= 9.5 * 9.5;
+    }
+    false
+}
+
+/// Draw all equipped built-in 2D/3D **Wardrobe Loadout** items (`neck`, `headset`, `face`, `headTop`)
+/// onto `pixmap`, honoring slot colors, clamped `(x, y, scale)` transforms, and live [`CatPose`] kinematics.
+fn draw_wardrobe_2d(
+    pixmap: &mut Pixmap,
+    layout: &SceneLayout,
+    wardrobe: &WardrobeState,
+    viewport_xf: Transform,
+) {
+    if !wardrobe.has_any_equipped() {
+        return;
+    }
+
+    // 1. Neckwear (`red-bowtie`)
+    if wardrobe.equipped_slot(WardrobeSlot::Neck) == Some("red-bowtie") {
+        let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::Neck);
+        let col = hex_to_rgba(&col_hex, [0xD9, 0x3B, 0x48, 0xFF]);
+        let acc = hex_to_rgba(&acc_hex, [0xF5, 0xC8, 0x42, 0xFF]);
+        let (nf, neck_hw) = neck_frame_2d(layout, wardrobe);
+        draw_red_bowtie_2d(pixmap, nf, neck_hw, col, acc, viewport_xf);
+    }
+
+    // 2. Neon Gaming Headset (`headset: true`)
+    if wardrobe.headset_enabled() {
+        let hf = headset_frame_2d(layout, wardrobe);
+        draw_headset_2d(
+            pixmap,
+            hf,
+            layout.width_scale,
+            layout.pose.elapsed_secs,
+            viewport_xf,
+        );
+    }
+
+    // 3. Facewear (`pixel-shades`, `round-glasses`, `heart-blush`)
+    if let Some(face_id) = wardrobe
+        .equipped_slot(WardrobeSlot::Face)
+        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::Face))
+    {
+        let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::Face);
+        let ff = face_frame_2d(layout, wardrobe);
+        draw_face_accessory_2d(
+            pixmap,
+            ff,
+            face_id,
+            &col_hex,
+            &acc_hex,
+            layout.width_scale,
+            viewport_xf,
+        );
+    }
+
+    // 4. HeadTop Hats & Clips (`witch-hat`, `beret`, `sprout`, `halo`, `straw-hat`, `fish-clip`, `chef-hat`, `bucket-hat`)
+    if let Some(head_id) = wardrobe
+        .equipped_slot(WardrobeSlot::HeadTop)
+        .filter(|id| builtin_accessory_meta(id).is_some_and(|m| m.slot == WardrobeSlot::HeadTop))
+    {
+        let (col_hex, acc_hex) = wardrobe.effective_slot_colors(WardrobeSlot::HeadTop);
+        let col = hex_to_rgba(&col_hex, [0x2D, 0x21, 0x4A, 0xFF]);
+        let acc = hex_to_rgba(&acc_hex, [0xF5, 0xC8, 0x42, 0xFF]);
+        let crown_f = head_top_frame_2d(layout, wardrobe);
+        draw_head_top_accessory_2d(pixmap, crown_f, head_id, col, acc, layout, viewport_xf);
+    }
+}
+
+fn draw_red_bowtie_2d(
+    pixmap: &mut Pixmap,
+    nf: LocalFrame2d,
+    neck_hw: f32,
+    col: Rgba,
+    acc: Rgba,
+    viewport_xf: Transform,
+) {
+    let xf = nf.skia_transform(viewport_xf);
+    let edge_x = ((neck_hw - 4.2) / nf.scale.max(0.75)).clamp(20.0, 44.0);
+    let dark_edge = with_alpha(darken_rgba(col, 48), 225);
+    let turn_ctrl_x = (layout_turn_from_angle(nf.sin_a) * 4.0).clamp(-7.5, 7.5);
+
+    // Snug curved velvet neck band
+    let mut strap = PathBuilder::new();
+    strap.move_to(-edge_x, -3.2);
+    strap.quad_to(turn_ctrl_x, 5.2, edge_x, -3.2);
+    if let Some(p) = strap.finish() {
+        stroke_path(pixmap, &p, dark_edge, 4.8, LineCap::Round, xf, None);
+        stroke_path(pixmap, &p, col, 3.2, LineCap::Round, xf, None);
+    }
+
+    // Soft chest drop shadow behind twin velvet wings
+    fill_ellipse(pixmap, 0.0, 3.6, 15.5, 6.2, [0x0A, 0x0C, 0x14, 0x36], xf);
+
+    // Twin lower ribbon tails
+    for sign in [-1.0_f32, 1.0] {
+        let mut tail = PathBuilder::new();
+        tail.move_to(0.0, 1.8);
+        tail.line_to(sign * 8.2, 10.6);
+        tail.line_to(sign * 3.0, 11.4);
+        tail.close();
+        if let Some(tp) = tail.finish() {
+            fill_path(pixmap, &tp, darken_rgba(col, 18), xf, None);
+            stroke_path(pixmap, &tp, dark_edge, 1.15, LineCap::Round, xf, None);
+        }
+    }
+
+    // Sculpted left & right bow wings + inner pleat creases
+    let highlight = with_alpha(lighten_rgba(col, 40), 150);
+    for sign in [-1.0_f32, 1.0] {
+        let mut wing = PathBuilder::new();
+        wing.move_to(0.0, 1.8);
+        wing.cubic_to(sign * 6.5, -5.8, sign * 14.8, -7.2, sign * 16.0, -2.4);
+        wing.quad_to(sign * 17.2, 1.8, sign * 15.8, 6.2);
+        wing.cubic_to(sign * 14.4, 9.6, sign * 6.5, 7.6, 0.0, 1.8);
+        wing.close();
+        if let Some(wp) = wing.finish() {
+            fill_path(pixmap, &wp, col, xf, None);
+            stroke_path(pixmap, &wp, dark_edge, 1.35, LineCap::Round, xf, None);
+        }
+        draw_line(
+            pixmap,
+            (sign * 3.2, 1.8),
+            (sign * 11.2, 0.2),
+            highlight,
+            1.1,
+            xf,
+        );
+    }
+
+    // Metallic / accent center knot + specular glint
+    let acc_rim = with_alpha(darken_rgba(acc, 52), 235);
+    fill_and_stroke_circle(pixmap, 0.0, 1.8, 4.3, acc, acc_rim, 1.2, xf);
+    fill_circle(
+        pixmap,
+        -1.2,
+        0.6,
+        1.25,
+        with_alpha(lighten_rgba(acc, 60), 215),
+        xf,
+    );
+}
+
+#[inline]
+fn layout_turn_from_angle(sin_a: f32) -> f32 {
+    sin_a.clamp(-0.5, 0.5)
+}
+
+fn draw_headset_2d(
+    pixmap: &mut Pixmap,
+    hf: LocalFrame2d,
+    width_scale: f32,
+    elapsed_secs: f32,
+    viewport_xf: Transform,
+) {
+    let xf = hf.skia_transform(viewport_xf);
+    let cx = 44.2 * width_scale;
+    let pulse = 0.5 + 0.5 * (elapsed_secs * 3.0).sin();
+    let led_col = blend_rgba([0xB9, 0xE6, 0x2E, 0xFF], [0x52, 0xF7, 0xD4, 0xFF], pulse);
+
+    // 1. Over-crown headband arch + soft inner cushion highlight
+    let mut arch = PathBuilder::new();
+    arch.move_to(-cx, -2.0);
+    arch.cubic_to(-cx * 0.96, -24.5, -18.5, -34.0, 0.0, -34.0);
+    arch.cubic_to(18.5, -34.0, cx * 0.96, -24.5, cx, -2.0);
+    if let Some(ap) = arch.finish() {
+        stroke_path(
+            pixmap,
+            &ap,
+            [0x17, 0x1B, 0x26, 0xF5],
+            7.4,
+            LineCap::Round,
+            xf,
+            None,
+        );
+        stroke_path(
+            pixmap,
+            &ap,
+            [0x32, 0x3A, 0x4C, 0xFF],
+            5.4,
+            LineCap::Round,
+            xf,
+            None,
+        );
+    }
+
+    let mut cushion = PathBuilder::new();
+    cushion.move_to(-22.0 * width_scale, -28.0);
+    cushion.quad_to(0.0, -33.2, 22.0 * width_scale, -28.0);
+    if let Some(cp) = cushion.finish() {
+        stroke_path(
+            pixmap,
+            &cp,
+            [0x6A, 0x77, 0x91, 0xD8],
+            1.8,
+            LineCap::Round,
+            xf,
+            None,
+        );
+    }
+
+    // 2. Curved flexible microphone boom on viewer-left + glowing cyan tip LED
+    let mut boom = PathBuilder::new();
+    boom.move_to(-cx + 1.5, 11.5);
+    boom.quad_to(-cx + 6.5, 22.8, -20.5, 19.6);
+    if let Some(bp) = boom.finish() {
+        stroke_path(
+            pixmap,
+            &bp,
+            [0x22, 0x27, 0x36, 0xFF],
+            2.5,
+            LineCap::Round,
+            xf,
+            None,
+        );
+    }
+    fill_and_stroke_circle(
+        pixmap,
+        -19.6,
+        19.5,
+        2.6,
+        [0x52, 0xF7, 0xD4, 0xFF],
+        [0x14, 0x18, 0x22, 0xEA],
+        0.95,
+        xf,
+    );
+
+    // 3. Left & right sculpted ear cups with metallic yokes & breathing neon LED rings
+    for sign in [-1.0_f32, 1.0] {
+        let ex = sign * cx;
+        draw_line(
+            pixmap,
+            (ex - sign * 0.8, -15.5),
+            (ex, -10.5),
+            [0xAE, 0xBA, 0xCF, 0xFF],
+            2.4,
+            xf,
+        );
+        fill_and_stroke_rounded_rect(
+            pixmap,
+            DesignRect::new(ex - 6.2, -12.5, 12.4, 27.6),
+            5.4,
+            [0x26, 0x2C, 0x3A, 0xFF],
+            [0x12, 0x15, 0x1E, 0xF5],
+            1.45,
+            xf,
+        );
+        stroke_rounded_rect(
+            pixmap,
+            DesignRect::new(ex - 3.6, -8.2, 7.2, 19.0),
+            3.4,
+            led_col,
+            1.85,
+            xf,
+        );
+    }
+}
+
+fn draw_face_accessory_2d(
+    pixmap: &mut Pixmap,
+    ff: LocalFrame2d,
+    id: &str,
+    col_hex: &str,
+    acc_hex: &str,
+    width_scale: f32,
+    viewport_xf: Transform,
+) {
+    let xf = ff.skia_transform(viewport_xf);
+    let eye_x = 0.37 * 45.0 * width_scale;
+
+    match id {
+        "pixel-shades" => {
+            let frame_col = hex_to_rgba(col_hex, [0x11, 0x12, 0x18, 0xFF]);
+            let glint_col = hex_to_rgba(acc_hex, [0xFF, 0xFF, 0xFF, 0xFF]);
+            let rim_col = with_alpha(lighten_rgba(frame_col, 62), 160);
+
+            // Side temple arms + crisp pixel brow bar
+            let brow_w = 68.0 * width_scale;
+            fill_and_stroke_rounded_rect(
+                pixmap,
+                DesignRect::new(-brow_w * 0.5, -10.8, brow_w, 5.4),
+                0.8,
+                frame_col,
+                rim_col,
+                1.05,
+                xf,
+            );
+            for sign in [-1.0_f32, 1.0] {
+                draw_line(
+                    pixmap,
+                    (sign * brow_w * 0.5, -8.2),
+                    (sign * 41.0 * width_scale, -5.8),
+                    frame_col,
+                    2.8,
+                    xf,
+                );
+                let cx = sign * eye_x;
+                for (w, y, h) in [(25.6, -5.6, 5.6), (20.4, -0.2, 5.0), (14.4, 4.6, 4.2)] {
+                    fill_rounded_rect(
+                        pixmap,
+                        DesignRect::new(cx - w * 0.5, y, w, h),
+                        0.4,
+                        frame_col,
+                        xf,
+                    );
+                }
+                // Stepped diagonal Deal-With-It pixel glints
+                fill_rounded_rect(
+                    pixmap,
+                    DesignRect::new(cx - 8.8, -5.2, 4.4, 3.8),
+                    0.2,
+                    glint_col,
+                    xf,
+                );
+                fill_rounded_rect(
+                    pixmap,
+                    DesignRect::new(cx - 4.4, -1.2, 4.4, 3.8),
+                    0.2,
+                    glint_col,
+                    xf,
+                );
+            }
+        }
+        "round-glasses" => {
+            let rim_col = hex_to_rgba(col_hex, [0xE6, 0xBE, 0x5A, 0xFF]);
+            let lens_rgb = hex_to_rgba(acc_hex, [0x9F, 0xDC, 0xFF, 0xFF]);
+            let lens_fill = with_alpha(lens_rgb, 52);
+            let lens_r = 12.4;
+
+            for sign in [-1.0_f32, 1.0] {
+                let cx = sign * eye_x;
+                // Temple stem to outer head contour
+                draw_line(
+                    pixmap,
+                    (cx + sign * lens_r, -1.2),
+                    (sign * 41.2 * width_scale, -3.2),
+                    darken_rgba(rim_col, 24),
+                    1.65,
+                    xf,
+                );
+                fill_circle(pixmap, cx, 0.0, lens_r - 0.5, lens_fill, xf);
+                // Diagonal soft glass specular streak
+                draw_line(
+                    pixmap,
+                    (cx - 5.2, -5.4),
+                    (cx - 1.2, -1.4),
+                    [0xFF, 0xFF, 0xFF, 0x92],
+                    1.8,
+                    xf,
+                );
+                stroke_circle(pixmap, cx, 0.0, lens_r, rim_col, 2.05, xf);
+            }
+
+            // Arched wire nose bridge
+            let mut bridge = PathBuilder::new();
+            let bx = (eye_x - lens_r).max(2.2);
+            bridge.move_to(-bx, -0.8);
+            bridge.quad_to(0.0, -4.8, bx, -0.8);
+            if let Some(bp) = bridge.finish() {
+                stroke_path(pixmap, &bp, rim_col, 1.95, LineCap::Round, xf, None);
+            }
+        }
+        "heart-blush" => {
+            let heart_col = hex_to_rgba(col_hex, [0xFF, 0x7F, 0xA8, 0xFF]);
+            let star_col = hex_to_rgba(acc_hex, [0xFF, 0xE2, 0x7A, 0xFF]);
+
+            for sign in [-1.0_f32, 1.0] {
+                let hx = sign * 26.8 * width_scale;
+                let hy = 11.2;
+                fill_radial_ellipse(
+                    pixmap,
+                    hx,
+                    hy + 0.6,
+                    8.4,
+                    5.4,
+                    with_alpha(heart_col, 110),
+                    with_alpha(heart_col, 0),
+                    xf,
+                );
+                draw_mini_heart(pixmap, hx, hy, 4.6, with_alpha(heart_col, 236), xf);
+                draw_mini_heart(
+                    pixmap,
+                    hx - 0.8,
+                    hy - 0.8,
+                    1.6,
+                    with_alpha(lighten_rgba(heart_col, 65), 185),
+                    xf,
+                );
+                draw_four_point_star_2d(pixmap, sign * 33.4 * width_scale, 5.8, 3.2, star_col, xf);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_four_point_star_2d(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    rgba: Rgba,
+    xf: Transform,
+) {
+    let inner = r * 0.36;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy - r);
+    pb.line_to(cx + inner, cy - inner);
+    pb.line_to(cx + r, cy);
+    pb.line_to(cx + inner, cy + inner);
+    pb.line_to(cx, cy + r);
+    pb.line_to(cx - inner, cy + inner);
+    pb.line_to(cx - r, cy);
+    pb.line_to(cx - inner, cy - inner);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        fill_path(pixmap, &p, rgba, xf, None);
+    }
+}
+
+fn draw_head_top_accessory_2d(
+    pixmap: &mut Pixmap,
+    crown_f: LocalFrame2d,
+    id: &str,
+    col: Rgba,
+    acc: Rgba,
+    layout: &SceneLayout,
+    viewport_xf: Transform,
+) {
+    let pose = &layout.pose;
+    let subtle_sway = -pose.typing_sway * 0.032 - pose.scruff_swing.clamp(-1.5, 1.5) * 0.025;
+    let outline = with_alpha(darken_rgba(col, 52), 215);
+
+    match id {
+        "witch-hat" => {
+            let xf = crown_f
+                .child(0.0, 0.0, -0.08 + subtle_sway)
+                .skia_transform(viewport_xf);
+            // Wide oval brim + subtle crown shadow
+            fill_ellipse(pixmap, 0.0, 4.0, 35.0, 6.8, [0x0A, 0x0C, 0x14, 0x38], xf);
+            fill_and_stroke_ellipse(pixmap, 0.0, 2.0, 38.5, 8.2, col, outline, 1.45, xf);
+
+            // Whimsical bent wizard cone
+            let mut cone = PathBuilder::new();
+            cone.move_to(-20.0, 0.8);
+            cone.quad_to(-6.0, -28.0, 11.5, -42.5);
+            cone.quad_to(16.0, -21.5, 20.0, 0.8);
+            cone.quad_to(0.0, 4.2, -20.0, 0.8);
+            cone.close();
+            if let Some(cp) = cone.finish() {
+                fill_path(pixmap, &cp, col, xf, None);
+                stroke_path(pixmap, &cp, outline, 1.45, LineCap::Round, xf, None);
+            }
+
+            // Star ribbon band + golden front buckle + tip star charm
+            let mut band = PathBuilder::new();
+            band.move_to(-18.6, -5.6);
+            band.quad_to(0.0, -2.8, 18.6, -5.6);
+            band.line_to(19.6, 0.4);
+            band.quad_to(0.0, 3.4, -19.6, 0.4);
+            band.close();
+            if let Some(bp) = band.finish() {
+                fill_path(pixmap, &bp, acc, xf, None);
+            }
+            stroke_rounded_rect(
+                pixmap,
+                DesignRect::new(-4.8, -6.2, 9.6, 7.2),
+                1.4,
+                [0xFF, 0xEC, 0x9E, 0xFF],
+                1.8,
+                xf,
+            );
+            draw_four_point_star_2d(pixmap, 12.2, -42.5, 3.6, acc, xf);
+        }
+        "beret" => {
+            let xf = crown_f
+                .child(4.5, -2.0, 0.15 + subtle_sway)
+                .skia_transform(viewport_xf);
+            fill_ellipse(pixmap, -1.0, 4.2, 26.0, 7.0, [0x0A, 0x0C, 0x14, 0x32], xf);
+            fill_and_stroke_ellipse(pixmap, 0.0, 0.0, 30.5, 13.4, col, outline, 1.45, xf);
+            // Soft top sheen & cute beret stem ("小啾啾")
+            fill_ellipse(
+                pixmap,
+                -4.0,
+                -4.8,
+                16.5,
+                5.0,
+                with_alpha(lighten_rgba(col, 38), 115),
+                xf,
+            );
+            draw_line(pixmap, (0.0, -12.6), (3.2, -19.2), outline, 4.0, xf);
+            draw_line(pixmap, (0.0, -12.6), (3.2, -19.2), col, 2.6, xf);
+            // Golden star emblem pin
+            draw_four_point_star_2d(pixmap, -13.2, 1.8, 4.0, acc, xf);
+        }
+        "sprout" => {
+            let sway_ang = (pose.elapsed_secs * 3.12).sin() * 0.095
+                - pose.head_tilt * 0.28
+                - pose.typing_sway * 0.20;
+            let sprout_f = crown_f.child(0.0, 0.0, sway_ang);
+            let xf = sprout_f.skia_transform(viewport_xf);
+            let stem_dark = with_alpha(darken_rgba(col, 55), 230);
+
+            // Organic curved sprout stem
+            let mut stem = PathBuilder::new();
+            stem.move_to(0.0, 3.0);
+            stem.quad_to(2.4, -8.5, 0.0, -18.5);
+            if let Some(sp) = stem.finish() {
+                stroke_path(pixmap, &sp, stem_dark, 4.2, LineCap::Round, xf, None);
+                stroke_path(pixmap, &sp, col, 2.8, LineCap::Round, xf, None);
+            }
+
+            // Left leaf (primary) & right leaf (accent)
+            for (sign, leaf_col) in [(-1.0_f32, col), (1.0_f32, acc)] {
+                let lf = sprout_f
+                    .child(sign * 9.5, -18.5, sign * 0.38)
+                    .skia_transform(viewport_xf);
+                let leaf_edge = with_alpha(darken_rgba(leaf_col, 52), 215);
+                fill_and_stroke_ellipse(pixmap, 0.0, 0.0, 9.8, 4.8, leaf_col, leaf_edge, 1.25, lf);
+                draw_line(
+                    pixmap,
+                    (-6.5, 0.0),
+                    (6.5, 0.0),
+                    with_alpha(lighten_rgba(leaf_col, 52), 165),
+                    1.0,
+                    lf,
+                );
+            }
+        }
+        "halo" => {
+            let hover_y = -20.5 + (pose.elapsed_secs * 2.6).sin() * 2.8;
+            let xf = crown_f
+                .child(0.0, hover_y, -pose.head_tilt * 0.15)
+                .skia_transform(viewport_xf);
+            // Soft outer halo glow + golden torus ring + bright inner core
+            stroke_ellipse(pixmap, 0.0, 0.0, 23.2, 6.6, with_alpha(col, 76), 7.4, xf);
+            stroke_ellipse(pixmap, 0.0, 0.0, 22.8, 6.4, col, 4.2, xf);
+            stroke_ellipse(pixmap, 0.0, 0.0, 22.8, 6.4, acc, 1.55, xf);
+        }
+        "straw-hat" => {
+            let xf = crown_f
+                .child(0.0, 0.0, -0.04 + subtle_sway)
+                .skia_transform(viewport_xf);
+            let straw_edge = with_alpha(darken_rgba(col, 62), 225);
+
+            fill_ellipse(pixmap, 0.0, 4.6, 37.0, 7.2, [0x0A, 0x0C, 0x14, 0x36], xf);
+            fill_and_stroke_ellipse(pixmap, 0.0, 2.5, 41.0, 8.8, col, straw_edge, 1.45, xf);
+
+            // Woven dome crown
+            let mut dome = PathBuilder::new();
+            dome.move_to(-21.5, 1.0);
+            dome.cubic_to(-21.5, -18.5, 21.5, -18.5, 21.5, 1.0);
+            dome.quad_to(0.0, 4.2, -21.5, 1.0);
+            dome.close();
+            if let Some(dp) = dome.finish() {
+                fill_path(pixmap, &dp, col, xf, None);
+                stroke_path(pixmap, &dp, straw_edge, 1.4, LineCap::Round, xf, None);
+            }
+
+            // Ribbon band + cute side ribbon bow
+            let mut ribbon = PathBuilder::new();
+            ribbon.move_to(-21.2, -3.8);
+            ribbon.quad_to(0.0, -1.2, 21.2, -3.8);
+            ribbon.line_to(21.5, 1.2);
+            ribbon.quad_to(0.0, 3.8, -21.5, 1.2);
+            ribbon.close();
+            if let Some(rp) = ribbon.finish() {
+                fill_path(pixmap, &rp, acc, xf, None);
+            }
+            fill_circle(pixmap, 18.5, -0.5, 3.4, darken_rgba(acc, 16), xf);
+            fill_circle(pixmap, 22.0, 1.2, 2.8, acc, xf);
+        }
+        "fish-clip" => {
+            let xf = crown_f
+                .child(22.5 * layout.width_scale, 3.5, 0.36 + subtle_sway)
+                .skia_transform(viewport_xf);
+            let acc_edge = with_alpha(darken_rgba(acc, 55), 220);
+
+            // Subtle fur shadow + golden hairclip pin bar peeking beneath
+            fill_ellipse(pixmap, 2.0, 2.2, 13.5, 5.8, [0x0A, 0x0C, 0x14, 0x34], xf);
+            draw_line(pixmap, (-11.0, 2.4), (11.5, 2.4), acc, 2.2, xf);
+
+            // Flared V-tail fin & tiny dorsal fin (`acc`)
+            let mut tail = PathBuilder::new();
+            tail.move_to(9.2, 0.0);
+            tail.line_to(18.2, -6.2);
+            tail.line_to(15.6, 0.0);
+            tail.line_to(18.2, 6.2);
+            tail.close();
+            if let Some(tp) = tail.finish() {
+                fill_path(pixmap, &tp, acc, xf, None);
+                stroke_path(pixmap, &tp, acc_edge, 1.15, LineCap::Round, xf, None);
+            }
+            fill_and_stroke_ellipse(pixmap, 0.8, -6.2, 4.4, 2.2, acc, acc_edge, 1.0, xf);
+
+            // Plump fish hairclip body (`col`) + sheen + dark glossy eye dot
+            fill_and_stroke_ellipse(pixmap, 0.0, 0.0, 11.8, 6.6, col, outline, 1.3, xf);
+            fill_ellipse(
+                pixmap,
+                -1.5,
+                -2.6,
+                6.8,
+                1.8,
+                with_alpha(lighten_rgba(col, 55), 145),
+                xf,
+            );
+            fill_circle(pixmap, -5.8, -0.8, 1.75, [0x14, 0x16, 0x1F, 0xFF], xf);
+            fill_circle(pixmap, -6.3, -1.3, 0.65, [0xFF, 0xFF, 0xFF, 0xEB], xf);
+        }
+        "chef-hat" => {
+            let xf = crown_f
+                .child(0.0, -1.5, 0.03 + subtle_sway)
+                .skia_transform(viewport_xf);
+            let chef_edge = with_alpha(darken_rgba(acc, 48), 210);
+
+            fill_ellipse(pixmap, 0.0, 3.8, 19.5, 4.6, [0x0A, 0x0C, 0x14, 0x30], xf);
+            // Fluffy cloud puffs
+            for (px, py, pr) in [
+                (-13.2, -15.5, 11.2),
+                (13.2, -15.5, 11.2),
+                (0.0, -20.5, 14.2),
+            ] {
+                fill_and_stroke_circle(pixmap, px, py, pr, col, chef_edge, 1.35, xf);
+            }
+            // Seamless inner puff union fill so cloud domes melt cleanly into headband
+            fill_circle(pixmap, -12.4, -15.2, 10.2, col, xf);
+            fill_circle(pixmap, 12.4, -15.2, 10.2, col, xf);
+            fill_circle(pixmap, 0.0, -19.5, 13.2, col, xf);
+
+            // Crisp cylindrical toque headband + accent lower trim & pleat lines
+            fill_and_stroke_rounded_rect(
+                pixmap,
+                DesignRect::new(-18.0, -11.5, 36.0, 13.8),
+                2.6,
+                col,
+                chef_edge,
+                1.35,
+                xf,
+            );
+            fill_rounded_rect(
+                pixmap,
+                DesignRect::new(-17.4, -1.2, 34.8, 3.0),
+                1.2,
+                acc,
+                xf,
+            );
+            for gx in [-7.5_f32, 0.0, 7.5] {
+                draw_line(
+                    pixmap,
+                    (gx, -17.5),
+                    (gx * 0.88, -3.5),
+                    with_alpha(acc, 165),
+                    1.1,
+                    xf,
+                );
+            }
+        }
+        "bucket-hat" => {
+            let xf = crown_f
+                .child(0.0, 1.5, -0.05 + subtle_sway)
+                .skia_transform(viewport_xf);
+            fill_ellipse(pixmap, 0.0, 8.8, 33.0, 6.4, [0x0A, 0x0C, 0x14, 0x36], xf);
+
+            let mut hat = PathBuilder::new();
+            hat.move_to(-35.5, 6.2);
+            hat.line_to(-23.5, -15.2);
+            hat.quad_to(0.0, -18.0, 23.5, -15.2);
+            hat.line_to(35.5, 6.2);
+            hat.quad_to(0.0, 11.4, -35.5, 6.2);
+            hat.close();
+            if let Some(hp) = hat.finish() {
+                fill_path(pixmap, &hp, col, xf, None);
+                stroke_path(pixmap, &hp, outline, 1.45, LineCap::Round, xf, None);
+            }
+
+            // Contrasting woven accent band
+            let mut band = PathBuilder::new();
+            band.move_to(-26.6, -3.8);
+            band.quad_to(0.0, -1.6, 26.6, -3.8);
+            band.line_to(28.6, 0.4);
+            band.quad_to(0.0, 2.8, -28.6, 0.4);
+            band.close();
+            if let Some(bp) = band.finish() {
+                fill_path(pixmap, &bp, acc, xf, None);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn draw_fish_tag_engraved_label(

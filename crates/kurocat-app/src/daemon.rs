@@ -19,14 +19,17 @@ use kurocat_core::profile::{
     generate_client_uid, is_valid_visit_uid, load_or_create_client_uid_in,
     load_settings_or_default_in, normalize_display_id, normalize_menu_height, normalize_menu_width,
     normalize_niri_hide_app_ids, normalize_opacity, normalize_scale, normalize_sound_volume,
-    normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path, save_settings_in,
-    sync_xdg_autostart_at, ProfileSettings, RenderMode, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW,
-    EXTRA_KEY_NIRI_HIDE_APP_IDS, EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
+    normalize_visit_uid, normalize_visit_uid_input, sanitize_autostart_exec_path,
+    sanitize_cat_name_tag, save_settings_in, sync_xdg_autostart_at, NameTagMaterial,
+    ProfileSettings, RenderMode, EXTRA_KEY_HIDE_ON_NIRI_OVERVIEW, EXTRA_KEY_NIRI_HIDE_APP_IDS,
+    EXTRA_KEY_TAIL_KEY_IDS, EXTRA_KEY_TAIL_KEY_MODE,
 };
 use kurocat_core::state::{CompanionProp, GuestDockMode, GuestPetState, PetState};
 use kurocat_core::wardrobe::{
-    import_glb_bytes_accessory, load_wardrobe_state_or_default, normalize_local_glb_path,
-    read_validated_local_glb_bytes, remove_imported_accessory, save_wardrobe_state, WardrobeState,
+    import_glb_bytes_accessory, is_builtin_accessory_for_slot, load_wardrobe_state_or_default,
+    normalize_hex_color, normalize_local_glb_path, read_validated_local_glb_bytes,
+    remove_imported_accessory, save_wardrobe_state, AccessoryLoadout, WardrobeSlot, WardrobeState,
+    HEADSET_SLOT_KEY,
 };
 use kurocat_core::{
     breed_palette, next_breed_id, CollarColor, ContextMenuAction, ContextMenuActivation,
@@ -42,9 +45,10 @@ use kurocat_render::{
     RenderScene, DEFAULT_LOGICAL_HEIGHT, DEFAULT_LOGICAL_WIDTH,
 };
 use kurocat_visit::{
-    sanitize_friend_uids, EndpointPolicy, VisitCatAppearance, VisitClientConfig, VisitClientHandle,
-    VisitCollarColor, VisitCommand, VisitDoorPolicy, VisitEvent, VisitHubMode, VisitIncomingKnock,
-    VisitPetKind, VisitWireProp, DEFAULT_VISIT_WS_URL,
+    sanitize_friend_uids, EndpointPolicy, VisitAccessoryPayload, VisitCatAppearance,
+    VisitClientConfig, VisitClientHandle, VisitCollarColor, VisitCommand, VisitDoorPolicy,
+    VisitEvent, VisitHubMode, VisitIncomingKnock, VisitPetKind, VisitRenderDim, VisitWireProp,
+    DEFAULT_VISIT_WS_URL,
 };
 use kurocat_wayland::{
     default_bottom_right_logical, scaled_logical_size, should_recover_origin,
@@ -194,6 +198,80 @@ fn map_visit_collar(collar: VisitCollarColor) -> CollarColor {
         VisitCollarColor::Pink => CollarColor::Pink,
         VisitCollarColor::Green => CollarColor::Green,
     }
+}
+
+/// Apply inbound [`VisitCatAppearance`] (`room_joined` / `v_skin`) onto [`GuestPetState`],
+/// filtering `accessories` strictly to recognized built-in accessory IDs + `headset` + colors +
+/// clamped transforms while silently skipping unknown remote custom / Skin Plaza IDs.
+fn apply_visit_appearance_to_guest(guest: &mut GuestPetState, app: &VisitCatAppearance) {
+    let clean_breed = app.skin.id.trim();
+    if !clean_breed.is_empty() {
+        guest.breed = clean_breed.to_string();
+    }
+    guest.collar_color = map_visit_collar(app.collar);
+
+    if app.name_tag.enabled {
+        let clean_name = sanitize_cat_name_tag(&app.name_tag.name);
+        guest.name_tag = if clean_name.is_empty() {
+            None
+        } else {
+            Some(clean_name)
+        };
+    } else {
+        guest.name_tag = None;
+    }
+    guest.name_tag_material = app
+        .name_tag
+        .material
+        .as_deref()
+        .map(NameTagMaterial::from_wire_str)
+        .unwrap_or(NameTagMaterial::Silver);
+
+    let mut loadout = AccessoryLoadout::default();
+    if let Some(acc) = &app.accessories {
+        let filter_slot = |slot: WardrobeSlot, raw: Option<&str>| -> Option<String> {
+            raw.map(str::trim)
+                .filter(|id| is_builtin_accessory_for_slot(slot, id))
+                .map(ToString::to_string)
+        };
+
+        loadout.head_top = filter_slot(WardrobeSlot::HeadTop, acc.head_top.as_deref());
+        if loadout.head_top.is_some() {
+            loadout.head_top_color = acc.head_top_color.as_deref().and_then(normalize_hex_color);
+            loadout.head_top_accent = acc.head_top_accent.as_deref().and_then(normalize_hex_color);
+        }
+
+        loadout.face = filter_slot(WardrobeSlot::Face, acc.face.as_deref());
+        if loadout.face.is_some() {
+            loadout.face_color = acc.face_color.as_deref().and_then(normalize_hex_color);
+            loadout.face_accent = acc.face_accent.as_deref().and_then(normalize_hex_color);
+        }
+
+        loadout.neck = filter_slot(WardrobeSlot::Neck, acc.neck.as_deref());
+        if loadout.neck.is_some() {
+            loadout.neck_color = acc.neck_color.as_deref().and_then(normalize_hex_color);
+            loadout.neck_accent = acc.neck_accent.as_deref().and_then(normalize_hex_color);
+        }
+
+        loadout.headset = acc.headset.unwrap_or(false);
+
+        for (slot_key, raw_tf) in &acc.transforms {
+            let keep = match slot_key.as_str() {
+                "headTop" => loadout.head_top.is_some(),
+                "face" => loadout.face.is_some(),
+                "neck" => loadout.neck.is_some(),
+                HEADSET_SLOT_KEY => loadout.headset,
+                _ => false,
+            };
+            if keep {
+                let clamped = raw_tf.normalized();
+                if !clamped.is_default() {
+                    loadout.transforms.insert(slot_key.clone(), clamped);
+                }
+            }
+        }
+    }
+    guest.wardrobe = loadout;
 }
 
 /// Map a logical XKB `key_id` + hand classification into official 4-zone (`0..=3`) `v_key` pulse.
@@ -488,9 +566,17 @@ impl DaemonCore {
     ) -> Vec<DaemonEffect> {
         if self.active_render_mode != active_mode || self.render_fallback_notice != fallback_notice
         {
+            let mode_changed = self.active_render_mode != active_mode;
             self.active_render_mode = active_mode;
             self.render_fallback_notice = fallback_notice;
-            vec![DaemonEffect::BroadcastSnapshot]
+            let mut effects = Vec::new();
+            if mode_changed && self.visit.phase == VisitSessionPhase::Visiting {
+                effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                    appearance: self.local_visit_appearance(),
+                }));
+            }
+            effects.push(DaemonEffect::BroadcastSnapshot);
+            effects
         } else {
             Vec::new()
         }
@@ -533,6 +619,9 @@ impl DaemonCore {
     pub fn build_guest_scene(&self, guest: &GuestPetState) -> RenderScene {
         RenderScene::Guest(
             GuestPetScene::new(guest.clone())
+                .with_optional_name_tag(guest.name_tag.clone())
+                .with_name_tag_material(guest.name_tag_material)
+                .with_loadout(guest.wardrobe.clone())
                 .with_opacity(self.effective_guest_opacity())
                 .with_white_keyboard(self.settings.white_keyboard)
                 .with_keyboard_orientation(self.settings.keyboard_orientation_mode()),
@@ -736,42 +825,117 @@ impl DaemonCore {
         sanitize_friend_uids(self.visit.friends.iter().map(|f| f.uid.as_str()))
     }
 
-    fn local_visit_appearance(&self) -> VisitCatAppearance {
-        let name_tag = MainPetScene::from_profile(self.pet.clone(), &self.settings).name_tag;
-        let mut appearance =
-            VisitCatAppearance::from_breed(&self.settings.cat_breed, name_tag.as_deref());
-        if let Some(collar_raw) = self
-            .settings
-            .extra
-            .get("collarColor")
-            .and_then(Value::as_str)
-        {
-            appearance.collar = VisitCollarColor::from_wire_str(collar_raw);
-        }
-        if let Some(tags) = self
-            .settings
-            .extra
-            .get("catNameTags")
-            .and_then(Value::as_object)
-        {
-            let canonical_id = self.pet.palette().id;
-            if let Some(mat) = tags
-                .get(self.settings.cat_breed.trim())
-                .or_else(|| tags.get(canonical_id))
-                .and_then(Value::as_object)
-                .and_then(|entry| entry.get("material"))
-                .and_then(Value::as_str)
-                .map(|m| m.trim().to_ascii_lowercase())
-                .filter(|m| {
-                    matches!(
-                        m.as_str(),
-                        "gold" | "silver" | "rose" | "cobalt" | "obsidian" | "cream" | "crimson"
-                    )
-                })
-            {
-                appearance.name_tag.material = Some(mat);
+    fn local_visit_accessories(&self) -> VisitAccessoryPayload {
+        let builtin_slot_id = |slot: WardrobeSlot| -> Option<String> {
+            self.wardrobe
+                .equipped_slot(slot)
+                .filter(|id| is_builtin_accessory_for_slot(slot, id))
+                .map(ToString::to_string)
+        };
+
+        let head_top = builtin_slot_id(WardrobeSlot::HeadTop);
+        let (head_top_color, head_top_accent) = if head_top.is_some() {
+            (
+                self.wardrobe
+                    .slot_color(WardrobeSlot::HeadTop)
+                    .and_then(normalize_hex_color),
+                self.wardrobe
+                    .slot_accent(WardrobeSlot::HeadTop)
+                    .and_then(normalize_hex_color),
+            )
+        } else {
+            (None, None)
+        };
+
+        let face = builtin_slot_id(WardrobeSlot::Face);
+        let (face_color, face_accent) = if face.is_some() {
+            (
+                self.wardrobe
+                    .slot_color(WardrobeSlot::Face)
+                    .and_then(normalize_hex_color),
+                self.wardrobe
+                    .slot_accent(WardrobeSlot::Face)
+                    .and_then(normalize_hex_color),
+            )
+        } else {
+            (None, None)
+        };
+
+        let neck = builtin_slot_id(WardrobeSlot::Neck);
+        let (neck_color, neck_accent) = if neck.is_some() {
+            (
+                self.wardrobe
+                    .slot_color(WardrobeSlot::Neck)
+                    .and_then(normalize_hex_color),
+                self.wardrobe
+                    .slot_accent(WardrobeSlot::Neck)
+                    .and_then(normalize_hex_color),
+            )
+        } else {
+            (None, None)
+        };
+
+        let headset = self.wardrobe.headset_enabled();
+        let mut transforms = std::collections::BTreeMap::new();
+        for (slot, active) in [
+            (WardrobeSlot::HeadTop, head_top.is_some()),
+            (WardrobeSlot::Face, face.is_some()),
+            (WardrobeSlot::Neck, neck.is_some()),
+        ] {
+            if active {
+                let tf = self.wardrobe.slot_transform(slot);
+                if !tf.is_default() {
+                    transforms.insert(slot.as_wire_str().to_string(), tf);
+                }
             }
         }
+        if headset {
+            let htf = self.wardrobe.headset_transform();
+            if !htf.is_default() {
+                transforms.insert(HEADSET_SLOT_KEY.to_string(), htf);
+            }
+        }
+
+        VisitAccessoryPayload {
+            head_top,
+            head_top_color,
+            head_top_accent,
+            face,
+            face_color,
+            face_accent,
+            neck,
+            neck_color,
+            neck_accent,
+            headset: Some(headset),
+            transforms,
+            community_codes: std::collections::BTreeMap::new(),
+            custom_slot_short_codes: std::collections::BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// Build the outbound [`VisitCatAppearance`] for `knock`, `match_join`, and `v_skin`,
+    /// carrying the active `renderMode`, collar, visible fish `nameTag` + material, and
+    /// recognized built-in **Wardrobe Loadout** (never leaking local-only `.glb` file paths).
+    pub fn local_visit_appearance(&self) -> VisitCatAppearance {
+        let main_scene = MainPetScene::from_profile(self.pet.clone(), &self.settings);
+        let mut appearance = VisitCatAppearance::from_breed(
+            &self.settings.cat_breed,
+            main_scene.name_tag.as_deref(),
+        );
+        appearance.render_mode = Some(match self.active_render_mode {
+            RenderMode::TwoD => VisitRenderDim::TwoD,
+            RenderMode::ThreeD => VisitRenderDim::ThreeD,
+        });
+        appearance.collar = match main_scene.collar_color {
+            CollarColor::None => VisitCollarColor::None,
+            CollarColor::Red => VisitCollarColor::Red,
+            CollarColor::Blue => VisitCollarColor::Blue,
+            CollarColor::Pink => VisitCollarColor::Pink,
+            CollarColor::Green => VisitCollarColor::Green,
+        };
+        appearance.name_tag.material = Some(main_scene.name_tag_material.as_wire_str().to_string());
+        appearance.accessories = Some(self.local_visit_accessories());
         appearance
     }
 
@@ -1920,14 +2084,6 @@ impl DaemonCore {
                         breed: self.settings.cat_breed.clone(),
                     }));
                 }
-                if self.visit.phase == VisitSessionPhase::Visiting {
-                    let next_appearance = self.local_visit_appearance();
-                    if prev_appearance != next_appearance {
-                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
-                            appearance: next_appearance,
-                        }));
-                    }
-                }
 
                 if next_door_policy != self.door_policy {
                     self.door_policy = next_door_policy;
@@ -1944,6 +2100,15 @@ impl DaemonCore {
                         self.render_fallback_notice = None;
                     }
                     effects.push(DaemonEffect::SetRenderMode(next_render_mode));
+                }
+
+                if self.visit.phase == VisitSessionPhase::Visiting {
+                    let next_appearance = self.local_visit_appearance();
+                    if prev_appearance != next_appearance {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: next_appearance,
+                        }));
+                    }
                 }
 
                 let vis_transitioned = self.sync_compositor_visibility(&mut effects);
@@ -2196,6 +2361,11 @@ impl DaemonCore {
                         self.render_fallback_notice = None;
                     }
                     effects.push(DaemonEffect::SetRenderMode(mode));
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                         if let Some(fx) = self.update_guest_scene_effect() {
@@ -2269,6 +2439,11 @@ impl DaemonCore {
             }
             PanelCommand::EquipWardrobeSlot { slot, item_id } => {
                 if self.wardrobe.equip_slot(slot, item_id) {
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
@@ -2278,6 +2453,11 @@ impl DaemonCore {
             }
             PanelCommand::SetWardrobeHeadset { enabled } => {
                 if self.wardrobe.set_headset_enabled(enabled) {
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
@@ -2294,6 +2474,11 @@ impl DaemonCore {
                     .wardrobe
                     .set_slot_color(slot, &color, accent.as_deref())
                 {
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
@@ -2303,6 +2488,11 @@ impl DaemonCore {
             }
             PanelCommand::SetWardrobeTransform { slot, transform } => {
                 if self.wardrobe.set_slot_transform(slot, transform) {
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
@@ -2312,6 +2502,11 @@ impl DaemonCore {
             }
             PanelCommand::ResetWardrobeSlot { slot } => {
                 if self.wardrobe.reset_slot(slot) {
+                    if self.visit.phase == VisitSessionPhase::Visiting {
+                        effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                            appearance: self.local_visit_appearance(),
+                        }));
+                    }
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
@@ -2346,6 +2541,7 @@ impl DaemonCore {
                     return effects;
                 }
 
+                let prev_appearance = self.local_visit_appearance();
                 let target_dir = self.profile_dir.clone().unwrap_or_else(default_profile_dir);
                 let stem_hint = file_path
                     .file_stem()
@@ -2367,6 +2563,14 @@ impl DaemonCore {
                             slot.name_zh(),
                             slot.as_wire_str()
                         ));
+                        if self.visit.phase == VisitSessionPhase::Visiting {
+                            let next_appearance = self.local_visit_appearance();
+                            if prev_appearance != next_appearance {
+                                effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                                    appearance: next_appearance,
+                                }));
+                            }
+                        }
                         if self.effective_visible() {
                             effects.push(self.update_main_scene_effect());
                         }
@@ -2386,6 +2590,11 @@ impl DaemonCore {
                         self.wardrobe_notice = Some(
                             "已移除自定义 .glb 饰品 · Removed imported .glb accessory".to_string(),
                         );
+                        if self.visit.phase == VisitSessionPhase::Visiting {
+                            effects.push(DaemonEffect::visit(VisitCommand::SendSkin {
+                                appearance: self.local_visit_appearance(),
+                            }));
+                        }
                         if self.effective_visible() {
                             effects.push(self.update_main_scene_effect());
                         }
@@ -2825,7 +3034,7 @@ impl DaemonCore {
                     self.settings.visit_guest_show_typing,
                 );
                 if let Some(app) = &peer_appearance {
-                    guest.collar_color = map_visit_collar(app.collar);
+                    apply_visit_appearance_to_guest(&mut guest, app);
                 }
                 guest.dock_mode = self.visit.dock_mode;
                 guest.set_prop(self.visit.guest_prop);
@@ -2908,8 +3117,7 @@ impl DaemonCore {
             }
             VisitEvent::RemoteSkin { appearance } => {
                 if let (Some(guest), Some(app)) = (&mut self.guest, appearance) {
-                    guest.breed = app.skin.id;
-                    guest.collar_color = map_visit_collar(app.collar);
+                    apply_visit_appearance_to_guest(guest, &app);
                     self.visit.active_guest_breed = Some(guest.breed.clone());
                 }
                 if let Some(guest_ref) = &self.guest {
@@ -6832,5 +7040,328 @@ mod tests {
 
         client.disconnect();
         server.shutdown();
+    }
+
+    #[test]
+    fn visit_wardrobe_and_nametag_sync_bidirectionally_broadcast_live_v_skin_and_skip_unknown_remote_ids(
+    ) {
+        use kurocat_core::wardrobe::{WardrobeImportedAccessory, WardrobeTransform};
+        use kurocat_visit::{VisitPeerProfile, VisitRoomInfo, VisitRoomRole};
+
+        let dir = tempfile::tempdir().expect("temp profile dir");
+        let mut settings = ProfileSettings {
+            cat_breed: "ragdoll".to_string(),
+            ..Default::default()
+        };
+        settings.set_collar_color(CollarColor::Blue);
+        settings.extra.insert(
+            "catNameTags".to_string(),
+            json!({
+                "ragdoll": {
+                    "hidden": false,
+                    "name": "糯米",
+                    "material": "rose"
+                }
+            }),
+        );
+
+        let mut core = DaemonCore::new(
+            settings,
+            "KC-7K9M3P2".to_string(),
+            InputAccessStatus::NoDevices,
+        )
+        .with_profile_dir(dir.path());
+
+        // 1. Fresh default profile reports `"2d"` renderMode and local nameTag + empty built-in accessories
+        let app0 = core.local_visit_appearance();
+        assert_eq!(app0.render_mode, Some(VisitRenderDim::TwoD));
+        assert_eq!(app0.collar, VisitCollarColor::Blue);
+        assert!(app0.name_tag.enabled);
+        assert_eq!(app0.name_tag.name, "糯米");
+        assert_eq!(app0.name_tag.material.as_deref(), Some("rose"));
+        assert_eq!(
+            app0.accessories
+                .as_ref()
+                .and_then(|a| a.head_top.as_deref()),
+            None
+        );
+
+        // 2. Join an active Visit room with a peer carrying BOTH recognized built-in items (`fish-clip`,
+        //    `heart-blush`, `headset`, clamped transforms) AND unknown remote custom/Plaza IDs on `neck`
+        //    plus `communityCodes` / `customSlotShortCodes`!
+        let mut peer_app = VisitCatAppearance::from_breed("calico", Some("小三花"));
+        peer_app.collar = VisitCollarColor::Pink;
+        peer_app.name_tag.material = Some("gold".to_string());
+        peer_app.render_mode = Some(VisitRenderDim::ThreeD);
+        let mut peer_acc = VisitAccessoryPayload {
+            head_top: Some("fish-clip".to_string()),
+            head_top_color: Some("#48b8e8".to_string()),
+            head_top_accent: Some("#ffe27a".to_string()),
+            face: Some("heart-blush".to_string()),
+            neck: Some("community:unknown-plaza-bell-999".to_string()),
+            neck_color: Some("#ff0000".to_string()),
+            headset: Some(true),
+            ..Default::default()
+        };
+        peer_acc.transforms.insert(
+            "headTop".to_string(),
+            WardrobeTransform::new(0.20, -0.10, 1.25),
+        );
+        peer_acc
+            .transforms
+            .insert("neck".to_string(), WardrobeTransform::new(0.50, 0.50, 1.50));
+        peer_acc
+            .community_codes
+            .insert("neck".to_string(), "KC3D-UNKNOWN".to_string());
+        peer_acc
+            .custom_slot_short_codes
+            .insert("face".to_string(), "KC2D-CUSTOM1".to_string());
+        peer_app.accessories = Some(peer_acc);
+
+        let room = VisitRoomInfo {
+            room_id: "room-38".to_string(),
+            role: VisitRoomRole::Host,
+            mode: VisitHubMode::Desk,
+            peer: VisitPeerProfile {
+                uid: "KC-9P4Q2W8".to_string(),
+                nick: "三花猫友".to_string(),
+                breed: "calico".to_string(),
+            },
+            matched: false,
+            anonymous: false,
+            free_chat_unlocked: true,
+            match_vibe: "chill".to_string(),
+            auto_start_vibe: None,
+            suggested_vibe: None,
+            suggested_by: None,
+        };
+        let join_fx = core.on_visit_event(VisitEvent::RoomJoined {
+            room,
+            peer_appearance: Some(peer_app),
+        });
+
+        assert_eq!(core.visit.phase, VisitSessionPhase::Visiting);
+        assert!(core.wardrobe_notice.is_none());
+        assert!(core.visit.notice.is_none());
+
+        let guest = core.guest.as_ref().expect("guest attached");
+        assert_eq!(guest.breed, "calico");
+        assert_eq!(guest.collar_color, CollarColor::Pink);
+        assert_eq!(guest.name_tag.as_deref(), Some("小三花"));
+        assert_eq!(guest.name_tag_material, NameTagMaterial::Gold);
+        assert_eq!(
+            guest.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            Some("fish-clip")
+        );
+        assert_eq!(
+            guest.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("heart-blush")
+        );
+        // Unknown remote Plaza ID on `neck` and its transform were silently skipped!
+        assert_eq!(guest.wardrobe.equipped_slot(WardrobeSlot::Neck), None);
+        assert!(!guest.wardrobe.transforms.contains_key("neck"));
+        assert!(guest.wardrobe.headset_enabled());
+        assert_eq!(
+            guest.wardrobe.slot_transform(WardrobeSlot::HeadTop),
+            WardrobeTransform::new(0.20, -0.10, 1.25)
+        );
+
+        // Attached GuestPetScene carries the synced wardrobe and fish name tag
+        let attached_scene = join_fx
+            .iter()
+            .find_map(|fx| match fx {
+                DaemonEffect::Shell(cmd) => match cmd.as_ref() {
+                    ShellCommand::AttachGuest { scene, .. } => Some(scene.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("AttachGuest effect");
+        let RenderScene::Guest(gs) = attached_scene else {
+            panic!("expected GuestPetScene");
+        };
+        assert_eq!(gs.name_tag.as_deref(), Some("小三花"));
+        assert_eq!(gs.name_tag_material, NameTagMaterial::Gold);
+        assert_eq!(
+            gs.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            Some("fish-clip")
+        );
+        assert_eq!(
+            gs.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("heart-blush")
+        );
+        assert_eq!(gs.wardrobe.equipped_slot(WardrobeSlot::Neck), None);
+        assert!(gs.wardrobe.headset_enabled());
+
+        // Helper to extract outbound `VisitCommand::SendSkin` payload
+        let extract_sent_skin = |effects: &[DaemonEffect]| -> Option<VisitCatAppearance> {
+            effects.iter().find_map(|fx| match fx {
+                DaemonEffect::Visit(cmd) => match cmd.as_ref() {
+                    VisitCommand::SendSkin { appearance } => Some(appearance.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+
+        // 3. Live wardrobe mutations & renderMode switch during active Visit immediately emit `v_skin`!
+        let fx_mode = core.on_panel_command(PanelCommand::SetRenderMode {
+            mode: RenderMode::ThreeD,
+        });
+        let skin_mode = extract_sent_skin(&fx_mode).expect("SetRenderMode must emit v_skin");
+        assert_eq!(skin_mode.render_mode, Some(VisitRenderDim::ThreeD));
+
+        let fx_equip = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::HeadTop,
+            item_id: Some("fish-clip".to_string()),
+        });
+        let skin_equip = extract_sent_skin(&fx_equip).expect("EquipWardrobeSlot must emit v_skin");
+        assert_eq!(
+            skin_equip
+                .accessories
+                .as_ref()
+                .and_then(|a| a.head_top.as_deref()),
+            Some("fish-clip")
+        );
+
+        let fx_hs = core.on_panel_command(PanelCommand::SetWardrobeHeadset { enabled: true });
+        let skin_hs = extract_sent_skin(&fx_hs).expect("SetWardrobeHeadset must emit v_skin");
+        assert_eq!(
+            skin_hs.accessories.as_ref().and_then(|a| a.headset),
+            Some(true)
+        );
+
+        let fx_col = core.on_panel_command(PanelCommand::SetWardrobeSlotColor {
+            slot: WardrobeSlot::HeadTop,
+            color: "#3D7FD6".to_string(),
+            accent: Some("#FFE066".to_string()),
+        });
+        let skin_col = extract_sent_skin(&fx_col).expect("SetWardrobeSlotColor must emit v_skin");
+        assert_eq!(
+            skin_col
+                .accessories
+                .as_ref()
+                .and_then(|a| a.head_top_color.as_deref()),
+            Some("#3d7fd6")
+        );
+
+        let fx_tf = core.on_panel_command(PanelCommand::SetWardrobeTransform {
+            slot: WardrobeSlot::HeadTop,
+            transform: WardrobeTransform::new(0.30, -0.20, 1.40),
+        });
+        let skin_tf = extract_sent_skin(&fx_tf).expect("SetWardrobeTransform must emit v_skin");
+        assert_eq!(
+            skin_tf
+                .accessories
+                .as_ref()
+                .and_then(|a| a.transforms.get("headTop"))
+                .copied(),
+            Some(WardrobeTransform::new(0.30, -0.20, 1.40))
+        );
+
+        let fx_rst = core.on_panel_command(PanelCommand::ResetWardrobeSlot {
+            slot: WardrobeSlot::HeadTop,
+        });
+        let skin_rst = extract_sent_skin(&fx_rst).expect("ResetWardrobeSlot must emit v_skin");
+        assert!(!skin_rst
+            .accessories
+            .as_ref()
+            .unwrap()
+            .transforms
+            .contains_key("headTop"));
+
+        // Equipping a local custom `.glb` entry never leaks local sidecar IDs onto outbound `v_skin`,
+        // and removing it emits `v_skin` cleanly during active Visit!
+        core.wardrobe
+            .imported_accessories
+            .push(WardrobeImportedAccessory {
+                id: "local-crown-1".to_string(),
+                source_skin_id: None,
+                dimension: Some("3d".to_string()),
+                slot: "neck".to_string(),
+                accessory_id: "community:local-secret-path-crown".to_string(),
+                name: "本地皇冠".to_string(),
+                short_code: None,
+                community_mode: Some("glb_3d".to_string()),
+                has_community_spec: true,
+                color: None,
+                accent: None,
+                transform: None,
+                has_custom_image: false,
+                image_hash: None,
+                imported_at: 1,
+                extra: serde_json::Map::new(),
+            });
+        let fx_local_glb = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::Neck,
+            item_id: Some("community:local-secret-path-crown".to_string()),
+        });
+        let skin_local_glb =
+            extract_sent_skin(&fx_local_glb).expect("equipping local glb emits updated v_skin");
+        assert_eq!(
+            skin_local_glb
+                .accessories
+                .as_ref()
+                .and_then(|a| a.neck.as_deref()),
+            None,
+            "local-only .glb sidecar ID must never leak onto outbound Visit wire payload"
+        );
+
+        let fx_rm = core.on_panel_command(PanelCommand::RemoveWardrobeAccessory {
+            item_id: "local-crown-1".to_string(),
+        });
+        assert!(
+            extract_sent_skin(&fx_rm).is_some(),
+            "RemoveWardrobeAccessory during active Visit must emit v_skin"
+        );
+
+        // 4. Live inbound `RemoteSkin` (`v_skin`) updates guest built-ins & name tag while skipping unknown IDs
+        let mut live_remote = VisitCatAppearance::from_breed("siamese", Some("暹罗豆豆"));
+        live_remote.name_tag.material = Some("cobalt".to_string());
+        live_remote.accessories = Some(VisitAccessoryPayload {
+            head_top: Some("custom-local-file:/home/alice/hat.glb".to_string()),
+            face: Some("round-glasses".to_string()),
+            neck: Some("red-bowtie".to_string()),
+            neck_color: Some("#1b1f2a".to_string()),
+            neck_accent: Some("#52f7d4".to_string()),
+            headset: Some(false),
+            ..Default::default()
+        });
+        let remote_fx = core.on_visit_event(VisitEvent::RemoteSkin {
+            appearance: Some(live_remote),
+        });
+        assert!(remote_fx.iter().any(|fx| matches!(
+            fx,
+            DaemonEffect::Shell(cmd)
+                if matches!(
+                    cmd.as_ref(),
+                    ShellCommand::UpdateScene {
+                        surface: SurfaceId::VisitGuest,
+                        ..
+                    }
+                )
+        )));
+        let updated_guest = core.guest.as_ref().unwrap();
+        assert_eq!(updated_guest.breed, "siamese");
+        assert_eq!(updated_guest.name_tag.as_deref(), Some("暹罗豆豆"));
+        assert_eq!(updated_guest.name_tag_material, NameTagMaterial::Cobalt);
+        assert_eq!(
+            updated_guest.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            None,
+            "unknown remote custom file/ID on headTop must be silently skipped"
+        );
+        assert_eq!(
+            updated_guest.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("round-glasses")
+        );
+        assert_eq!(
+            updated_guest.wardrobe.equipped_slot(WardrobeSlot::Neck),
+            Some("red-bowtie")
+        );
+        assert_eq!(
+            updated_guest.wardrobe.slot_color(WardrobeSlot::Neck),
+            Some("#1b1f2a")
+        );
+        assert!(!updated_guest.wardrobe.headset_enabled());
     }
 }

@@ -1413,8 +1413,15 @@ fn draw_3d_scene_into_fbo(
                     .sync_main_scene(&pipeline.gl, main, &pose, &frame.anchors);
             }
         }
-        RenderScene::Guest(_) => {
-            pipeline.wardrobe_draws_scratch.clear();
+        RenderScene::Guest(guest_scene) => {
+            let pose = guest_scene.guest.pose();
+            evaluate_wardrobe_draws_3d(
+                &pipeline.wardrobe_mesh,
+                &guest_scene.wardrobe,
+                &pose,
+                &frame.anchors,
+                &mut pipeline.wardrobe_draws_scratch,
+            );
             pipeline.glb_cache.clear_active_draws();
         }
     }
@@ -2541,6 +2548,47 @@ mod tests {
             rest_px, hs_px,
             "3D neon gaming headset must visibly render onto the 3D cat"
         );
+
+        // 4b. Verify GuestPetScene renders all 12 built-in 3D accessories + `headset` + guest fish name tag!
+        let bare_guest_scene = RenderScene::Guest(crate::renderer::GuestPetScene::new(
+            kurocat_core::GuestPetState::new("KC-7K9M3P2", "糯米团", "calico", false),
+        ));
+        assert!(!evaluate_cat_frame_3d(&bare_guest_scene, 315.0 / 330.0).show_fish_tag);
+        let (bare_guest_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &bare_guest_scene);
+
+        let mut guest_ws = kurocat_core::WardrobeState::default();
+        guest_ws.equip_slot(
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("fish-clip".to_string()),
+        );
+        guest_ws.equip_slot(
+            kurocat_core::WardrobeSlot::Face,
+            Some("heart-blush".to_string()),
+        );
+        guest_ws.equip_slot(
+            kurocat_core::WardrobeSlot::Neck,
+            Some("red-bowtie".to_string()),
+        );
+        guest_ws.set_headset_enabled(true);
+        let dressed_guest_scene = RenderScene::Guest(
+            crate::renderer::GuestPetScene::new(kurocat_core::GuestPetState::new(
+                "KC-7K9M3P2",
+                "糯米团",
+                "calico",
+                false,
+            ))
+            .with_wardrobe(guest_ws)
+            .with_name_tag("Tuanzi")
+            .with_name_tag_material(NameTagMaterial::Gold),
+        );
+        assert!(evaluate_cat_frame_3d(&dressed_guest_scene, 315.0 / 330.0).show_fish_tag);
+        let (dressed_guest_px, _) =
+            render_offscreen_rgba8(&mut pipeline, 315, 330, &dressed_guest_scene);
+        assert_ne!(
+            bare_guest_px, dressed_guest_px,
+            "3D GuestPetScene must visibly render synced built-in accessories and fish name tag"
+        );
+        assert_eq!(&dressed_guest_px[0..4], &[0, 0, 0, 0]);
 
         // 5. Verify custom `.glb` sidecar uploads lazily once, renders visibly on `headTop`,
         //    and evicts GPU buffers cleanly when removed from `WardrobeState`!

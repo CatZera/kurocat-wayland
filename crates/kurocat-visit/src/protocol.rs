@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use kurocat_core::profile::{
     is_valid_visit_uid as core_is_valid_visit_uid, normalize_visit_uid_input,
 };
-use kurocat_core::{breed_palette, BreedPattern, CompanionProp};
+use kurocat_core::{
+    breed_palette, normalize_hex_color, BreedPattern, CompanionProp, WardrobeTransform,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -287,12 +289,19 @@ pub struct VisitNameTagConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct VisitAccessoryPayload {
+    #[serde(default)]
     pub head_top: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_top_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_top_accent: Option<String>,
+    #[serde(default)]
     pub face: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_accent: Option<String>,
+    #[serde(default)]
     pub neck: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neck_color: Option<String>,
@@ -300,6 +309,118 @@ pub struct VisitAccessoryPayload {
     pub neck_accent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headset: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transforms: BTreeMap<String, WardrobeTransform>,
+    #[serde(
+        rename = "communityCodes",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub community_codes: BTreeMap<String, String>,
+    #[serde(
+        rename = "customSlotShortCodes",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub custom_slot_short_codes: BTreeMap<String, String>,
+    /// Preserves unknown future fields safely without strict rejection.
+    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+impl VisitAccessoryPayload {
+    /// Forgiving inbound parser matching `sanitizeIncomingAppearance` in `desktopVisit.ts`:
+    /// clamps transforms, normalizes hex colors, tolerates null/malformed optional subfields,
+    /// and preserves unknown extra keys safely.
+    pub fn from_inbound_value(raw: &Value) -> Option<Self> {
+        let obj = raw.as_object()?;
+        let clean_id = |key: &str| -> Option<String> {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(|s| trim_and_bound_chars(s, 96))
+                .filter(|s| !s.is_empty())
+        };
+        let clean_color = |key: &str| -> Option<String> {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .and_then(normalize_hex_color)
+        };
+
+        let mut transforms = BTreeMap::new();
+        if let Some(tr_obj) = obj.get("transforms").and_then(Value::as_object) {
+            for (slot_key, tf_val) in tr_obj {
+                let clean_slot = slot_key.trim();
+                if clean_slot.is_empty() {
+                    continue;
+                }
+                if let Some(tf_map) = tf_val.as_object() {
+                    let x = tf_map.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let y = tf_map.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let scale = tf_map.get("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    transforms.insert(clean_slot.to_string(), WardrobeTransform::new(x, y, scale));
+                }
+            }
+        }
+
+        let parse_code_map = |field: &str| -> BTreeMap<String, String> {
+            let mut map = BTreeMap::new();
+            if let Some(sub) = obj.get(field).and_then(Value::as_object) {
+                for (k, v) in sub {
+                    let ck = k.trim();
+                    if ck.is_empty() {
+                        continue;
+                    }
+                    if let Some(code) = v
+                        .as_str()
+                        .map(|s| trim_and_bound_chars(s, 64))
+                        .filter(|s| !s.is_empty())
+                    {
+                        map.insert(ck.to_string(), code);
+                    }
+                }
+            }
+            map
+        };
+
+        let known_keys = [
+            "headTop",
+            "headTopColor",
+            "headTopAccent",
+            "face",
+            "faceColor",
+            "faceAccent",
+            "neck",
+            "neckColor",
+            "neckAccent",
+            "headset",
+            "transforms",
+            "communityCodes",
+            "customSlotShortCodes",
+        ];
+        let mut extra = Map::new();
+        for (k, v) in obj {
+            if !known_keys.contains(&k.as_str()) {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+
+        Some(Self {
+            head_top: clean_id("headTop"),
+            head_top_color: clean_color("headTopColor"),
+            head_top_accent: clean_color("headTopAccent"),
+            face: clean_id("face"),
+            face_color: clean_color("faceColor"),
+            face_accent: clean_color("faceAccent"),
+            neck: clean_id("neck"),
+            neck_color: clean_color("neckColor"),
+            neck_accent: clean_color("neckAccent"),
+            headset: obj.get("headset").and_then(Value::as_bool),
+            transforms,
+            community_codes: parse_code_map("communityCodes"),
+            custom_slot_short_codes: parse_code_map("customSlotShortCodes"),
+            extra,
+        })
+    }
 }
 
 /// Official `CatSkinConfig` subset serialized inside `VisitCatAppearance.skin`.
@@ -497,7 +618,7 @@ impl VisitCatAppearance {
 
         let accessories = obj
             .get("accessories")
-            .and_then(|v| serde_json::from_value::<VisitAccessoryPayload>(v.clone()).ok());
+            .and_then(VisitAccessoryPayload::from_inbound_value);
 
         Some(Self {
             skin: VisitSkinConfig {
@@ -2035,5 +2156,116 @@ mod tests {
         assert_eq!(rtt, 40);
         assert_eq!(offset, 500);
         assert_eq!(ntp.server_now_ms(20_000), 20_500);
+    }
+
+    #[test]
+    fn visit_accessory_payload_round_trips_transforms_community_codes_custom_short_codes_and_unknown_fields(
+    ) {
+        let inbound_raw = json!({
+            "t": "v_skin",
+            "appearance": {
+                "skin": {
+                    "id": "ragdoll",
+                    "name": "布偶猫",
+                    "furColor": "#f6f0e6",
+                    "eyeColorTop": "#244b8f"
+                },
+                "collar": "pink",
+                "nameTag": {
+                    "enabled": true,
+                    "name": "糯米团子",
+                    "material": "gold",
+                    "withBell": true
+                },
+                "renderMode": "3d",
+                "accessories": {
+                    "headTop": "fish-clip",
+                    "headTopColor": "#48B8E8",
+                    "headTopAccent": "#FFE27A",
+                    "face": "heart-blush",
+                    "neck": "red-bowtie",
+                    "neckColor": "#d93b48",
+                    "neckAccent": "#f5c842",
+                    "headset": true,
+                    "transforms": {
+                        "headTop": { "x": 0.25, "y": -0.15, "scale": 1.2 },
+                        "face": { "x": 9.9, "y": -4.0, "scale": 5.0 },
+                        "headset": { "x": -0.1, "y": 0.2, "scale": 1.1 }
+                    },
+                    "communityCodes": {
+                        "headTop": "KC3D-FISH01",
+                        "neck": null
+                    },
+                    "customSlotShortCodes": {
+                        "face": "KC2D-HEART9",
+                        "headset": "KC2D-HS0001"
+                    },
+                    "futureAccessoryFlag": { "v": 2 }
+                }
+            }
+        });
+
+        let parsed = InboundFrame::from_json_str(&inbound_raw.to_string())
+            .expect("parse v_skin with extended VisitAccessoryPayload");
+        let InboundFrame::VSkin {
+            appearance: Some(app),
+        } = parsed
+        else {
+            panic!("expected VSkin with appearance");
+        };
+
+        assert_eq!(app.render_mode, Some(VisitRenderDim::ThreeD));
+        assert_eq!(app.collar, VisitCollarColor::Pink);
+        assert!(app.name_tag.enabled);
+        assert_eq!(app.name_tag.name, "糯米团子");
+        assert_eq!(app.name_tag.material.as_deref(), Some("gold"));
+
+        let acc = app.accessories.as_ref().expect("parsed accessories");
+        assert_eq!(acc.head_top.as_deref(), Some("fish-clip"));
+        assert_eq!(acc.head_top_color.as_deref(), Some("#48b8e8"));
+        assert_eq!(acc.head_top_accent.as_deref(), Some("#ffe27a"));
+        assert_eq!(acc.face.as_deref(), Some("heart-blush"));
+        assert_eq!(acc.neck.as_deref(), Some("red-bowtie"));
+        assert_eq!(acc.headset, Some(true));
+        assert_eq!(
+            acc.transforms.get("headTop").copied(),
+            Some(WardrobeTransform::new(0.25, -0.15, 1.2))
+        );
+        // Out-of-bounds inbound transforms clamp safely into [-1..=1] / [0.5..=1.8]
+        assert_eq!(
+            acc.transforms.get("face").copied(),
+            Some(WardrobeTransform::new(1.0, -1.0, 1.8))
+        );
+        assert_eq!(
+            acc.community_codes.get("headTop").map(String::as_str),
+            Some("KC3D-FISH01")
+        );
+        assert!(!acc.community_codes.contains_key("neck"));
+        assert_eq!(
+            acc.custom_slot_short_codes.get("face").map(String::as_str),
+            Some("KC2D-HEART9")
+        );
+        assert_eq!(
+            acc.extra.get("futureAccessoryFlag"),
+            Some(&json!({ "v": 2 }))
+        );
+
+        let outbound_val = serialize_and_check(&OutboundFrame::VSkin { appearance: app });
+        assert_eq!(
+            outbound_val["appearance"]["accessories"]["headTop"],
+            json!("fish-clip")
+        );
+        assert_eq!(
+            outbound_val["appearance"]["accessories"]["face"],
+            json!("heart-blush")
+        );
+        assert_eq!(
+            outbound_val["appearance"]["accessories"]["communityCodes"]["headTop"],
+            json!("KC3D-FISH01")
+        );
+        assert_eq!(
+            outbound_val["appearance"]["accessories"]["customSlotShortCodes"]["face"],
+            json!("KC2D-HEART9")
+        );
     }
 }

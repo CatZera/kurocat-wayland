@@ -1120,7 +1120,7 @@ fn render_wardrobe_tab(
 
     let mut render_col = column![
         row![
-            section_heading("3D 渲染模式 · Render Mode", pal),
+            section_heading("渲染模式 · Render Mode", pal),
             space::horizontal(),
             badge_pill(active_render_badge, pal),
         ]
@@ -1149,11 +1149,11 @@ fn render_wardrobe_tab(
         render_col = render_col.push(
             container(
                 column![
-                    text("💡 3D 装扮饰品需在 3D 模式下渲染 · 3D Accessories Render in 3D Mode")
+                    text("✨ 内置饰品支持 2D / 3D 双模式 · Built-in Accessories Render in 2D & 3D")
                         .size(12)
                         .color(pal.info_fg),
                     text(
-                        "当前处于 2D (CPU) 渲染模式：内置 3D 头饰、眼镜、领结与电竞耳机仅在 3D (EGL) 模式下显示。你在下方调整的搭配仍会实时保存至 wardrobe.json，切换至 3D 后立即生效。"
+                        "当前处于 2D (CPU) 渲染模式：全部 12 款官方内置饰品与霓虹电竞耳机均在 2D 与 3D 模式下同步显示并支持联机串门；仅本地导入的 .glb 3D 模型需切换至 3D (EGL) 模式渲染。"
                     )
                     .size(11)
                     .color(pal.info_fg),
@@ -1297,7 +1297,7 @@ fn render_wardrobe_tab(
     sections.push(card_box(
         pal,
         column![
-            section_heading("装扮槽位与内置 3D 饰品 · Built-in 3D Accessories", pal),
+            section_heading("装扮槽位与内置饰品 · Built-in Accessories", pal),
             row(slot_chips).spacing(6).wrap(),
             slot_status_row,
             rule::horizontal(1),
@@ -1551,7 +1551,7 @@ fn render_wardrobe_tab(
     glb_col = glb_col.push(rule::horizontal(1));
     if imported_glbs.is_empty() {
         glb_col = glb_col.push(
-            text("尚未导入自定义 .glb 饰品；导入后将自动归一化尺寸并刚性挂载至所选槽位。")
+            text("尚未导入自定义 .glb 3D 饰品（仅在 3D 模式下渲染）；导入后将自动归一化尺寸并刚性挂载至所选槽位。")
                 .size(11)
                 .color(pal.text_secondary),
         );

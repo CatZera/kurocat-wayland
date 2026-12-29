@@ -478,8 +478,9 @@ impl PanelModel {
     }
 
     /// Returns `true` when the pet is currently rendering in 2D mode (either by preference or
-    /// due to EGL 3D fallback), so the Wardrobe tab displays the informational note explaining
-    /// that 3D wardrobe accessories render in 3D mode.
+    /// due to EGL 3D fallback), so the Wardrobe tab displays the informational note clarifying
+    /// that all 12 built-in accessories + `headset` render in both 2D & 3D while custom `.glb`
+    /// models require 3D mode.
     pub fn should_show_wardrobe_2d_notice(&self) -> bool {
         self.snapshot.active_render_mode == RenderMode::TwoD
             || self.snapshot.settings.render_mode_enum() == RenderMode::TwoD
@@ -2783,5 +2784,75 @@ mod tests {
             .update(PanelMessage::IpcFocusTabReceived(PanelTabTarget::Settings))
             .is_empty());
         assert_eq!(live.active_tab, PanelTab::Settings);
+    }
+
+    #[test]
+    fn wardrobe_tab_selects_all_12_official_builtins_including_fish_clip_and_heart_blush_plus_headset(
+    ) {
+        use crate::ui::render_panel;
+        use kurocat_core::{builtin_accessories_for_slot, BUILTIN_ACCESSORIES};
+
+        assert_eq!(BUILTIN_ACCESSORIES.len(), 12);
+        let mut model = PanelModel::from_snapshot(DaemonSnapshot::default())
+            .with_initial_tab(Some(PanelTabTarget::Wardrobe));
+        assert_eq!(model.active_tab, PanelTab::Wardrobe);
+        // Fresh default profile remains in 2D mode
+        assert_eq!(model.snapshot.settings.render_mode, "2d");
+        assert!(model.should_show_wardrobe_2d_notice());
+
+        for slot in WardrobeSlot::ALL {
+            assert!(model
+                .update(PanelMessage::SelectWardrobeSlot(slot))
+                .is_empty());
+            let items = builtin_accessories_for_slot(slot);
+            assert!(!items.is_empty());
+            for item in items {
+                let fx = model.update(PanelMessage::EquipWardrobeAccessory {
+                    slot,
+                    item_id: Some(item.id.to_string()),
+                });
+                assert_eq!(
+                    fx,
+                    vec![PanelEffect::SendIpc(PanelToDaemon::Command(
+                        PanelCommand::EquipWardrobeSlot {
+                            slot,
+                            item_id: Some(item.id.to_string()),
+                        }
+                    ))]
+                );
+                assert_eq!(model.snapshot.wardrobe.equipped_slot(slot), Some(item.id));
+                // Exercise full widget tree build on every equipped built-in item
+                let _ = render_panel(&model);
+            }
+        }
+
+        // Explicitly verify fish-clip (`headTop`), heart-blush (`face`), red-bowtie (`neck`) + headset together
+        let _ = model.update(PanelMessage::EquipWardrobeAccessory {
+            slot: WardrobeSlot::HeadTop,
+            item_id: Some("fish-clip".to_string()),
+        });
+        let _ = model.update(PanelMessage::EquipWardrobeAccessory {
+            slot: WardrobeSlot::Face,
+            item_id: Some("heart-blush".to_string()),
+        });
+        let _ = model.update(PanelMessage::EquipWardrobeAccessory {
+            slot: WardrobeSlot::Neck,
+            item_id: Some("red-bowtie".to_string()),
+        });
+        let _ = model.update(PanelMessage::ToggleWardrobeHeadset(true));
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::HeadTop),
+            Some("fish-clip")
+        );
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::Face),
+            Some("heart-blush")
+        );
+        assert_eq!(
+            model.snapshot.wardrobe.equipped_slot(WardrobeSlot::Neck),
+            Some("red-bowtie")
+        );
+        assert!(model.snapshot.wardrobe.headset_enabled());
+        let _ = render_panel(&model);
     }
 }
