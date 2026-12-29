@@ -52,6 +52,40 @@ pub const fn hex_rgb(hex: u32) -> [f32; 3] {
     ]
 }
 
+/// Convert a single IEC 61966-2-1 sRGB channel (`0.0..=1.0`) into linear light (`0.0..=1.0`).
+#[inline]
+pub fn srgb_to_linear_f32(c: f32) -> f32 {
+    if !c.is_finite() {
+        return 0.0;
+    }
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convert an sRGB `[r, g, b]` color (`0.0..=1.0`) into linear light (`0.0..=1.0`).
+#[inline]
+pub fn srgb_rgb_to_linear(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        srgb_to_linear_f32(rgb[0]),
+        srgb_to_linear_f32(rgb[1]),
+        srgb_to_linear_f32(rgb[2]),
+    ]
+}
+
+/// Determinant of the upper-left 3x3 basis of a column-major 4x4 matrix (`> 0.0` for non-inverted transforms).
+#[inline]
+pub fn mat4_upper3x3_determinant(m: [f32; 16]) -> f32 {
+    let c0 = [m[0], m[1], m[2]];
+    let c1 = [m[4], m[5], m[6]];
+    let c2 = [m[8], m[9], m[10]];
+    c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+        + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
+}
+
 /// Hermite smoothstep interpolation (`0.0..=1.0`), matching GLSL `smoothstep(edge0, edge1, x)`.
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {

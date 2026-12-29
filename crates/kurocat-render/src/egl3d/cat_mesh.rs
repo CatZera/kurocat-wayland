@@ -25,6 +25,7 @@ use super::props_mesh::{
     guest_prop_paw_targets_3d, keyboard_uv_world_target_3d, keyboard_uv_world_target_3d_at,
     keycap_world_target_3d, pointer_world_target_3d, GUEST_KEYBOARD_CENTER_X,
 };
+use super::wardrobe_mesh::{ear_tuck_profile_for_loadout, EarTuckProfile};
 
 /// Interleaved `f32` count per 3D vertex (`pos.xyz`, `normal.xyz`, `rest.xyz`, `along`, `part_id`).
 pub const CAT_VERTEX_FLOATS: usize = 11;
@@ -289,6 +290,7 @@ pub struct EvaluatedCatFrame3d {
     /// `(scruff_stretch_y, sleep_loaf_z, scruff_slim)`
     pub u_torso_extra: [f32; 3],
 
+    pub ear_tuck: EarTuckProfile,
     pub ear_left_model: [f32; 16],
     pub ear_right_model: [f32; 16],
 
@@ -1133,6 +1135,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         has_fish_tag,
         name_tag_mat,
         plush_fur_enabled,
+        active_loadout,
         left_kb_world_base,
         right_kb_world_base,
         pointer_world_base,
@@ -1176,6 +1179,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
                 has_tag,
                 main.name_tag_material,
                 main.plush_fur_3d,
+                &main.wardrobe.active_accessories,
                 l_kb,
                 r_kb,
                 ptr_w,
@@ -1208,6 +1212,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
                 has_tag,
                 guest_scene.name_tag_material,
                 guest_scene.plush_fur_3d,
+                &guest_scene.wardrobe.active_accessories,
                 keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.30, 0.48),
                 keyboard_uv_world_target_3d_at(GUEST_KEYBOARD_CENTER_X, 0.70, 0.48),
                 [GUEST_CAT_WORLD_X - 1.16, 0.10, 1.06],
@@ -1245,23 +1250,46 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
     let scruff_clamped = pose.scruff_amount.clamp(0.0, 1.0);
     let sleep = pose.sleep_amount.clamp(0.0, 1.0);
 
-    // 1. Left & right rounded Lathe ears on `head_mount` (`ear_perk` + `ear_twitch_left`/`right`)
-    let perk = pose.ear_perk.clamp(-1.1, 1.25);
-    let build_ear_model = |side: f32, twitch: f32| -> [f32; 16] {
-        let base_roll = -side * 0.08;
+    // 1. Left & right rounded Lathe ears on `head_mount` (`ear_perk`, `ear_twitch_left`/`right`,
+    //    and pose-level dynamic `ear_tuck` beneath full-crown hats & `headset`)
+    let ear_tuck = ear_tuck_profile_for_loadout(active_loadout);
+    let tuck_t = ear_tuck.amount;
+    let raw_perk = if pose.ear_perk.is_finite() {
+        pose.ear_perk.clamp(-1.1, 1.25)
+    } else {
+        0.0
+    };
+    let perk = if raw_perk > 0.0 {
+        raw_perk * (1.0 - 0.78 * tuck_t)
+    } else {
+        raw_perk
+    };
+    let build_ear_model = |side: f32, raw_twitch: f32| -> [f32; 16] {
+        let twitch = if raw_twitch.is_finite() {
+            raw_twitch.clamp(-1.2, 1.2)
+        } else {
+            0.0
+        };
+        let base_roll = -side * 0.08 + side * ear_tuck.inward_rad;
         let perk_roll = if perk >= 0.0 {
             side * perk * 0.09
         } else {
             // Startled / angry airplane ears flare outward & flatten slightly
-            side * perk * 0.34
+            side * perk * 0.34 * (1.0 - 0.45 * tuck_t)
         };
-        let twitch_roll = -side * twitch * 0.24;
-        let pitch = -0.05 - perk.min(0.0) * 0.14 + twitch * 0.08;
-        let sy = (1.03 + perk * 0.05).clamp(0.88, 1.14);
+        let twitch_roll = -side * twitch * 0.24 * (1.0 - 0.30 * tuck_t);
+        let pitch = -0.05 + ear_tuck.downward_rad - perk.min(0.0) * 0.14 + twitch * 0.08;
+        let yaw = -side * (0.04 + 0.08 * tuck_t);
+        let sy = ((1.03 + perk * 0.05) * ear_tuck.scale_y).clamp(0.62, 1.14);
+        let ear_pos = [
+            side * (0.295 - 0.015 * tuck_t),
+            0.255 - 0.055 * tuck_t,
+            -0.015 + 0.068 * tuck_t,
+        ];
         let ear_local = mat4_trs_yxz(
-            [side * 0.295, 0.255, -0.015],
+            ear_pos,
             pitch,
-            -side * 0.04,
+            yaw,
             base_roll + perk_roll + twitch_roll,
             [1.0, sy, 1.0],
         );
@@ -1784,6 +1812,7 @@ pub fn evaluate_cat_frame_3d(scene: &RenderScene, aspect: f32) -> EvaluatedCatFr
         u_bend,
         u_head_rot,
         u_torso_extra,
+        ear_tuck,
         ear_left_model,
         ear_right_model,
         forepaw_left_model,
@@ -4018,5 +4047,199 @@ mod tests {
             f_yowl.open_mouth_amount > 0.3 && f_yowl.blep_amount == 0.0,
             "open tail-yowl mouth must strictly suppress blep_amount to 0.0"
         );
+    }
+
+    #[test]
+    fn dynamic_ear_tuck_lowers_and_folds_3d_ears_under_crown_hats_and_headset_across_all_poses_and_guest(
+    ) {
+        use crate::egl3d::mesh::mat4_upper3x3_determinant;
+        use crate::renderer::GuestPetScene;
+        use kurocat_core::{ClickTarget, GuestPetState, WardrobeSlot, WardrobeState};
+
+        let ear_tip_local = [0.0_f32, 0.340, 0.0];
+        let plush_tip_local = [0.0_f32, 0.340 + BASE_PLUSH_SHELL_THICKNESS * 0.85, 0.0];
+
+        let base_pet = PetState::new("gray"); // fluffy British Shorthair with active PlushShells!
+        let bare_frame = evaluate_cat_frame_3d(
+            &RenderScene::Main(MainPetScene::new(base_pet.clone()).with_plush_fur_3d(true)),
+            315.0 / 330.0,
+        );
+        assert!(bare_frame.plush_shells_active);
+        assert_eq!(bare_frame.ear_tuck, EarTuckProfile::NEUTRAL);
+
+        let bare_left_tip = mat4_transform_point3(bare_frame.ear_left_model, ear_tip_local);
+        let bare_right_tip = mat4_transform_point3(bare_frame.ear_right_model, ear_tip_local);
+        let crown_y = mat4_transform_point3(bare_frame.anchors.head_top, [0.0, 0.0, 0.0])[1];
+        assert!(
+            bare_left_tip[1] > crown_y + 0.14 && bare_right_tip[1] > crown_y + 0.14,
+            "untucked ears should stand upright above crown anchor ({} vs {crown_y})",
+            bare_left_tip[1]
+        );
+
+        // 1. Open accessories (`halo`, `sprout`, `fish-clip`, face/neck items) preserve exact upright ear matrices!
+        for (slot, open_id) in [
+            (WardrobeSlot::HeadTop, "halo"),
+            (WardrobeSlot::HeadTop, "sprout"),
+            (WardrobeSlot::HeadTop, "fish-clip"),
+            (WardrobeSlot::Face, "pixel-shades"),
+            (WardrobeSlot::Face, "round-glasses"),
+            (WardrobeSlot::Face, "heart-blush"),
+            (WardrobeSlot::Neck, "red-bowtie"),
+        ] {
+            let mut ws = WardrobeState::default();
+            assert!(ws.equip_slot(slot, Some(open_id.to_string())));
+            let open_frame = evaluate_cat_frame_3d(
+                &RenderScene::Main(
+                    MainPetScene::new(base_pet.clone())
+                        .with_plush_fur_3d(true)
+                        .with_wardrobe(ws),
+                ),
+                315.0 / 330.0,
+            );
+            assert_eq!(open_frame.ear_tuck.amount, 0.0);
+            assert_eq!(open_frame.ear_left_model, bare_frame.ear_left_model);
+            assert_eq!(open_frame.ear_right_model, bare_frame.ear_right_model);
+        }
+
+        // 2. All 5 full-crown hats, `headset`, and combined hat+`headset` tuck both base ears and PlushShells
+        //    cleanly underneath the crown brim with bounded, finite, non-inverted transforms!
+        let mut loadouts: Vec<(&str, WardrobeState)> = Vec::new();
+        for hat_id in ["witch-hat", "beret", "straw-hat", "chef-hat", "bucket-hat"] {
+            let mut ws = WardrobeState::default();
+            ws.equip_slot(WardrobeSlot::HeadTop, Some(hat_id.to_string()));
+            loadouts.push((hat_id, ws));
+        }
+        let mut hs_ws = WardrobeState::default();
+        hs_ws.set_headset_enabled(true);
+        loadouts.push(("headset", hs_ws));
+
+        let mut combo_ws = WardrobeState::default();
+        combo_ws.equip_slot(WardrobeSlot::HeadTop, Some("bucket-hat".to_string()));
+        combo_ws.set_headset_enabled(true);
+        loadouts.push(("bucket-hat+headset", combo_ws));
+
+        for (label, ws) in &loadouts {
+            let tucked = evaluate_cat_frame_3d(
+                &RenderScene::Main(
+                    MainPetScene::new(base_pet.clone())
+                        .with_plush_fur_3d(true)
+                        .with_wardrobe(ws.clone()),
+                ),
+                315.0 / 330.0,
+            );
+            assert!(tucked.ear_tuck.amount > 0.60 && tucked.ear_tuck.amount <= 1.0);
+            assert!(tucked.plush_shells_active);
+
+            for m in [tucked.ear_left_model, tucked.ear_right_model] {
+                assert!(m.iter().all(|v| v.is_finite()));
+                let det = mat4_upper3x3_determinant(m);
+                assert!(
+                    (0.55..=1.20).contains(&det),
+                    "expected non-inverted positive ear determinant for `{label}`, got {det}"
+                );
+            }
+
+            let left_tip = mat4_transform_point3(tucked.ear_left_model, ear_tip_local);
+            let right_tip = mat4_transform_point3(tucked.ear_right_model, ear_tip_local);
+            let left_plush_tip = mat4_transform_point3(tucked.ear_left_model, plush_tip_local);
+            let right_plush_tip = mat4_transform_point3(tucked.ear_right_model, plush_tip_local);
+
+            // Ear tips tuck substantially lower (sitting beneath crown / headband) and subtly inward + forward
+            assert!(
+                left_tip[1] < bare_left_tip[1] - 0.14 && right_tip[1] < bare_right_tip[1] - 0.14,
+                "`{label}` must tuck ear tips significantly downward ({} vs {})",
+                left_tip[1],
+                bare_left_tip[1]
+            );
+            assert!(
+                left_plush_tip[1] < bare_left_tip[1] - 0.10
+                    && right_plush_tip[1] < bare_right_tip[1] - 0.10,
+                "`{label}` must also tuck outer PlushShells ear tips downward"
+            );
+            let head_cx = MAIN_CAT_WORLD_X;
+            assert!(
+                (left_tip[0] - head_cx).abs() < (bare_left_tip[0] - head_cx).abs()
+                    && (right_tip[0] - head_cx).abs() < (bare_right_tip[0] - head_cx).abs(),
+                "`{label}` must tuck ear tips subtly inward toward crown centerline"
+            );
+        }
+
+        // 3. Bounded & non-inverted across all extreme `CatPose` states (petting, scruff-drag, angry, sleepy, ear-twitch)
+        let mut max_ws = WardrobeState::default();
+        max_ws.equip_slot(WardrobeSlot::HeadTop, Some("witch-hat".to_string()));
+        max_ws.set_headset_enabled(true);
+
+        let mut pet_head = base_pet.clone();
+        pet_head.trigger_click_reaction(ClickTarget::Head);
+        pet_head.tick(0.08);
+
+        let mut pet_scruff = base_pet.clone();
+        pet_scruff.on_drag_start();
+        for _ in 0..5 {
+            pet_scruff.on_drag_move(1200.0, -400.0);
+            pet_scruff.tick(0.03);
+        }
+
+        let mut pet_angry = base_pet.clone();
+        pet_angry.set_expression(PetExpression::Angry);
+        pet_angry.trigger_click_reaction(ClickTarget::Tail);
+        pet_angry.tick(0.06);
+
+        let mut pet_sleep = base_pet.clone();
+        for _ in 0..350 {
+            pet_sleep.tick(0.1);
+        }
+
+        for (pose_name, p_state) in [
+            ("head_pet", pet_head),
+            ("scruff_drag", pet_scruff),
+            ("angry_yowl", pet_angry),
+            ("deep_sleep", pet_sleep),
+        ] {
+            let f = evaluate_cat_frame_3d(
+                &RenderScene::Main(
+                    MainPetScene::new(p_state)
+                        .with_plush_fur_3d(true)
+                        .with_wardrobe(max_ws.clone()),
+                ),
+                315.0 / 330.0,
+            );
+            for (ear_label, m) in [("left", f.ear_left_model), ("right", f.ear_right_model)] {
+                assert!(
+                    m.iter().all(|v| v.is_finite()),
+                    "non-finite {ear_label} ear matrix in `{pose_name}`"
+                );
+                let det = mat4_upper3x3_determinant(m);
+                assert!(
+                    (0.55..=1.20).contains(&det),
+                    "inverted or out-of-bounds {ear_label} ear determinant {det} in `{pose_name}`"
+                );
+            }
+        }
+
+        // 4. Visiting Guest 3D cat wearing synced full-crown hat or headset gets identical dynamic ear-tuck!
+        let guest_bare = evaluate_cat_frame_3d(
+            &RenderScene::Guest(GuestPetScene::new(GuestPetState::new(
+                "KC-8M4P2Q9",
+                "访客",
+                "ragdoll",
+                false,
+            ))),
+            315.0 / 330.0,
+        );
+        let mut guest_hat_ws = WardrobeState::default();
+        guest_hat_ws.equip_slot(WardrobeSlot::HeadTop, Some("straw-hat".to_string()));
+        let guest_hat = evaluate_cat_frame_3d(
+            &RenderScene::Guest(
+                GuestPetScene::new(GuestPetState::new("KC-8M4P2Q9", "访客", "ragdoll", false))
+                    .with_wardrobe(guest_hat_ws),
+            ),
+            315.0 / 330.0,
+        );
+        assert_eq!(guest_bare.ear_tuck.amount, 0.0);
+        assert!((guest_hat.ear_tuck.amount - 0.88).abs() < 1e-5);
+        let g_bare_tip_y = mat4_transform_point3(guest_bare.ear_left_model, ear_tip_local)[1];
+        let g_hat_tip_y = mat4_transform_point3(guest_hat.ear_left_model, ear_tip_local)[1];
+        assert!(g_hat_tip_y < g_bare_tip_y - 0.14);
     }
 }

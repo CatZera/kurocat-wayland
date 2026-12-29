@@ -23,7 +23,7 @@ use thiserror::Error;
 use super::cat_mesh::CatAnchors3d;
 use super::mesh::{
     add3, cross3, length3, mat3_mul_vec3, mat4_identity, mat4_mul, mat4_transform_point3,
-    mat4_trs_yxz, normal_mat3_from_mat4, normalize3, sub3,
+    mat4_trs_yxz, mat4_upper3x3_determinant, normal_mat3_from_mat4, normalize3, sub3,
 };
 
 /// Floats per interleaved `.glb` vertex:
@@ -83,7 +83,15 @@ pub enum GlbAlphaMode {
     Blend,
 }
 
-/// Decoded embedded RGBA8 `baseColorTexture` image + sampler wrap/filter hints.
+/// Color-space encoding of an embedded glTF 2.0 texture (`Srgb` for `baseColorTexture` and
+/// `emissiveTexture`; `Linear` for non-color data maps such as `metallicRoughnessTexture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlbTextureColorSpace {
+    Srgb,
+    Linear,
+}
+
+/// Decoded embedded RGBA8 glTF 2.0 texture image + sampler wrap/filter hints + color space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedGlbTexture {
     pub width: u32,
@@ -93,6 +101,7 @@ pub struct DecodedGlbTexture {
     pub wrap_s_clamp: bool,
     pub wrap_t_clamp: bool,
     pub nearest_filter: bool,
+    pub color_space: GlbTextureColorSpace,
 }
 
 /// Single material primitive draw range inside [`LoadedGlbAccessory`].
@@ -102,8 +111,21 @@ pub struct GlbPrimitiveDraw3d {
     pub index_count: i32,
     pub base_color_factor: [f32; 4],
     pub base_color_texture: Option<usize>,
+    /// glTF 2.0 `metallicFactor` clamped to `0.0..=1.0` (spec default `1.0`).
+    pub metallic_factor: f32,
+    /// glTF 2.0 `roughnessFactor` clamped to `0.04..=1.0` (spec default `1.0`).
+    pub roughness_factor: f32,
+    /// Linear-space glTF 2.0 `metallicRoughnessTexture` (`G` = roughness, `B` = metallic).
+    pub metallic_roughness_texture: Option<usize>,
+    /// glTF 2.0 `emissiveFactor` (including optional `KHR_materials_emissive_strength`), clamped `0.0..=4.0`.
+    pub emissive_factor: [f32; 3],
+    /// sRGB-space glTF 2.0 `emissiveTexture`.
+    pub emissive_texture: Option<usize>,
     pub alpha_mode: GlbAlphaMode,
+    pub double_sided: bool,
     pub unlit: bool,
+    /// Slot-normalized local-space AABB center used for deterministic back-to-front `Blend` sorting.
+    pub center: [f32; 3],
 }
 
 impl GlbPrimitiveDraw3d {
@@ -112,6 +134,27 @@ impl GlbPrimitiveDraw3d {
     pub fn is_translucent(&self) -> bool {
         matches!(self.alpha_mode, GlbAlphaMode::Blend)
     }
+}
+
+/// Return the indices of all `AlphaMode::Blend` primitives in `primitives` sorted **back-to-front**
+/// by transformed OpenGL view-space depth (`(model_view * center).z`, further / more negative drawn first),
+/// breaking ties deterministically by primitive index.
+pub fn sort_blend_primitive_indices(
+    primitives: &[GlbPrimitiveDraw3d],
+    model_view: [f32; 16],
+) -> Vec<usize> {
+    let mut blend_entries: Vec<(f32, usize)> = primitives
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_translucent() && p.index_count > 0)
+        .map(|(idx, p)| {
+            let z_view = mat4_transform_point3(model_view, p.center)[2];
+            let safe_z = if z_view.is_finite() { z_view } else { 0.0 };
+            (safe_z, idx)
+        })
+        .collect();
+    blend_entries.sort_by(|(za, ia), (zb, ib)| za.total_cmp(zb).then_with(|| ia.cmp(ib)));
+    blend_entries.into_iter().map(|(_, idx)| idx).collect()
 }
 
 /// Validated, world-flattened, slot-normalized rigid `.glb` accessory ready for GPU upload.
@@ -246,22 +289,238 @@ fn gltf_mat4_to_col_major(m: [[f32; 4]; 4]) -> [f32; 16] {
 }
 
 #[inline]
-fn mat4_upper3x3_determinant(m: [f32; 16]) -> f32 {
-    let c0 = [m[0], m[1], m[2]];
-    let c1 = [m[4], m[5], m[6]];
-    let c2 = [m[8], m[9], m[10]];
-    c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
-        + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
-}
-
-#[inline]
 fn is_finite_mat4(m: &[f32; 16]) -> bool {
     m.iter().all(|v| v.is_finite())
 }
 
 #[inline]
 fn is_supported_required_extension(ext: &str) -> bool {
-    ext.trim().eq_ignore_ascii_case("KHR_materials_unlit")
+    let clean = ext.trim();
+    clean.eq_ignore_ascii_case("KHR_materials_unlit")
+        || clean.eq_ignore_ascii_case("KHR_materials_emissive_strength")
+        || clean.eq_ignore_ascii_case("EXT_texture_webp")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawMaterialProps {
+    base_color_factor: [f32; 4],
+    metallic_factor: f32,
+    roughness_factor: f32,
+    emissive_factor: [f32; 3],
+    double_sided: bool,
+    alpha_cutoff: f32,
+    unlit: bool,
+}
+
+impl Default for RawMaterialProps {
+    fn default() -> Self {
+        Self {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            double_sided: false,
+            alpha_cutoff: 0.5,
+            unlit: false,
+        }
+    }
+}
+
+fn sanitize_and_extract_json_materials_and_webp(
+    json_val: &mut serde_json::Value,
+) -> (Vec<RawMaterialProps>, Vec<bool>, bool) {
+    let mut mutated = false;
+    let mut raw_materials = Vec::new();
+
+    if let Some(mats) = json_val
+        .get_mut("materials")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        raw_materials.reserve(mats.len());
+        for m in mats {
+            let mut props = RawMaterialProps::default();
+            let Some(m_obj) = m.as_object_mut() else {
+                raw_materials.push(props);
+                continue;
+            };
+
+            if let Some(ds) = m_obj
+                .get("doubleSided")
+                .and_then(serde_json::Value::as_bool)
+            {
+                props.double_sided = ds;
+            }
+
+            if let Some(ac_val) = m_obj.get_mut("alphaCutoff") {
+                if let Some(ac) = ac_val.as_f64().map(|v| v as f32) {
+                    if ac.is_finite() {
+                        props.alpha_cutoff = ac.clamp(0.01, 0.99);
+                        if ac < 0.0 {
+                            *ac_val = serde_json::json!(0.0);
+                            mutated = true;
+                        }
+                    }
+                }
+            }
+
+            if let Some(pbr_obj) = m_obj
+                .get_mut("pbrMetallicRoughness")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if let Some(bcf_arr) = pbr_obj
+                    .get_mut("baseColorFactor")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    if bcf_arr.len() == 4 {
+                        for (axis, item) in bcf_arr.iter_mut().enumerate() {
+                            if let Some(v) = item.as_f64().map(|x| x as f32) {
+                                let clamped = if v.is_finite() {
+                                    v.clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                props.base_color_factor[axis] = clamped;
+                                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                                    *item = serde_json::json!(clamped);
+                                    mutated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(mf_val) = pbr_obj.get_mut("metallicFactor") {
+                    if let Some(mf) = mf_val.as_f64().map(|v| v as f32) {
+                        let clamped = if mf.is_finite() {
+                            mf.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        props.metallic_factor = clamped;
+                        if !mf.is_finite() || !(0.0..=1.0).contains(&mf) {
+                            *mf_val = serde_json::json!(clamped);
+                            mutated = true;
+                        }
+                    }
+                }
+
+                if let Some(rf_val) = pbr_obj.get_mut("roughnessFactor") {
+                    if let Some(rf) = rf_val.as_f64().map(|v| v as f32) {
+                        props.roughness_factor = if rf.is_finite() {
+                            rf.clamp(0.04, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let schema_rf = if rf.is_finite() {
+                            rf.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        if !rf.is_finite() || !(0.0..=1.0).contains(&rf) {
+                            *rf_val = serde_json::json!(schema_rf);
+                            mutated = true;
+                        }
+                    }
+                }
+            }
+
+            let mut emissive_strength = 1.0_f32;
+            if let Some(exts) = m_obj
+                .get("extensions")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (ext_key, ext_val) in exts {
+                    if ext_key.eq_ignore_ascii_case("KHR_materials_unlit") {
+                        props.unlit = true;
+                    } else if ext_key.eq_ignore_ascii_case("KHR_materials_emissive_strength") {
+                        if let Some(s) = ext_val
+                            .get("emissiveStrength")
+                            .and_then(serde_json::Value::as_f64)
+                            .map(|v| v as f32)
+                            .filter(|v| v.is_finite())
+                        {
+                            emissive_strength = s.max(0.0);
+                        }
+                    }
+                }
+            }
+
+            if let Some(ef_arr) = m_obj
+                .get_mut("emissiveFactor")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                if ef_arr.len() == 3 {
+                    for (axis, item) in ef_arr.iter_mut().enumerate() {
+                        if let Some(v) = item.as_f64().map(|x| x as f32) {
+                            let base_e = if v.is_finite() { v } else { 0.0 };
+                            props.emissive_factor[axis] =
+                                (base_e * emissive_strength).clamp(0.0, 4.0);
+                            let schema_e = base_e.clamp(0.0, 1.0);
+                            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                                *item = serde_json::json!(schema_e);
+                                mutated = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            raw_materials.push(props);
+        }
+    }
+
+    let mut image_webp_flags = Vec::new();
+    if let Some(imgs) = json_val
+        .get_mut("images")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        image_webp_flags.reserve(imgs.len());
+        for img in imgs {
+            let mut is_webp = false;
+            if let Some(img_obj) = img.as_object_mut() {
+                if img_obj
+                    .get("mimeType")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("image/webp"))
+                {
+                    is_webp = true;
+                    // `gltf-json` 1.4 without `EXT_texture_webp` validates `mimeType` against
+                    // `["image/jpeg", "image/png"]`; normalize for schema validation and track WebP flag.
+                    img_obj.insert("mimeType".to_string(), serde_json::json!("image/png"));
+                    mutated = true;
+                }
+            }
+            image_webp_flags.push(is_webp);
+        }
+    }
+
+    if let Some(texs) = json_val
+        .get_mut("textures")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for tex in texs {
+            if let Some(tex_obj) = tex.as_object_mut() {
+                if !tex_obj.contains_key("source") {
+                    let webp_src = tex_obj
+                        .get("extensions")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|exts| {
+                            exts.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("EXT_texture_webp"))
+                                .map(|(_, v)| v)
+                        })
+                        .and_then(|v| v.get("source"))
+                        .and_then(serde_json::Value::as_u64);
+                    if let Some(src_idx) = webp_src {
+                        tex_obj.insert("source".to_string(), serde_json::json!(src_idx));
+                        mutated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    (raw_materials, image_webp_flags, mutated)
 }
 
 fn validate_buffer_view_bounds(
@@ -393,6 +652,8 @@ fn validate_accessor_bounds(
 
 fn decode_embedded_texture(
     tex: &gltf::Texture<'_>,
+    color_space: GlbTextureColorSpace,
+    is_webp_override: bool,
     buffers: &[Option<Vec<u8>>],
     total_tex_bytes: &mut usize,
 ) -> Option<DecodedGlbTexture> {
@@ -425,14 +686,25 @@ fn decode_embedded_texture(
         return None;
     }
 
-    let guessed_format = match mime_hint {
-        Some("image/png") => Some(ImageFormat::Png),
-        Some("image/jpeg" | "image/jpg") => Some(ImageFormat::Jpeg),
-        _ => image::guess_format(raw_bytes).ok(),
+    let hinted_format = if is_webp_override {
+        Some(ImageFormat::WebP)
+    } else {
+        match mime_hint.map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("image/png") => Some(ImageFormat::Png),
+            Some(m)
+                if m.eq_ignore_ascii_case("image/jpeg") || m.eq_ignore_ascii_case("image/jpg") =>
+            {
+                Some(ImageFormat::Jpeg)
+            }
+            Some(m) if m.eq_ignore_ascii_case("image/webp") => Some(ImageFormat::WebP),
+            _ => None,
+        }
     };
-    let format = match guessed_format {
+    let magic_format = image::guess_format(raw_bytes).ok();
+    let format = match magic_format.or(hinted_format) {
         Some(ImageFormat::Png) => ImageFormat::Png,
         Some(ImageFormat::Jpeg) => ImageFormat::Jpeg,
+        Some(ImageFormat::WebP) => ImageFormat::WebP,
         _ => return None,
     };
 
@@ -483,7 +755,36 @@ fn decode_embedded_texture(
         wrap_s_clamp,
         wrap_t_clamp,
         nearest_filter,
+        color_space,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_gltf_texture(
+    tex: &gltf::Texture<'_>,
+    color_space: GlbTextureColorSpace,
+    buffers: &[Option<Vec<u8>>],
+    image_webp_flags: &[bool],
+    tex_cache: &mut HashMap<(usize, GlbTextureColorSpace), Option<usize>>,
+    textures: &mut Vec<DecodedGlbTexture>,
+    total_tex_bytes: &mut usize,
+) -> Option<usize> {
+    let key = (tex.index(), color_space);
+    if let Some(&cached) = tex_cache.get(&key) {
+        return cached;
+    }
+    let is_webp = image_webp_flags
+        .get(tex.source().index())
+        .copied()
+        .unwrap_or(false);
+    let decoded =
+        decode_embedded_texture(tex, color_space, is_webp, buffers, total_tex_bytes).map(|img| {
+            let slot_idx = textures.len();
+            textures.push(img);
+            slot_idx
+        });
+    tex_cache.insert(key, decoded);
+    decoded
 }
 
 fn triangulate_mode_indices(
@@ -544,8 +845,9 @@ fn extract_mesh_at_transform(
     mesh: &gltf::Mesh<'_>,
     world_mat: [f32; 16],
     buffers: &[Option<Vec<u8>>],
-    material_unlit_flags: &[bool],
-    tex_cache: &mut HashMap<usize, Option<usize>>,
+    raw_materials: &[RawMaterialProps],
+    image_webp_flags: &[bool],
+    tex_cache: &mut HashMap<(usize, GlbTextureColorSpace), Option<usize>>,
     textures: &mut Vec<DecodedGlbTexture>,
     total_tex_bytes: &mut usize,
     out_vertices: &mut Vec<f32>,
@@ -812,65 +1114,67 @@ fn extract_mesh_at_transform(
 
         let mat = prim.material();
         let pbr = mat.pbr_metallic_roughness();
-        let raw_bcf = pbr.base_color_factor();
-        let base_color_factor = [
-            if raw_bcf[0].is_finite() {
-                raw_bcf[0].clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            if raw_bcf[1].is_finite() {
-                raw_bcf[1].clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            if raw_bcf[2].is_finite() {
-                raw_bcf[2].clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            if raw_bcf[3].is_finite() {
-                raw_bcf[3].clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-        ];
+        let mat_props = mat
+            .index()
+            .and_then(|idx| raw_materials.get(idx).copied())
+            .unwrap_or_default();
 
         let base_color_texture = pbr.base_color_texture().and_then(|info| {
-            let tex = info.texture();
-            let gltf_tex_idx = tex.index();
-            if let Some(&cached) = tex_cache.get(&gltf_tex_idx) {
-                return cached;
-            }
-            let decoded = decode_embedded_texture(&tex, buffers, total_tex_bytes).map(|img| {
-                let slot_idx = textures.len();
-                textures.push(img);
-                slot_idx
-            });
-            tex_cache.insert(gltf_tex_idx, decoded);
-            decoded
+            resolve_gltf_texture(
+                &info.texture(),
+                GlbTextureColorSpace::Srgb,
+                buffers,
+                image_webp_flags,
+                tex_cache,
+                textures,
+                total_tex_bytes,
+            )
+        });
+        let metallic_roughness_texture = pbr.metallic_roughness_texture().and_then(|info| {
+            resolve_gltf_texture(
+                &info.texture(),
+                GlbTextureColorSpace::Linear,
+                buffers,
+                image_webp_flags,
+                tex_cache,
+                textures,
+                total_tex_bytes,
+            )
+        });
+        let emissive_texture = mat.emissive_texture().and_then(|info| {
+            resolve_gltf_texture(
+                &info.texture(),
+                GlbTextureColorSpace::Srgb,
+                buffers,
+                image_webp_flags,
+                tex_cache,
+                textures,
+                total_tex_bytes,
+            )
         });
 
         let alpha_mode = match mat.alpha_mode() {
             gltf::material::AlphaMode::Opaque => GlbAlphaMode::Opaque,
             gltf::material::AlphaMode::Mask => GlbAlphaMode::Mask {
-                cutoff: mat.alpha_cutoff().unwrap_or(0.5).clamp(0.01, 0.99),
+                cutoff: mat_props.alpha_cutoff,
             },
             gltf::material::AlphaMode::Blend => GlbAlphaMode::Blend,
         };
 
-        let unlit = mat
-            .index()
-            .and_then(|idx| material_unlit_flags.get(idx).copied())
-            .unwrap_or(false);
-
         out_primitives.push(GlbPrimitiveDraw3d {
             first_index,
             index_count: added_indices as i32,
-            base_color_factor,
+            base_color_factor: mat_props.base_color_factor,
             base_color_texture,
+            metallic_factor: mat_props.metallic_factor,
+            roughness_factor: mat_props.roughness_factor,
+            metallic_roughness_texture,
+            emissive_factor: mat_props.emissive_factor,
+            emissive_texture,
             alpha_mode,
-            unlit,
+            double_sided: mat_props.double_sided,
+            unlit: mat_props.unlit,
+            center: [0.0, 0.0, 0.0],
         });
     }
 
@@ -902,8 +1206,9 @@ fn traverse_node_hierarchy(
     remaining_visits: &mut usize,
     ancestors: &mut Vec<usize>,
     buffers: &[Option<Vec<u8>>],
-    material_unlit_flags: &[bool],
-    tex_cache: &mut HashMap<usize, Option<usize>>,
+    raw_materials: &[RawMaterialProps],
+    image_webp_flags: &[bool],
+    tex_cache: &mut HashMap<(usize, GlbTextureColorSpace), Option<usize>>,
     textures: &mut Vec<DecodedGlbTexture>,
     total_tex_bytes: &mut usize,
     out_vertices: &mut Vec<f32>,
@@ -936,7 +1241,8 @@ fn traverse_node_hierarchy(
             &mesh,
             world_mat,
             buffers,
-            material_unlit_flags,
+            raw_materials,
+            image_webp_flags,
             tex_cache,
             textures,
             total_tex_bytes,
@@ -955,7 +1261,8 @@ fn traverse_node_hierarchy(
             remaining_visits,
             ancestors,
             buffers,
-            material_unlit_flags,
+            raw_materials,
+            image_webp_flags,
             tex_cache,
             textures,
             total_tex_bytes,
@@ -1024,26 +1331,14 @@ pub fn load_rigid_glb_for_slot(
         }
     }
 
-    let material_unlit_flags: Vec<bool> = json_val
-        .get("materials")
-        .and_then(serde_json::Value::as_array)
-        .map(|mats| {
-            mats.iter()
-                .map(|m| {
-                    m.get("extensions")
-                        .and_then(serde_json::Value::as_object)
-                        .is_some_and(|exts| {
-                            exts.keys()
-                                .any(|k| k.eq_ignore_ascii_case("KHR_materials_unlit"))
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let (raw_materials, image_webp_flags, json_sanitized) =
+        sanitize_and_extract_json_materials_and_webp(&mut json_val);
 
-    let (document, mut blob) = if strip_validated_unlit_req {
-        if let Some(obj) = json_val.as_object_mut() {
-            obj.remove("extensionsRequired");
+    let (document, mut blob) = if strip_validated_unlit_req || json_sanitized {
+        if strip_validated_unlit_req {
+            if let Some(obj) = json_val.as_object_mut() {
+                obj.remove("extensionsRequired");
+            }
         }
         let root: gltf::json::Root = serde_json::from_value(json_val)
             .map_err(|err| GlbLoadError::MalformedBinary(err.to_string()))?;
@@ -1098,7 +1393,7 @@ pub fn load_rigid_glb_for_slot(
     let mut indices = Vec::new();
     let mut primitives = Vec::new();
     let mut textures = Vec::new();
-    let mut tex_cache: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut tex_cache: HashMap<(usize, GlbTextureColorSpace), Option<usize>> = HashMap::new();
     let mut total_tex_bytes = 0_usize;
     let mut ancestors = Vec::with_capacity(16);
     let mut remaining_visits = MAX_GLB_NODE_VISITS;
@@ -1115,7 +1410,8 @@ pub fn load_rigid_glb_for_slot(
                 &mut remaining_visits,
                 &mut ancestors,
                 &buffers,
-                &material_unlit_flags,
+                &raw_materials,
+                &image_webp_flags,
                 &mut tex_cache,
                 &mut textures,
                 &mut total_tex_bytes,
@@ -1142,7 +1438,8 @@ pub fn load_rigid_glb_for_slot(
                     &mut remaining_visits,
                     &mut ancestors,
                     &buffers,
-                    &material_unlit_flags,
+                    &raw_materials,
+                    &image_webp_flags,
                     &mut tex_cache,
                     &mut textures,
                     &mut total_tex_bytes,
@@ -1158,7 +1455,8 @@ pub fn load_rigid_glb_for_slot(
                 &mesh,
                 mat4_identity(),
                 &buffers,
-                &material_unlit_flags,
+                &raw_materials,
+                &image_webp_flags,
                 &mut tex_cache,
                 &mut textures,
                 &mut total_tex_bytes,
@@ -1208,7 +1506,7 @@ pub fn load_rigid_glb_for_slot(
 
     let mut norm_min = [f32::INFINITY; 3];
     let mut norm_max = [f32::NEG_INFINITY; 3];
-    for v in vert_chunks {
+    for v in vert_chunks.iter_mut() {
         v[0] = (v[0] - center[0]) * norm_scale;
         v[1] = (v[1] - pivot_y) * norm_scale;
         v[2] = (v[2] - center[2]) * norm_scale;
@@ -1216,6 +1514,32 @@ pub fn load_rigid_glb_for_slot(
             norm_min[axis] = norm_min[axis].min(v[axis]);
             norm_max[axis] = norm_max[axis].max(v[axis]);
         }
+    }
+
+    for prim in &mut primitives {
+        let start = prim.first_index as usize;
+        let end = start
+            .saturating_add(prim.index_count.max(0) as usize)
+            .min(indices.len());
+        let mut p_min = [f32::INFINITY; 3];
+        let mut p_max = [f32::NEG_INFINITY; 3];
+        for &v_idx in &indices[start..end] {
+            if let Some(v) = vert_chunks.get(v_idx as usize) {
+                for axis in 0..3 {
+                    p_min[axis] = p_min[axis].min(v[axis]);
+                    p_max[axis] = p_max[axis].max(v[axis]);
+                }
+            }
+        }
+        prim.center = if p_min[0].is_finite() {
+            [
+                (p_min[0] + p_max[0]) * 0.5,
+                (p_min[1] + p_max[1]) * 0.5,
+                (p_min[2] + p_max[2]) * 0.5,
+            ]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
     }
 
     Ok(LoadedGlbAccessory {
@@ -1897,6 +2221,253 @@ mod tests {
         assert!(matches!(
             load_rigid_glb_for_slot(&tex_xf_req_glb, WardrobeSlot::Face),
             Err(GlbLoadError::UnsupportedRequiredExtension(ext)) if ext == "KHR_texture_transform"
+        ));
+    }
+
+    #[test]
+    fn extracts_clamps_pbr_emissive_metallic_roughness_double_sided_webp_srgb_and_sorts_blend_back_to_front(
+    ) {
+        use crate::egl3d::mesh::build_camera_view_proj;
+        use core::f32::consts::PI;
+
+        // Encode 3 tiny embedded textures:
+        // - image 0 (PNG, baseColorTexture -> Srgb)
+        // - image 1 (PNG, metallicRoughnessTexture -> Linear)
+        // - image 2 (WebP, emissiveTexture -> Srgb, also shared across primitive 0 & primitive 2!)
+        let encode_img = |rgba: [u8; 4], fmt: ImageFormat| -> Vec<u8> {
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(2, 2, Rgba(rgba));
+            let mut out = Vec::new();
+            img.write_to(&mut Cursor::new(&mut out), fmt).unwrap();
+            out
+        };
+        let png_base = encode_img([220, 180, 60, 255], ImageFormat::Png);
+        let png_mr = encode_img([0, 80, 240, 255], ImageFormat::Png);
+        let webp_emit = encode_img([60, 250, 210, 255], ImageFormat::WebP);
+
+        // Build 4 primitives at distinct Z depths (`z = +0.6` front, `z = -0.6` back, `z = 0.0` mid-tie A & B):
+        // - Prim 0: Opaque PBR metal (`doubleSided: false`, out-of-range factors clamped) at `z = 0.2`
+        // - Prim 1: Blend front visor (`z = +0.6`, closer to camera)
+        // - Prim 2: Blend back veil (`z = -0.6`, further from camera, `doubleSided: true`, shared WebP emissive)
+        // - Prim 3 & Prim 4: Co-located Blend layers at `z = 0.0` (verifying deterministic tie-breaking by primitive index!)
+        let make_tri = |z: f32| -> [[f32; 3]; 3] { [[-0.4, 0.0, z], [0.4, 0.0, z], [0.0, 0.6, z]] };
+        let prim_tris = [
+            make_tri(0.2),
+            make_tri(0.6),
+            make_tri(-0.6),
+            make_tri(0.0),
+            make_tri(0.0),
+        ];
+        let uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+
+        let mut bin = Vec::new();
+        let mut pos_views = Vec::new();
+        for tri in &prim_tris {
+            let off = bin.len();
+            for p in tri {
+                for f in *p {
+                    bin.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            pos_views.push((off, bin.len() - off));
+        }
+        let uv_off = bin.len();
+        for uv in uvs {
+            for f in uv {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv_len = bin.len() - uv_off;
+
+        let push_blob = |buf: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+            let off = buf.len();
+            buf.extend_from_slice(bytes);
+            (off, bytes.len())
+        };
+        let (img0_off, img0_len) = push_blob(&mut bin, &png_base);
+        let (img1_off, img1_len) = push_blob(&mut bin, &png_mr);
+        let (img2_off, img2_len) = push_blob(&mut bin, &webp_emit);
+
+        let mut buffer_views = Vec::new();
+        let mut accessors = Vec::new();
+        for (i, &(off, len)) in pos_views.iter().enumerate() {
+            let z = prim_tris[i][0][2];
+            buffer_views.push(
+                json!({ "buffer": 0, "byteOffset": off, "byteLength": len, "target": 34962 }),
+            );
+            accessors.push(json!({
+                "bufferView": i,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-0.4, 0.0, z],
+                "max": [0.4, 0.6, z]
+            }));
+        }
+        let uv_view_idx = buffer_views.len();
+        buffer_views.push(
+            json!({ "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len, "target": 34962 }),
+        );
+        let uv_acc_idx = accessors.len();
+        accessors.push(json!({
+            "bufferView": uv_view_idx,
+            "componentType": 5126,
+            "count": 3,
+            "type": "VEC2"
+        }));
+
+        let img0_view = buffer_views.len();
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": img0_off, "byteLength": img0_len }));
+        let img1_view = buffer_views.len();
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": img1_off, "byteLength": img1_len }));
+        let img2_view = buffer_views.len();
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": img2_off, "byteLength": img2_len }));
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["EXT_texture_webp", "KHR_materials_emissive_strength"],
+            "extensionsRequired": ["EXT_texture_webp"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "TEXCOORD_0": uv_acc_idx }, "material": 0 },
+                    { "attributes": { "POSITION": 1, "TEXCOORD_0": uv_acc_idx }, "material": 1 },
+                    { "attributes": { "POSITION": 2, "TEXCOORD_0": uv_acc_idx }, "material": 2 },
+                    { "attributes": { "POSITION": 3, "TEXCOORD_0": uv_acc_idx }, "material": 3 },
+                    { "attributes": { "POSITION": 4, "TEXCOORD_0": uv_acc_idx }, "material": 3 }
+                ]
+            }],
+            "materials": [
+                {
+                    "name": "ClampedMetalGlow",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.5, -0.2, 0.8, 1.0],
+                        "baseColorTexture": { "index": 0 },
+                        "metallicFactor": 1.8,
+                        "roughnessFactor": 0.0,
+                        "metallicRoughnessTexture": { "index": 1 }
+                    },
+                    "emissiveFactor": [2.5, -0.4, 9.0],
+                    "emissiveTexture": { "index": 2 },
+                    "doubleSided": false,
+                    "alphaMode": "OPAQUE"
+                },
+                {
+                    "name": "FrontVisorBlend",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.4, 0.8, 1.0, 0.45],
+                        "metallicFactor": -0.5,
+                        "roughnessFactor": 0.15
+                    },
+                    "doubleSided": false,
+                    "alphaMode": "BLEND"
+                },
+                {
+                    "name": "BackVeilDoubleSidedBlend",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.0, 0.5, 0.8, 0.55]
+                    },
+                    "emissiveFactor": [0.8, 0.5, 1.0],
+                    "emissiveTexture": { "index": 2 },
+                    "extensions": {
+                        "KHR_materials_emissive_strength": { "emissiveStrength": 3.0 }
+                    },
+                    "doubleSided": true,
+                    "alphaMode": "BLEND"
+                },
+                {
+                    "name": "MidTieBlend",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.9, 0.9, 0.9, 0.35]
+                    },
+                    "doubleSided": true,
+                    "alphaMode": "BLEND"
+                }
+            ],
+            "textures": [
+                { "source": 0 },
+                { "source": 1 },
+                { "extensions": { "EXT_texture_webp": { "source": 2 } } }
+            ],
+            "images": [
+                { "bufferView": img0_view, "mimeType": "image/png" },
+                { "bufferView": img1_view, "mimeType": "image/png" },
+                { "bufferView": img2_view, "mimeType": "image/webp" }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": buffer_views,
+            "accessors": accessors
+        });
+
+        let glb = pack_glb_chunks(&doc, &bin);
+        let loaded =
+            load_rigid_glb_for_slot(&glb, WardrobeSlot::Face).expect("load PBR + WebP .glb");
+
+        assert_eq!(loaded.primitives.len(), 5);
+        // Shared WebP emissiveTexture (glTF texture 2) referenced by material 0 & material 2 must decode ONCE!
+        assert_eq!(loaded.textures.len(), 3);
+        assert_eq!(loaded.textures[0].color_space, GlbTextureColorSpace::Srgb);
+        assert_eq!(loaded.textures[1].color_space, GlbTextureColorSpace::Linear);
+        assert_eq!(loaded.textures[2].color_space, GlbTextureColorSpace::Srgb);
+
+        // Prim 0: clamped factors + Srgb base/emissive + Linear metallicRoughness + single-sided
+        let p0 = &loaded.primitives[0];
+        assert_eq!(p0.base_color_factor, [1.0, 0.0, 0.8, 1.0]);
+        assert_eq!(p0.metallic_factor, 1.0);
+        assert!((p0.roughness_factor - 0.04).abs() < 1e-6);
+        assert_eq!(p0.emissive_factor, [2.5, 0.0, 4.0]);
+        assert_eq!(p0.base_color_texture, Some(0));
+        assert_eq!(p0.metallic_roughness_texture, Some(1));
+        assert_eq!(p0.emissive_texture, Some(2));
+        assert!(!p0.double_sided);
+
+        // Prim 1: negative metallicFactor clamped to 0.0
+        let p1 = &loaded.primitives[1];
+        assert_eq!(p1.metallic_factor, 0.0);
+        assert!((p1.roughness_factor - 0.15).abs() < 1e-6);
+        assert!(!p1.double_sided);
+
+        // Prim 2: glTF 2.0 default metallic=1.0, roughness=1.0, KHR_materials_emissive_strength 3x clamped <= 4.0,
+        //         deduplicated WebP emissive_texture == Some(2), and double_sided == true
+        let p2 = &loaded.primitives[2];
+        assert_eq!(p2.metallic_factor, 1.0);
+        assert_eq!(p2.roughness_factor, 1.0);
+        assert!((p2.emissive_factor[0] - 2.4).abs() < 1e-5);
+        assert!((p2.emissive_factor[1] - 1.5).abs() < 1e-5);
+        assert!((p2.emissive_factor[2] - 3.0).abs() < 1e-5);
+        assert_eq!(p2.emissive_texture, Some(2));
+        assert!(p2.double_sided);
+
+        // Verify deterministic back-to-front sorting of `Blend` primitives (Prim 0 is Opaque and excluded!):
+        // Facing camera (`yaw = 0`): Prim 2 (`z = -0.6` back) -> Prim 3 (`z = 0.0` tie first) -> Prim 4 (`z = 0.0` tie second) -> Prim 1 (`z = +0.6` front)
+        let (view, _, _) = build_camera_view_proj(1.0);
+        let order_front = sort_blend_primitive_indices(&loaded.primitives, view);
+        assert_eq!(order_front, vec![2, 3, 4, 1]);
+
+        // Rotated 180° around Y (`yaw = PI`): Prim 1 is now furthest from camera and Prim 2 is closest,
+        // while co-located Prim 3 & Prim 4 preserve deterministic `[3, 4]` index tie-break!
+        let flipped_mv = mat4_mul(
+            view,
+            mat4_trs_yxz([0.0, 0.86, 0.32], 0.0, PI, 0.0, [1.0, 1.0, 1.0]),
+        );
+        let order_flipped = sort_blend_primitive_indices(&loaded.primitives, flipped_mv);
+        assert_eq!(order_flipped, vec![1, 3, 4, 2]);
+
+        // Also ensure `EXT_meshopt_compression` in `extensionsRequired` is still strictly rejected!
+        let meshopt_doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["EXT_meshopt_compression"],
+            "extensionsRequired": ["EXT_meshopt_compression"],
+            "scenes": [{ "nodes": [] }]
+        });
+        let meshopt_glb = pack_glb_chunks(&meshopt_doc, &[]);
+        assert!(matches!(
+            load_rigid_glb_for_slot(&meshopt_glb, WardrobeSlot::HeadTop),
+            Err(GlbLoadError::UnsupportedRequiredExtension(ext)) if ext == "EXT_meshopt_compression"
         ));
     }
 }

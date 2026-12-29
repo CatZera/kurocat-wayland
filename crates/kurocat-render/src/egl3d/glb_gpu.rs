@@ -13,10 +13,10 @@ use kurocat_core::{
 
 use super::cat_mesh::CatAnchors3d;
 use super::glb_loader::{
-    load_rigid_glb_for_slot, DecodedGlbTexture, GlbAlphaMode, GlbPrimitiveDraw3d,
-    LoadedGlbAccessory, GLB_VERTEX_FLOATS,
+    load_rigid_glb_for_slot, sort_blend_primitive_indices, DecodedGlbTexture, GlbAlphaMode,
+    GlbPrimitiveDraw3d, GlbTextureColorSpace, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
 };
-use super::mesh::{mat4_mul, normal_mat3_from_mat4};
+use super::mesh::{mat4_mul, mat4_transform_point3, normal_mat3_from_mat4, srgb_rgb_to_linear};
 use super::sidecar_3d::{
     build_procedural_3d_for_slot, build_sticker_quad_3d_for_slot,
     evaluate_custom_sidecar_model_matrix_3d, CustomSidecar3dKind,
@@ -38,6 +38,12 @@ struct GlbProgramLocations {
     u_base_color: Option<glow::UniformLocation>,
     u_has_tex: Option<glow::UniformLocation>,
     u_base_tex: Option<glow::UniformLocation>,
+    u_mr_factors: Option<glow::UniformLocation>,
+    u_has_mr_tex: Option<glow::UniformLocation>,
+    u_mr_tex: Option<glow::UniformLocation>,
+    u_emissive_factor: Option<glow::UniformLocation>,
+    u_has_emissive_tex: Option<glow::UniformLocation>,
+    u_emissive_tex: Option<glow::UniformLocation>,
     u_alpha_cutoff: Option<glow::UniformLocation>,
     u_unlit: Option<glow::UniformLocation>,
     u_opacity: Option<glow::UniformLocation>,
@@ -96,6 +102,12 @@ impl GlbGpuCache {
             u_base_color: gl.get_uniform_location(program, "u_base_color"),
             u_has_tex: gl.get_uniform_location(program, "u_has_tex"),
             u_base_tex: gl.get_uniform_location(program, "u_base_tex"),
+            u_mr_factors: gl.get_uniform_location(program, "u_mr_factors"),
+            u_has_mr_tex: gl.get_uniform_location(program, "u_has_mr_tex"),
+            u_mr_tex: gl.get_uniform_location(program, "u_mr_tex"),
+            u_emissive_factor: gl.get_uniform_location(program, "u_emissive_factor"),
+            u_has_emissive_tex: gl.get_uniform_location(program, "u_has_emissive_tex"),
+            u_emissive_tex: gl.get_uniform_location(program, "u_emissive_tex"),
             u_alpha_cutoff: gl.get_uniform_location(program, "u_alpha_cutoff"),
             u_unlit: gl.get_uniform_location(program, "u_unlit"),
             u_opacity: gl.get_uniform_location(program, "u_opacity"),
@@ -256,11 +268,11 @@ impl GlbGpuCache {
                     .slot_color(slot)
                     .and_then(parse_hex_rgb_u8)
                     .map_or([1.0, 1.0, 1.0], |[r, g, b]| {
-                        [
+                        srgb_rgb_to_linear([
                             f32::from(r) / 255.0,
                             f32::from(g) / 255.0,
                             f32::from(b) / 255.0,
-                        ]
+                        ])
                     });
                 self.active_draws.push(ActiveGlbDraw {
                     key,
@@ -322,70 +334,122 @@ impl GlbGpuCache {
         gl.uniform_matrix_4_f32_slice(self.locs.u_proj.as_ref(), false, &proj);
         gl.uniform_1_f32(self.locs.u_opacity.as_ref(), opacity);
         gl.uniform_1_i32(self.locs.u_base_tex.as_ref(), 0);
-        gl.active_texture(glow::TEXTURE0);
+        gl.uniform_1_i32(self.locs.u_mr_tex.as_ref(), 1);
+        gl.uniform_1_i32(self.locs.u_emissive_tex.as_ref(), 2);
 
-        for draw in &self.active_draws {
-            let Some(CachedGlbEntry::Ready(asset)) = self.entries.get(&draw.key) else {
-                continue;
-            };
-            if !asset
-                .primitives
-                .iter()
-                .any(|p| p.is_translucent() == translucent_pass)
-            {
-                continue;
-            }
+        gl.front_face(glow::CCW);
+        gl.cull_face(glow::BACK);
+        let mut cull_enabled = false;
 
-            let mv = mat4_mul(view, draw.model);
-            let nrm = normal_mat3_from_mat4(mv);
-            gl.uniform_matrix_4_f32_slice(self.locs.u_model_view.as_ref(), false, &mv);
-            gl.uniform_matrix_3_f32_slice(self.locs.u_normal_mat.as_ref(), false, &nrm);
-            gl.bind_vertex_array(Some(asset.vao));
-
-            for prim in &asset.primitives {
-                if prim.is_translucent() != translucent_pass || prim.index_count <= 0 {
+        if !translucent_pass {
+            for draw in &self.active_draws {
+                let Some(CachedGlbEntry::Ready(asset)) = self.entries.get(&draw.key) else {
+                    continue;
+                };
+                if !asset.primitives.iter().any(|p| !p.is_translucent()) {
                     continue;
                 }
-                let tinted_base = [
-                    prim.base_color_factor[0] * draw.slot_tint[0],
-                    prim.base_color_factor[1] * draw.slot_tint[1],
-                    prim.base_color_factor[2] * draw.slot_tint[2],
-                    prim.base_color_factor[3],
-                ];
-                gl.uniform_4_f32_slice(self.locs.u_base_color.as_ref(), &tinted_base);
 
-                if let Some(tex_handle) = prim
-                    .base_color_texture
-                    .and_then(|idx| asset.textures.get(idx))
-                    .copied()
-                {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(tex_handle));
-                    gl.uniform_1_f32(self.locs.u_has_tex.as_ref(), 1.0);
-                } else {
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                    gl.uniform_1_f32(self.locs.u_has_tex.as_ref(), 0.0);
+                let mv = mat4_mul(view, draw.model);
+                let nrm = normal_mat3_from_mat4(mv);
+                gl.uniform_matrix_4_f32_slice(self.locs.u_model_view.as_ref(), false, &mv);
+                gl.uniform_matrix_3_f32_slice(self.locs.u_normal_mat.as_ref(), false, &nrm);
+                gl.bind_vertex_array(Some(asset.vao));
+
+                for prim in &asset.primitives {
+                    if prim.is_translucent() || prim.index_count <= 0 {
+                        continue;
+                    }
+                    emit_glb_primitive(gl, &self.locs, asset, draw, prim, &mut cull_enabled);
                 }
+            }
+        } else {
+            // Collect matching draws; use `sort_blend_primitive_indices` directly for single-asset
+            // pass and unified view-space depth sorting across slots when multiple blend sidecars exist.
+            let translucent_draws: Vec<(usize, &ActiveGlbDraw, &CachedGlbGpuAsset, [f32; 16])> =
+                self.active_draws
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(di, draw)| {
+                        let Some(CachedGlbEntry::Ready(asset)) = self.entries.get(&draw.key) else {
+                            return None;
+                        };
+                        if asset
+                            .primitives
+                            .iter()
+                            .any(|p| p.is_translucent() && p.index_count > 0)
+                        {
+                            Some((di, draw, asset.as_ref(), mat4_mul(view, draw.model)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
 
-                let cutoff = match prim.alpha_mode {
-                    GlbAlphaMode::Mask { cutoff } => cutoff,
-                    GlbAlphaMode::Opaque | GlbAlphaMode::Blend => -1.0,
-                };
-                gl.uniform_1_f32(self.locs.u_alpha_cutoff.as_ref(), cutoff);
-                gl.uniform_1_f32(
-                    self.locs.u_unlit.as_ref(),
-                    if prim.unlit { 1.0 } else { 0.0 },
-                );
+            if let &[(_, draw, asset, mv)] = translucent_draws.as_slice() {
+                let nrm = normal_mat3_from_mat4(mv);
+                gl.uniform_matrix_4_f32_slice(self.locs.u_model_view.as_ref(), false, &mv);
+                gl.uniform_matrix_3_f32_slice(self.locs.u_normal_mat.as_ref(), false, &nrm);
+                gl.bind_vertex_array(Some(asset.vao));
+                for prim_idx in sort_blend_primitive_indices(&asset.primitives, mv) {
+                    emit_glb_primitive(
+                        gl,
+                        &self.locs,
+                        asset,
+                        draw,
+                        &asset.primitives[prim_idx],
+                        &mut cull_enabled,
+                    );
+                }
+            } else {
+                let mut sorted_items: Vec<(f32, usize, usize, usize)> = Vec::new();
+                for (list_pos, &(draw_idx, _draw, asset, mv)) in
+                    translucent_draws.iter().enumerate()
+                {
+                    for (prim_idx, prim) in asset.primitives.iter().enumerate() {
+                        if prim.is_translucent() && prim.index_count > 0 {
+                            let z = mat4_transform_point3(mv, prim.center)[2];
+                            let safe_z = if z.is_finite() { z } else { 0.0 };
+                            sorted_items.push((safe_z, draw_idx, prim_idx, list_pos));
+                        }
+                    }
+                }
+                sorted_items.sort_by(|(za, da, pa, _), (zb, db, pb, _)| {
+                    za.total_cmp(zb)
+                        .then_with(|| da.cmp(db))
+                        .then_with(|| pa.cmp(pb))
+                });
 
-                let byte_offset = (prim.first_index as usize) * core::mem::size_of::<u32>();
-                gl.draw_elements(
-                    glow::TRIANGLES,
-                    prim.index_count,
-                    glow::UNSIGNED_INT,
-                    byte_offset as i32,
-                );
+                let mut bound_list_pos: Option<usize> = None;
+                for (_, _, prim_idx, list_pos) in sorted_items {
+                    let (_, draw, asset, mv) = translucent_draws[list_pos];
+                    if bound_list_pos != Some(list_pos) {
+                        let nrm = normal_mat3_from_mat4(mv);
+                        gl.uniform_matrix_4_f32_slice(self.locs.u_model_view.as_ref(), false, &mv);
+                        gl.uniform_matrix_3_f32_slice(self.locs.u_normal_mat.as_ref(), false, &nrm);
+                        gl.bind_vertex_array(Some(asset.vao));
+                        bound_list_pos = Some(list_pos);
+                    }
+                    emit_glb_primitive(
+                        gl,
+                        &self.locs,
+                        asset,
+                        draw,
+                        &asset.primitives[prim_idx],
+                        &mut cull_enabled,
+                    );
+                }
             }
         }
 
+        if cull_enabled {
+            gl.disable(glow::CULL_FACE);
+        }
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.bind_vertex_array(None);
     }
@@ -404,6 +468,93 @@ impl GlbGpuCache {
     }
 }
 
+unsafe fn bind_optional_texture_unit(
+    gl: &glow::Context,
+    unit: u32,
+    tex_idx: Option<usize>,
+    textures: &[glow::Texture],
+    flag_loc: Option<&glow::UniformLocation>,
+) {
+    gl.active_texture(unit);
+    if let Some(handle) = tex_idx.and_then(|idx| textures.get(idx)).copied() {
+        gl.bind_texture(glow::TEXTURE_2D, Some(handle));
+        gl.uniform_1_f32(flag_loc, 1.0);
+    } else {
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.uniform_1_f32(flag_loc, 0.0);
+    }
+}
+
+unsafe fn emit_glb_primitive(
+    gl: &glow::Context,
+    locs: &GlbProgramLocations,
+    asset: &CachedGlbGpuAsset,
+    draw: &ActiveGlbDraw,
+    prim: &GlbPrimitiveDraw3d,
+    cull_enabled: &mut bool,
+) {
+    let want_cull = !prim.double_sided;
+    if want_cull != *cull_enabled {
+        if want_cull {
+            gl.enable(glow::CULL_FACE);
+        } else {
+            gl.disable(glow::CULL_FACE);
+        }
+        *cull_enabled = want_cull;
+    }
+
+    let tinted_base = [
+        prim.base_color_factor[0] * draw.slot_tint[0],
+        prim.base_color_factor[1] * draw.slot_tint[1],
+        prim.base_color_factor[2] * draw.slot_tint[2],
+        prim.base_color_factor[3],
+    ];
+    gl.uniform_4_f32_slice(locs.u_base_color.as_ref(), &tinted_base);
+    gl.uniform_2_f32(
+        locs.u_mr_factors.as_ref(),
+        prim.metallic_factor,
+        prim.roughness_factor,
+    );
+    gl.uniform_3_f32_slice(locs.u_emissive_factor.as_ref(), &prim.emissive_factor);
+
+    bind_optional_texture_unit(
+        gl,
+        glow::TEXTURE0,
+        prim.base_color_texture,
+        &asset.textures,
+        locs.u_has_tex.as_ref(),
+    );
+    bind_optional_texture_unit(
+        gl,
+        glow::TEXTURE1,
+        prim.metallic_roughness_texture,
+        &asset.textures,
+        locs.u_has_mr_tex.as_ref(),
+    );
+    bind_optional_texture_unit(
+        gl,
+        glow::TEXTURE2,
+        prim.emissive_texture,
+        &asset.textures,
+        locs.u_has_emissive_tex.as_ref(),
+    );
+
+    let cutoff = match prim.alpha_mode {
+        GlbAlphaMode::Mask { cutoff } => cutoff,
+        GlbAlphaMode::Opaque | GlbAlphaMode::Blend => -1.0,
+    };
+    gl.uniform_1_f32(locs.u_alpha_cutoff.as_ref(), cutoff);
+    gl.uniform_1_f32(locs.u_unlit.as_ref(), if prim.unlit { 1.0 } else { 0.0 });
+
+    let byte_offset = (prim.first_index as usize) * core::mem::size_of::<u32>();
+    gl.draw_elements(
+        glow::TRIANGLES,
+        prim.index_count,
+        glow::UNSIGNED_INT,
+        byte_offset as i32,
+    );
+}
+
 unsafe fn upload_glb_texture(
     gl: &glow::Context,
     decoded: &DecodedGlbTexture,
@@ -412,10 +563,19 @@ unsafe fn upload_glb_texture(
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
 
-    let filter = if decoded.nearest_filter {
+    let internal_format = match decoded.color_space {
+        GlbTextureColorSpace::Srgb => glow::SRGB8_ALPHA8 as i32,
+        GlbTextureColorSpace::Linear => glow::RGBA8 as i32,
+    };
+    let mag_filter = if decoded.nearest_filter {
         glow::NEAREST as i32
     } else {
         glow::LINEAR as i32
+    };
+    let min_filter = if decoded.nearest_filter {
+        glow::NEAREST_MIPMAP_NEAREST as i32
+    } else {
+        glow::LINEAR_MIPMAP_LINEAR as i32
     };
     let wrap_s = if decoded.wrap_s_clamp {
         glow::CLAMP_TO_EDGE as i32
@@ -428,14 +588,10 @@ unsafe fn upload_glb_texture(
         glow::REPEAT as i32
     };
 
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap_s);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap_t);
     gl.tex_image_2d(
         glow::TEXTURE_2D,
         0,
-        glow::RGBA8 as i32,
+        internal_format,
         decoded.width as i32,
         decoded.height as i32,
         0,
@@ -443,6 +599,11 @@ unsafe fn upload_glb_texture(
         glow::UNSIGNED_BYTE,
         glow::PixelUnpackData::Slice(Some(&decoded.rgba8)),
     );
+    gl.generate_mipmap(glow::TEXTURE_2D);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_filter);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, mag_filter);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap_s);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap_t);
     gl.bind_texture(glow::TEXTURE_2D, None);
     Ok(tex)
 }

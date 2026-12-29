@@ -7,7 +7,7 @@
 
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use kurocat_core::{parse_hex_rgb_u8, CatPose, WardrobeSlot, WardrobeState};
+use kurocat_core::{parse_hex_rgb_u8, AccessoryLoadout, CatPose, WardrobeSlot, WardrobeState};
 
 use super::cat_mesh::{
     pear_radius_at_y, pear_surface_z, sample_catmull_rom_3d, CatAnchors3d, MeshRange,
@@ -27,6 +27,96 @@ pub struct WardrobeDrawCall3d {
     pub material: StudioMaterial3d,
     /// `1.0` for opaque studio parts; `< 1.0` for semi-transparent parts (e.g. `round-glasses` lenses).
     pub alpha: f32,
+}
+
+/// Deterministic 3D ear-tuck posture modulation activated when a full-crown hat
+/// (`witch-hat`, `beret`, `straw-hat`, `chef-hat`, `bucket-hat`) or `headset` is equipped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EarTuckProfile {
+    /// Normalized ear-tuck weight (`0.0..=1.0`, strictly `0.0` when unequipped or wearing open items).
+    pub amount: f32,
+    /// Subtle inward roll angle in radians (`>= 0.0`) pulling ear tips toward the crown centerline.
+    pub inward_rad: f32,
+    /// Forward/downward fold pitch angle in radians (`>= 0.0`) tucking ears under brims & headbands.
+    pub downward_rad: f32,
+    /// Vertical ear length multiplier (`0.72..=1.0`, `1.0` when untucked).
+    pub scale_y: f32,
+}
+
+impl EarTuckProfile {
+    /// Strictly neutral ear-tuck profile (`0.0` tuck, `1.0` vertical scale).
+    pub const NEUTRAL: Self = Self {
+        amount: 0.0,
+        inward_rad: 0.0,
+        downward_rad: 0.0,
+        scale_y: 1.0,
+    };
+
+    /// Construct a bounded, non-inverted [`EarTuckProfile`] from a normalized `0.0..=1.0` tuck weight.
+    #[inline]
+    pub fn from_amount(raw_amount: f32) -> Self {
+        if !raw_amount.is_finite() || raw_amount <= 0.0 {
+            return Self::NEUTRAL;
+        }
+        let t = raw_amount.clamp(0.0, 1.0);
+        Self {
+            amount: t,
+            inward_rad: 0.16 * t,
+            downward_rad: 0.84 * t,
+            scale_y: 1.0 - 0.30 * t,
+        }
+    }
+}
+
+impl Default for EarTuckProfile {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
+}
+
+/// Returns `true` when `id` is one of the 5 built-in full-crown `headTop` hats
+/// (`witch-hat`, `beret`, `straw-hat`, `chef-hat`, `bucket-hat`) that cover the upper ear line.
+#[inline]
+pub fn is_full_crown_hat_id(id: &str) -> bool {
+    matches!(
+        id.trim(),
+        "witch-hat" | "beret" | "straw-hat" | "chef-hat" | "bucket-hat"
+    )
+}
+
+#[inline]
+fn crown_hat_tuck_weight(id: &str) -> f32 {
+    match id.trim() {
+        "bucket-hat" => 0.92,
+        "witch-hat" | "straw-hat" => 0.88,
+        "beret" => 0.84,
+        "chef-hat" => 0.78,
+        _ => 0.0,
+    }
+}
+
+/// Evaluate the structured [`EarTuckProfile`] for an equipped [`AccessoryLoadout`].
+///
+/// Activates smoothly for all 5 full-crown `headTop` hats (`witch-hat`, `beret`, `straw-hat`,
+/// `chef-hat`, `bucket-hat`) and `headset` (clamping cleanly to `1.0` when both are combined),
+/// while remaining strictly [`EarTuckProfile::NEUTRAL`] (`0.0`) for `halo`, `sprout`, `fish-clip`,
+/// `face`/`neck` items, custom sidecars, and unequipped loadouts.
+pub fn ear_tuck_profile_for_loadout(loadout: &AccessoryLoadout) -> EarTuckProfile {
+    let hat_w = loadout
+        .equipped_slot(WardrobeSlot::HeadTop)
+        .map_or(0.0, crown_hat_tuck_weight);
+    let hs_w = if loadout.headset_enabled() { 0.76 } else { 0.0 };
+    if hat_w <= 0.0 && hs_w <= 0.0 {
+        return EarTuckProfile::NEUTRAL;
+    }
+    let combined = (hat_w.max(hs_w) + hat_w.min(hs_w) * 0.35).clamp(0.0, 1.0);
+    EarTuckProfile::from_amount(combined)
+}
+
+/// Return the normalized `0.0..=1.0` dynamic ear-tuck weight for `loadout`.
+#[inline]
+pub fn ear_tuck_for_loadout(loadout: &AccessoryLoadout) -> f32 {
+    ear_tuck_profile_for_loadout(loadout).amount
 }
 
 /// Sub-mesh ranges for a single built-in 3D accessory grouped by material role.
@@ -2313,5 +2403,88 @@ mod tests {
                 .any(|d| d.range == atlas.heart_blush.primary),
             "expected heart-blush primary 3D draw on Guest scene"
         );
+    }
+
+    #[test]
+    fn ear_tuck_profile_activates_for_full_crown_hats_and_headset_and_stays_zero_for_open_items() {
+        use kurocat_core::CommunitySlotMeta;
+
+        // 1. Unequipped loadout is strictly neutral
+        let empty = AccessoryLoadout::default();
+        assert_eq!(ear_tuck_for_loadout(&empty), 0.0);
+        assert_eq!(
+            ear_tuck_profile_for_loadout(&empty),
+            EarTuckProfile::NEUTRAL
+        );
+
+        // 2. All 5 full-crown hats activate bounded non-zero tuck
+        for crown_id in ["witch-hat", "beret", "straw-hat", "chef-hat", "bucket-hat"] {
+            assert!(is_full_crown_hat_id(crown_id));
+            let mut ws = WardrobeState::default();
+            assert!(ws.equip_slot(WardrobeSlot::HeadTop, Some(crown_id.to_string())));
+            let prof = ear_tuck_profile_for_loadout(&ws.active_accessories);
+            assert!(
+                prof.amount >= 0.75 && prof.amount <= 1.0,
+                "expected active ear tuck for `{crown_id}`, got {}",
+                prof.amount
+            );
+            assert!(prof.inward_rad > 0.08 && prof.inward_rad <= 0.25);
+            assert!(prof.downward_rad > 0.45 && prof.downward_rad <= 1.0);
+            assert!(prof.scale_y >= 0.70 && prof.scale_y < 0.85);
+
+            // Combined with `headset: true` clamps cleanly to <= 1.0 without inverting
+            ws.set_headset_enabled(true);
+            let both = ear_tuck_profile_for_loadout(&ws.active_accessories);
+            assert!(
+                both.amount >= prof.amount && both.amount <= 1.0,
+                "combined `{crown_id}` + headset must clamp cleanly in [prof.amount, 1.0], got {}",
+                both.amount
+            );
+            assert!(both.scale_y >= 0.70 && both.scale_y <= 1.0);
+        }
+
+        // 3. Headset alone activates clean tuck
+        let mut hs_only = WardrobeState::default();
+        hs_only.set_headset_enabled(true);
+        let hs_prof = ear_tuck_profile_for_loadout(&hs_only.active_accessories);
+        assert!((hs_prof.amount - 0.76).abs() < 1e-5);
+        assert!(hs_prof.inward_rad > 0.05 && hs_prof.downward_rad > 0.40 && hs_prof.scale_y < 0.90);
+
+        // 4. Open `headTop` items (`sprout`, `halo`, `fish-clip`), `face`/`neck` items, and custom sidecars stay strictly 0.0
+        for open_head in ["sprout", "halo", "fish-clip"] {
+            assert!(!is_full_crown_hat_id(open_head));
+            let mut ws = WardrobeState::default();
+            assert!(ws.equip_slot(WardrobeSlot::HeadTop, Some(open_head.to_string())));
+            ws.equip_slot(WardrobeSlot::Face, Some("pixel-shades".to_string()));
+            ws.equip_slot(WardrobeSlot::Neck, Some("red-bowtie".to_string()));
+            assert_eq!(
+                ear_tuck_profile_for_loadout(&ws.active_accessories),
+                EarTuckProfile::NEUTRAL,
+                "`{open_head}` + face/neck accessories must keep ear tuck strictly 0.0"
+            );
+        }
+
+        for face_id in ["pixel-shades", "round-glasses", "heart-blush"] {
+            let mut ws = WardrobeState::default();
+            assert!(ws.equip_slot(WardrobeSlot::Face, Some(face_id.to_string())));
+            assert_eq!(ear_tuck_for_loadout(&ws.active_accessories), 0.0);
+        }
+
+        let mut custom_loadout = AccessoryLoadout {
+            head_top: Some("community:glb-custom-crown".to_string()),
+            ..AccessoryLoadout::default()
+        };
+        custom_loadout.community_slot_meta.insert(
+            "headTop".to_string(),
+            CommunitySlotMeta {
+                id: "community:glb-custom-crown".to_string(),
+                slot: WardrobeSlot::HeadTop,
+                name: "Custom Crown".to_string(),
+                mode: "glb_3d".to_string(),
+                short_code: None,
+                extra: serde_json::Map::new(),
+            },
+        );
+        assert_eq!(ear_tuck_for_loadout(&custom_loadout), 0.0);
     }
 }

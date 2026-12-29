@@ -1252,9 +1252,11 @@ void main() {
 }
 "#;
 
-/// Rigid `.glb` 3D accessory fragment shader (`#version 300 es`, ADR 0010) with optional
-/// `baseColorTexture` sampling, per-vertex `COLOR_0`, `MASK` alpha cutoff, double-sided normals,
-/// harmonious analytical half-Lambert studio lighting + soft Fresnel rim, and premultiplied alpha.
+/// Rigid `.glb` 3D accessory fragment shader (`#version 300 es`, ADR 0010) with linear-space
+/// `baseColorTexture` (`GL_SRGB8_ALPHA8`) + vertex `COLOR_0` + slot tint, Trowbridge-Reitz GGX
+/// `metallic` / `roughness` specular & Schlick Fresnel (`metallicRoughnessTexture` `.g` roughness,
+/// `.b` metallic) with studio softbox reflection fill, additive `emissiveFactor * emissiveTexture`,
+/// `MASK` alpha cutoff, double-sided normals, linear-to-sRGB output encoding, and premultiplied alpha.
 pub const GLB_FRAG_SRC: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
@@ -1267,46 +1269,103 @@ in vec4 v_color;
 uniform vec4 u_base_color;
 uniform float u_has_tex;
 uniform sampler2D u_base_tex;
+uniform vec2 u_mr_factors;
+uniform float u_has_mr_tex;
+uniform sampler2D u_mr_tex;
+uniform vec3 u_emissive_factor;
+uniform float u_has_emissive_tex;
+uniform sampler2D u_emissive_tex;
 uniform float u_alpha_cutoff;
 uniform float u_unlit;
 uniform float u_opacity;
 
 out vec4 frag_color;
 
+vec3 linear_to_srgb(vec3 lin) {
+    vec3 c = max(lin, vec3(0.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), c));
+}
+
 void main() {
     vec4 tex_col = (u_has_tex > 0.5) ? texture(u_base_tex, v_uv) : vec4(1.0);
-    vec4 albedo = clamp(tex_col * v_color * u_base_color, 0.0, 1.0);
+    vec4 base = clamp(tex_col * v_color * u_base_color, 0.0, 1.0);
 
-    if (u_alpha_cutoff > 0.0 && albedo.a < u_alpha_cutoff) {
+    if (u_alpha_cutoff > 0.0 && base.a < u_alpha_cutoff) {
         discard;
     }
-    if (albedo.a < 0.004) {
+    if (base.a < 0.004) {
         discard;
     }
 
-    vec3 col = albedo.rgb;
+    vec3 lin_col = base.rgb;
     if (u_unlit < 0.5) {
         vec3 n = normalize(v_normal_view);
         if (!gl_FrontFacing) {
             n = -n;
         }
         vec3 v = normalize(v_view_dir);
+        float ndv = clamp(dot(n, v), 0.001, 1.0);
+
+        float metallic = u_mr_factors.x;
+        float roughness = u_mr_factors.y;
+        if (u_has_mr_tex > 0.5) {
+            vec4 mr_sample = texture(u_mr_tex, v_uv);
+            roughness *= mr_sample.g;
+            metallic *= mr_sample.b;
+        }
+        metallic = clamp(metallic, 0.0, 1.0);
+        roughness = clamp(roughness, 0.04, 1.0);
+
         vec3 key_dir = normalize(vec3(-0.30, 0.74, 0.60));
         vec3 fill_dir = normalize(vec3(0.75, 0.31, 0.58));
 
         float ndl = dot(n, key_dir);
-        float wrap = clamp(ndl * 0.46 + 0.64, 0.34, 1.12);
-        float fill = max(dot(n, fill_dir), 0.0) * 0.12;
-        col = col * (mix(0.72, 1.10, wrap) + fill);
+        float wrap = clamp(ndl * 0.46 + 0.64, 0.30, 1.12);
+        float fill = max(dot(n, fill_dir), 0.0) * 0.16;
+        float studio_diff = mix(0.48, 1.14, wrap) + fill;
 
+        vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
+        vec3 diffuse = base.rgb * (1.0 - metallic) * studio_diff;
+
+        // Trowbridge-Reitz GGX normal distribution + Schlick-GGX geometry + Schlick Fresnel
         vec3 h = normalize(key_dir + v);
-        float spec = pow(max(dot(n, h), 0.0), 26.0) * 0.14;
-        float fres = pow(1.0 - max(dot(n, v), 0.0), 2.5) * 0.16;
-        vec3 rim_col = mix(col, vec3(1.0, 0.98, 0.96), 0.55);
-        col = clamp(col + vec3(spec) + rim_col * fres, 0.0, 1.0);
+        float ndh = clamp(dot(n, h), 0.0, 1.0);
+        float ndl_pos = clamp(ndl, 0.0, 1.0);
+        float vdh = clamp(dot(v, h), 0.0, 1.0);
+
+        float alpha_r = roughness * roughness;
+        float a2 = max(alpha_r * alpha_r, 0.0002);
+        float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        float d_ggx = min(a2 / max(3.14159265 * denom * denom, 1e-4), 24.0);
+        float k_vis = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+        float g1_l = ndl_pos / max(ndl_pos * (1.0 - k_vis) + k_vis, 1e-3);
+        float g1_v = ndv / max(ndv * (1.0 - k_vis) + k_vis, 1e-3);
+        vec3 f_schlick = f0 + (vec3(1.0) - f0) * pow(1.0 - vdh, 5.0);
+        vec3 spec_brdf = (d_ggx * g1_l * g1_v) * f_schlick / max(4.0 * ndl_pos * ndv, 0.05);
+        vec3 key_spec = spec_brdf * ndl_pos * 1.35;
+
+        // Analytical studio softbox reflection & grazing Fresnel sheen so metals stay bright without IBL
+        vec3 f_env = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
+        vec3 r_dir = reflect(-v, n);
+        float sky_w = smoothstep(-0.45, 0.85, r_dir.y);
+        float env_lobe = (mix(0.46, 0.94, sky_w)
+            + (max(dot(r_dir, key_dir), 0.0) * 0.28 + max(dot(r_dir, fill_dir), 0.0) * 0.16)
+                * (1.0 - 0.55 * roughness))
+            * (0.82 + 0.24 * wrap);
+        vec3 studio_ibl = mix(f_env * 0.30, f_env * env_lobe * mix(1.02, 0.84, roughness), metallic);
+
+        vec3 emissive = u_emissive_factor;
+        if (u_has_emissive_tex > 0.5) {
+            emissive *= texture(u_emissive_tex, v_uv).rgb;
+        }
+
+        lin_col = diffuse + studio_ibl + key_spec + max(emissive, vec3(0.0));
     }
 
-    float eff_a = clamp(albedo.a * u_opacity, 0.0, 1.0);
-    frag_color = vec4(col * eff_a, eff_a);
+    vec3 srgb_col = clamp(linear_to_srgb(lin_col), 0.0, 1.0);
+    float eff_a = clamp(base.a * u_opacity, 0.0, 1.0);
+    frag_color = vec4(srgb_col * eff_a, eff_a);
 }
 "#;

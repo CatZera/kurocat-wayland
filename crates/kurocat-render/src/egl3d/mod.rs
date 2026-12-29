@@ -34,8 +34,9 @@ pub use fish_tag::{
     FishTagGpuCache, FISH_TAG_TEX_HEIGHT, FISH_TAG_TEX_WIDTH, MAX_CACHED_FISH_TAG_TEXTURES,
 };
 pub use glb_loader::{
-    evaluate_glb_slot_model_matrix, load_rigid_glb_for_slot, slot_target_extent, DecodedGlbTexture,
-    GlbAlphaMode, GlbLoadError, GlbPrimitiveDraw3d, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
+    evaluate_glb_slot_model_matrix, load_rigid_glb_for_slot, slot_target_extent,
+    sort_blend_primitive_indices, DecodedGlbTexture, GlbAlphaMode, GlbLoadError,
+    GlbPrimitiveDraw3d, GlbTextureColorSpace, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
 };
 pub use props_mesh::{keycap_world_target_3d, pointer_world_target_3d};
 pub use sidecar_3d::{
@@ -44,7 +45,8 @@ pub use sidecar_3d::{
     MAX_PROCEDURAL_PRIMITIVES, MAX_PROCEDURAL_VERTICES,
 };
 pub use wardrobe_mesh::{
-    build_static_wardrobe_mesh_3d, evaluate_wardrobe_draws_3d, AccessoryMeshParts3d,
+    build_static_wardrobe_mesh_3d, ear_tuck_for_loadout, ear_tuck_profile_for_loadout,
+    evaluate_wardrobe_draws_3d, is_full_crown_hat_id, AccessoryMeshParts3d, EarTuckProfile,
     HeadsetMeshParts3d, StaticWardrobeMesh3d, WardrobeDrawCall3d,
 };
 
@@ -3123,6 +3125,340 @@ mod tests {
             proc_px_t0, proc_px_t1,
             "procedural_3d anim='float' must visibly animate across elapsed_secs"
         );
+
+        // 6. Headless Mesa GLES 3.0 smoke verification for Ticket #41:
+        //    Multi-primitive PBR `.glb` with NPOT `GL_SRGB8_ALPHA8` + `glGenerateMipmap` trilinear
+        //    `baseColorTexture` & WebP `emissiveTexture`, `GL_RGBA8` linear `metallicRoughnessTexture`,
+        //    `doubleSided` back-face culling, and back-to-front sorted `AlphaMode::Blend` primitives —
+        //    plus fluffy `PlushShells` dynamic ear-tuck under full-crown hats — with ZERO GL errors!
+        unsafe { while pipeline.gl.get_error() != glow::NO_ERROR {} }
+        let encode_npot = |w: u32, h: u32, rgba: [u8; 4], fmt: image::ImageFormat| -> Vec<u8> {
+            let mut out = Vec::new();
+            image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
+                .write_to(&mut std::io::Cursor::new(&mut out), fmt)
+                .unwrap();
+            out
+        };
+        // Non-power-of-two 5x3 textures test GLES 3.0 NPOT SRGB8_ALPHA8 + glGenerateMipmap + trilinear!
+        let pbr_base_png = encode_npot(5, 3, [235, 195, 70, 255], image::ImageFormat::Png);
+        let pbr_mr_png = encode_npot(5, 3, [0, 42, 250, 255], image::ImageFormat::Png);
+        let pbr_emit_webp = encode_npot(5, 3, [80, 250, 220, 255], image::ImageFormat::WebP);
+
+        let mut pbr_bin = Vec::new();
+        // Prim 0: front-facing CCW opaque metallic-emissive jewel
+        // Prim 1: back-facing CW single-sided triangle (`doubleSided: false` -> culled cleanly)
+        // Prim 2: back-facing CW double-sided Blend veil at `z = -0.3` (back)
+        // Prim 3: front-facing CCW single-sided Blend lens at `z = +0.4` (front)
+        let pbr_tris: [[[f32; 3]; 3]; 4] = [
+            [[-0.35, 0.05, 0.15], [0.35, 0.05, 0.15], [0.0, 0.70, 0.15]],
+            [[-0.30, 0.10, 0.10], [0.0, 0.65, 0.10], [0.30, 0.10, 0.10]],
+            [
+                [-0.45, 0.00, -0.30],
+                [0.0, 0.80, -0.30],
+                [0.45, 0.00, -0.30],
+            ],
+            [[-0.40, 0.02, 0.40], [0.40, 0.02, 0.40], [0.0, 0.75, 0.40]],
+        ];
+        let pbr_uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let mut pbr_views = Vec::new();
+        let mut pbr_accs = Vec::new();
+        for (i, tri) in pbr_tris.iter().enumerate() {
+            let off = pbr_bin.len();
+            let mut min_z = f32::INFINITY;
+            let mut max_z = f32::NEG_INFINITY;
+            for p in tri {
+                min_z = min_z.min(p[2]);
+                max_z = max_z.max(p[2]);
+                for f in *p {
+                    pbr_bin.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let len = pbr_bin.len() - off;
+            pbr_views.push(serde_json::json!({
+                "buffer": 0, "byteOffset": off, "byteLength": len, "target": 34962
+            }));
+            pbr_accs.push(serde_json::json!({
+                "bufferView": i,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-0.45, 0.0, min_z],
+                "max": [0.45, 0.80, max_z]
+            }));
+        }
+        let uv_off = pbr_bin.len();
+        for uv in pbr_uvs {
+            for f in uv {
+                pbr_bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv_view = pbr_views.len();
+        pbr_views.push(serde_json::json!({
+            "buffer": 0, "byteOffset": uv_off, "byteLength": 24, "target": 34962
+        }));
+        let uv_acc = pbr_accs.len();
+        pbr_accs.push(serde_json::json!({
+            "bufferView": uv_view, "componentType": 5126, "count": 3, "type": "VEC2"
+        }));
+
+        let mut img_views = Vec::new();
+        for blob in [&pbr_base_png, &pbr_mr_png, &pbr_emit_webp] {
+            while !pbr_bin.len().is_multiple_of(4) {
+                pbr_bin.push(0);
+            }
+            let off = pbr_bin.len();
+            pbr_bin.extend_from_slice(blob);
+            img_views.push(pbr_views.len());
+            pbr_views.push(serde_json::json!({
+                "buffer": 0, "byteOffset": off, "byteLength": blob.len()
+            }));
+        }
+
+        let mut pbr_json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "TEXCOORD_0": uv_acc }, "material": 0 },
+                    { "attributes": { "POSITION": 1, "TEXCOORD_0": uv_acc }, "material": 1 },
+                    { "attributes": { "POSITION": 2, "TEXCOORD_0": uv_acc }, "material": 2 },
+                    { "attributes": { "POSITION": 3, "TEXCOORD_0": uv_acc }, "material": 3 }
+                ]
+            }],
+            "materials": [
+                {
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.0, 0.92, 0.75, 1.0],
+                        "baseColorTexture": { "index": 0 },
+                        "metallicFactor": 1.0,
+                        "roughnessFactor": 0.18,
+                        "metallicRoughnessTexture": { "index": 1 }
+                    },
+                    "emissiveFactor": [0.45, 0.85, 0.75],
+                    "emissiveTexture": { "index": 2 },
+                    "doubleSided": false,
+                    "alphaMode": "OPAQUE"
+                },
+                {
+                    "pbrMetallicRoughness": { "baseColorFactor": [0.1, 1.0, 0.1, 1.0] },
+                    "doubleSided": false,
+                    "alphaMode": "OPAQUE"
+                },
+                {
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.95, 0.45, 0.85, 0.55],
+                        "metallicFactor": 0.15,
+                        "roughnessFactor": 0.25
+                    },
+                    "emissiveFactor": [0.35, 0.15, 0.40],
+                    "emissiveTexture": { "index": 2 },
+                    "doubleSided": true,
+                    "alphaMode": "BLEND"
+                },
+                {
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.45, 0.88, 1.0, 0.42],
+                        "metallicFactor": 0.05,
+                        "roughnessFactor": 0.10
+                    },
+                    "doubleSided": false,
+                    "alphaMode": "BLEND"
+                }
+            ],
+            "textures": [
+                { "source": 0 },
+                { "source": 1 },
+                { "source": 2 }
+            ],
+            "images": [
+                { "bufferView": img_views[0], "mimeType": "image/png" },
+                { "bufferView": img_views[1], "mimeType": "image/png" },
+                { "bufferView": img_views[2], "mimeType": "image/webp" }
+            ],
+            "buffers": [{ "byteLength": pbr_bin.len() }],
+            "bufferViews": pbr_views,
+            "accessors": pbr_accs
+        }))
+        .unwrap();
+        while !pbr_json.len().is_multiple_of(4) {
+            pbr_json.push(b' ');
+        }
+        while !pbr_bin.len().is_multiple_of(4) {
+            pbr_bin.push(0);
+        }
+        let pbr_total_len = (12 + 8 + pbr_json.len() + 8 + pbr_bin.len()) as u32;
+        let mut pbr_glb = Vec::with_capacity(pbr_total_len as usize);
+        pbr_glb.extend_from_slice(b"glTF");
+        pbr_glb.extend_from_slice(&2_u32.to_le_bytes());
+        pbr_glb.extend_from_slice(&pbr_total_len.to_le_bytes());
+        pbr_glb.extend_from_slice(&(pbr_json.len() as u32).to_le_bytes());
+        pbr_glb.extend_from_slice(b"JSON");
+        pbr_glb.extend_from_slice(&pbr_json);
+        pbr_glb.extend_from_slice(&(pbr_bin.len() as u32).to_le_bytes());
+        pbr_glb.extend_from_slice(b"BIN\0");
+        pbr_glb.extend_from_slice(&pbr_bin);
+
+        let mut pbr_ws = kurocat_core::WardrobeState::default();
+        pbr_ws.equip_slot(
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("witch-hat".to_string()),
+        );
+        pbr_ws.set_headset_enabled(true);
+        let pbr_imp = kurocat_core::import_glb_bytes_accessory(
+            tmp_profile.path(),
+            &pbr_glb,
+            "pbr_prism_visor",
+            kurocat_core::WardrobeSlot::Face,
+            Some("流光棱镜护目镜"),
+            &mut pbr_ws,
+        )
+        .expect("import multi-primitive PBR .glb");
+        pbr_ws.set_slot_color(kurocat_core::WardrobeSlot::Face, "#fff4e6", None);
+
+        let pbr_scene = RenderScene::Main(
+            MainPetScene::new(PetState::new("gray"))
+                .with_plush_fur_3d(true)
+                .with_wardrobe(pbr_ws.clone())
+                .with_profile_dir(tmp_profile.path()),
+        );
+        let (pbr_px, _) = render_offscreen_rgba8(&mut pipeline, 315, 330, &pbr_scene);
+        let gl_err_after_pbr = unsafe { pipeline.gl.get_error() };
+        assert_eq!(
+            gl_err_after_pbr,
+            glow::NO_ERROR,
+            "expected zero GL errors after SRGB8_ALPHA8 mipmap + PBR + cull + sorted Blend .glb pass, got 0x{gl_err_after_pbr:04x}"
+        );
+        assert_transparent_corners_and_premultiplied_gles(&pbr_px, 315, 330);
+
+        let mut pbr_without_visor = pbr_ws.clone();
+        kurocat_core::remove_imported_accessory(
+            tmp_profile.path(),
+            &pbr_imp.id,
+            &mut pbr_without_visor,
+        )
+        .unwrap();
+        let (hat_hs_only_px, _) = render_offscreen_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &RenderScene::Main(
+                MainPetScene::new(PetState::new("gray"))
+                    .with_plush_fur_3d(true)
+                    .with_wardrobe(pbr_without_visor)
+                    .with_profile_dir(tmp_profile.path()),
+            ),
+        );
+        assert_ne!(
+            pbr_px, hat_hs_only_px,
+            "multi-primitive PBR + Blend .glb visor must visibly render on 3D face slot"
+        );
+
+        // Verify per-material `doubleSided` back-face culling on Mesa GLES 3.0:
+        // A back-facing CW triangle with `doubleSided: false` must be culled to 0 changed pixels,
+        // whereas the exact same back-facing CW triangle with `doubleSided: true` must render visibly!
+        let build_backface_glb = |double_sided: bool| -> Vec<u8> {
+            let cw_tri: [[f32; 3]; 3] = [[-0.45, 0.0, 0.25], [0.0, 0.85, 0.25], [0.45, 0.0, 0.25]];
+            let mut bin = Vec::with_capacity(36);
+            for p in cw_tri {
+                for f in p {
+                    bin.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let mut js = serde_json::to_vec(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0 }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.15, 0.95, 0.85, 1.0],
+                        "metallicFactor": 0.2,
+                        "roughnessFactor": 0.3
+                    },
+                    "doubleSided": double_sided
+                }],
+                "buffers": [{ "byteLength": 36 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+                "accessors": [{
+                    "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                    "min": [-0.45, 0.0, 0.25], "max": [0.45, 0.85, 0.25]
+                }]
+            }))
+            .unwrap();
+            while !js.len().is_multiple_of(4) {
+                js.push(b' ');
+            }
+            let total = (12 + 8 + js.len() + 8 + bin.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2_u32.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&(js.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"JSON");
+            out.extend_from_slice(&js);
+            out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"BIN\0");
+            out.extend_from_slice(&bin);
+            out
+        };
+
+        let mut single_ws = kurocat_core::WardrobeState::default();
+        let single_imp = kurocat_core::import_glb_bytes_accessory(
+            tmp_profile.path(),
+            &build_backface_glb(false),
+            "cw_single_sided",
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("单面背面测试"),
+            &mut single_ws,
+        )
+        .unwrap();
+        let (culled_px, _) = render_offscreen_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &RenderScene::Main(
+                MainPetScene::new(PetState::new("ragdoll"))
+                    .with_wardrobe(single_ws.clone())
+                    .with_profile_dir(tmp_profile.path()),
+            ),
+        );
+        assert_eq!(
+            culled_px, rest_px,
+            "single-sided (`doubleSided: false`) back-facing `.glb` primitive must be culled cleanly"
+        );
+        kurocat_core::remove_imported_accessory(tmp_profile.path(), &single_imp.id, &mut single_ws)
+            .unwrap();
+
+        let mut double_ws = kurocat_core::WardrobeState::default();
+        let double_imp = kurocat_core::import_glb_bytes_accessory(
+            tmp_profile.path(),
+            &build_backface_glb(true),
+            "cw_double_sided",
+            kurocat_core::WardrobeSlot::HeadTop,
+            Some("双面背面测试"),
+            &mut double_ws,
+        )
+        .unwrap();
+        let (double_px, _) = render_offscreen_rgba8(
+            &mut pipeline,
+            315,
+            330,
+            &RenderScene::Main(
+                MainPetScene::new(PetState::new("ragdoll"))
+                    .with_wardrobe(double_ws.clone())
+                    .with_profile_dir(tmp_profile.path()),
+            ),
+        );
+        assert_ne!(
+            double_px, rest_px,
+            "double-sided (`doubleSided: true`) back-facing `.glb` primitive must render visibly"
+        );
+        assert_eq!(unsafe { pipeline.gl.get_error() }, glow::NO_ERROR);
+        kurocat_core::remove_imported_accessory(tmp_profile.path(), &double_imp.id, &mut double_ws)
+            .unwrap();
 
         destroy_gl_pipeline(pipeline);
         unsafe {

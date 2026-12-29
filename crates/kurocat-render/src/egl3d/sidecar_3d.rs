@@ -15,12 +15,12 @@ use kurocat_core::{
 use super::cat_mesh::CatAnchors3d;
 use super::glb_loader::{
     evaluate_glb_slot_model_matrix, DecodedGlbTexture, GlbAlphaMode, GlbPrimitiveDraw3d,
-    LoadedGlbAccessory, GLB_VERTEX_FLOATS,
+    GlbTextureColorSpace, LoadedGlbAccessory, GLB_VERTEX_FLOATS,
 };
 use super::mesh::{
     add3, hex_rgb, lerp3, mat3_mul_vec3, mat4_from_rot3_trans_scale, mat4_identity, mat4_mul,
     mat4_transform_point3, mat4_translation, mat4_trs_yxz, normal_mat3_from_mat4, normalize3,
-    scale3, sub3,
+    scale3, srgb_rgb_to_linear, sub3,
 };
 
 /// Upper bound on primitive count accepted from a single `procedural_3d` sidecar.
@@ -207,8 +207,15 @@ pub fn build_sticker_quad_3d_for_slot(
             index_count: 6,
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             base_color_texture: Some(0),
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            metallic_roughness_texture: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_texture: None,
             alpha_mode: GlbAlphaMode::Blend,
+            double_sided: true,
             unlit: true,
+            center: [0.0, 0.0, 0.0],
         }],
         textures: vec![DecodedGlbTexture {
             width: decoded.width,
@@ -217,6 +224,7 @@ pub fn build_sticker_quad_3d_for_slot(
             wrap_s_clamp: true,
             wrap_t_clamp: true,
             nearest_filter: false,
+            color_space: GlbTextureColorSpace::Srgb,
         }],
         raw_bounds: bounds,
         normalized_bounds: bounds,
@@ -643,13 +651,14 @@ pub fn build_procedural_3d_for_slot(
             ];
             rgb = lerp3(rgb, emit_rgb, 0.24);
         }
+        let linear_rgb = srgb_rgb_to_linear(rgb);
 
         let mut ctx = PrimEmitCtx {
             vertices: &mut vertices,
             indices: &mut indices,
             xform,
             nrm_mat,
-            color: rgb,
+            color: linear_rgb,
             flip_winding,
         };
 
@@ -692,6 +701,11 @@ pub fn build_procedural_3d_for_slot(
         }
     }
     let bounds = (min_b, max_b);
+    let center = [
+        (min_b[0] + max_b[0]) * 0.5,
+        (min_b[1] + max_b[1]) * 0.5,
+        (min_b[2] + max_b[2]) * 0.5,
+    ];
     let index_count = indices.len() as i32;
 
     Ok(LoadedGlbAccessory {
@@ -703,8 +717,15 @@ pub fn build_procedural_3d_for_slot(
             index_count,
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             base_color_texture: None,
+            metallic_factor: 0.08,
+            roughness_factor: 0.46,
+            metallic_roughness_texture: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_texture: None,
             alpha_mode: GlbAlphaMode::Opaque,
+            double_sided: true,
             unlit: false,
+            center,
         }],
         textures: Vec::new(),
         raw_bounds: bounds,
