@@ -57,5 +57,5 @@ A local-only, user-toggleable visual indicator on a visiting friend's **Overlay 
 _Avoid_: Typing status, remote typing indicator
 
 **Upstream Watch**:
-The scheduled GitHub Actions monitor that inspects `qianyiai/KuroCat` `main` four times daily for protocol, profile, or feature changes and reports exclusively to a dedicated Feishu custom bot webhook.
+The daily (`09:00 Asia/Shanghai`) Antigravity Cloud Automation monitor (with manual `workflow_dispatch` GitHub Actions fallback) that inspects `qianyiai/KuroCat` GitHub Releases and `main` code diffs for Visit wire-protocol, **Drop-In Profile**, or feature changes, stays silent when idle, and posts plain-language Chinese digests exclusively to a dedicated Feishu custom bot webhook.
 _Avoid_: Auto-sync, upstream PR bot

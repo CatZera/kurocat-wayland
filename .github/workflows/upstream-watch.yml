@@ -1,9 +1,10 @@
+# Manual fallback workflow for Upstream Watch (`scripts/check-upstream.sh`).
+# Automated daily monitoring (09:00 Asia/Shanghai) runs via Antigravity Cloud
+# Automation using `scripts/fetch-upstream-digest.py` — see `docs/upstream-digest-runbook.md`.
+# Keep `schedule:` disabled here to avoid duplicate raw file-list alerts in Feishu.
 name: Upstream Watch
 
 on:
-  schedule:
-    # Runs 4x daily in Asia/Shanghai: 08:00, 12:00, 18:00, 22:00
-    - cron: '0 0,4,10,14 * * *'
   workflow_dispatch:
     inputs:
       force_notify:
