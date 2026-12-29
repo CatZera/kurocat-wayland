@@ -30,8 +30,7 @@ makedepends=(
 )
 options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-# Human-gated release step: replace 'SKIP' with the real v0.2.0 tag tarball SHA-256 (e.g. via `updpkgsums`) once tag `v0.2.0` is cut on GitHub.
-sha256sums=('SKIP')
+sha256sums=('17b4109aacb57238a7cc1615f75a8cf5fd044cf4b0d25e952fa619806814962b')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"
