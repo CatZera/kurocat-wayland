@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 144" width="1200" height="144" role="img" aria-label="KuroCat Wayland Key Technical Highlights">
+  <defs>
+    <linearGradient id="card-bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10131e"/>
+      <stop offset="100%" stop-color="#090b12"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card 1: Zero WebView / GTK -->
+  <g transform="translate(0, 4)">
+    <rect width="286" height="136" rx="16" fill="url(#card-bg)" stroke="#23283b" stroke-width="1.2"/>
+    <rect x="20" y="0" width="84" height="3" rx="1.5" fill="#d4f044"/>
+    <text x="24" y="48" fill="#d4f044" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="800" letter-spacing="-0.5">0 Bloat</text>
+    <text x="24" y="82" fill="#edf1fa" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="600">零 GTK / WebKit / Tauri</text>
+    <text x="24" y="108" fill="#8d97b0" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5">纯 Rust 单二进制 · 极低内存占用</text>
+  </g>
+
+  <!-- Card 2: Live 2D <-> 3D -->
+  <g transform="translate(304, 4)">
+    <rect width="286" height="136" rx="16" fill="url(#card-bg)" stroke="#23283b" stroke-width="1.2"/>
+    <rect x="20" y="0" width="84" height="3" rx="1.5" fill="#38bdf8"/>
+    <text x="24" y="48" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="800" letter-spacing="-0.5">2D ↔ 3D</text>
+    <text x="24" y="82" fill="#edf1fa" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="600">免重启热切渲染后端</text>
+    <text x="24" y="108" fill="#8d97b0" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5">tiny-skia 2D + dlopen GLES 3.0 3D</text>
+  </g>
+
+  <!-- Card 3: Analytic Hit-Mask & Fractional Scale -->
+  <g transform="translate(608, 4)">
+    <rect width="286" height="136" rx="16" fill="url(#card-bg)" stroke="#23283b" stroke-width="1.2"/>
+    <rect x="20" y="0" width="84" height="3" rx="1.5" fill="#a78bfa"/>
+    <text x="24" y="48" fill="#a78bfa" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="800" letter-spacing="-0.5">&lt; 10 µs</text>
+    <text x="24" y="82" fill="#edf1fa" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="600">原生分数缩放 · 零回读穿透</text>
+    <text x="24" y="108" fill="#8d97b0" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5">wlr-layer-shell + CPU 几何点击穿透</text>
+  </g>
+
+  <!-- Card 4: 100% Official Interop -->
+  <g transform="translate(912, 4)">
+    <rect width="288" height="136" rx="16" fill="url(#card-bg)" stroke="#23283b" stroke-width="1.2"/>
+    <rect x="20" y="0" width="84" height="3" rx="1.5" fill="#22c55e"/>
+    <text x="24" y="48" fill="#22c55e" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="800" letter-spacing="-0.5">100%</text>
+    <text x="24" y="82" fill="#edf1fa" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="600">官方联机互通 &amp; 存档共用</text>
+    <text x="24" y="108" fill="#8d97b0" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5">直连 kurocat.org 串门 · 无损配置共享</text>
+  </g>
+</svg>
