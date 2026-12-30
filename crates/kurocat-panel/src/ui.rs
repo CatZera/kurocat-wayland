@@ -37,6 +37,7 @@ use crate::ipc::{
     default_socket_path, DoorPolicy, IpcError, PanelIpcClient, PanelIpcClientGuard, PanelIpcEvent,
     PanelIpcSender,
 };
+use crate::scroll_opt::scroll_opt;
 use crate::state::{
     format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
     PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
@@ -175,11 +176,12 @@ struct PanelRuntime {
 #[derive(Debug, Clone)]
 enum RuntimeMessage {
     Ui(PanelMessage),
-    WindowEvent(window::Event),
+    WindowEvent(window::Id, window::Event),
+    WindowScaleResolved(f32),
 }
 
-fn map_window_subscription((_, event): (window::Id, window::Event)) -> RuntimeMessage {
-    RuntimeMessage::WindowEvent(event)
+fn map_window_subscription((id, event): (window::Id, window::Event)) -> RuntimeMessage {
+    RuntimeMessage::WindowEvent(id, event)
 }
 
 fn build_ipc_stream(
@@ -192,10 +194,33 @@ fn build_ipc_stream(
             return;
         };
 
-        while let Some(event) = rx.recv().await {
+        let mut buffered_next: Option<PanelIpcEvent> = None;
+
+        loop {
+            let event = match buffered_next.take() {
+                Some(ev) => Some(ev),
+                None => rx.recv().await,
+            };
+            let Some(event) = event else {
+                break;
+            };
+
             let msg = match event {
-                PanelIpcEvent::Snapshot(snap) => {
-                    RuntimeMessage::Ui(PanelMessage::IpcSnapshotReceived(snap))
+                PanelIpcEvent::Snapshot(mut latest_snap) => {
+                    // Coalesce burst back-to-back Snapshot frames queued in the channel while
+                    // preserving any intervening FocusTab / CloseRequested / Disconnected in order.
+                    while let Ok(next_ev) = rx.try_recv() {
+                        match next_ev {
+                            PanelIpcEvent::Snapshot(newer) => {
+                                latest_snap = newer;
+                            }
+                            other => {
+                                buffered_next = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    RuntimeMessage::Ui(PanelMessage::IpcSnapshotReceived(latest_snap))
                 }
                 PanelIpcEvent::FocusTab(tab) => {
                     RuntimeMessage::Ui(PanelMessage::IpcFocusTabReceived(tab))
@@ -245,17 +270,24 @@ impl PanelRuntime {
     }
 
     fn update(&mut self, message: RuntimeMessage) -> Task<RuntimeMessage> {
+        let mut tasks = Vec::new();
+
         let maybe_panel_msg = match message {
             RuntimeMessage::Ui(msg) => Some(msg),
-            RuntimeMessage::WindowEvent(event) => match event {
-                window::Event::Opened { size, .. } => Some(PanelMessage::WindowOpened {
-                    width: size.width,
-                    height: size.height,
-                }),
+            RuntimeMessage::WindowScaleResolved(sf) => Some(PanelMessage::WindowRescaled(sf)),
+            RuntimeMessage::WindowEvent(id, event) => match event {
+                window::Event::Opened { size, .. } => {
+                    tasks.push(window::scale_factor(id).map(RuntimeMessage::WindowScaleResolved));
+                    Some(PanelMessage::WindowOpened {
+                        width: size.width,
+                        height: size.height,
+                    })
+                }
                 window::Event::Resized(size) => Some(PanelMessage::WindowResized {
                     width: size.width,
                     height: size.height,
                 }),
+                window::Event::Rescaled(sf) => Some(PanelMessage::WindowRescaled(sf)),
                 window::Event::Focused => Some(PanelMessage::WindowFocused),
                 window::Event::Unfocused => Some(PanelMessage::WindowUnfocused),
                 window::Event::FileHovered(path) => Some(PanelMessage::WindowFileHovered(path)),
@@ -269,11 +301,14 @@ impl PanelRuntime {
         };
 
         let Some(panel_msg) = maybe_panel_msg else {
-            return Task::none();
+            return if tasks.is_empty() {
+                Task::none()
+            } else {
+                Task::batch(tasks)
+            };
         };
 
         let effects = self.model.update(panel_msg);
-        let mut tasks = Vec::new();
 
         for effect in effects {
             match effect {
@@ -407,19 +442,29 @@ pub fn render_panel(model: &PanelModel) -> Element<'_, PanelMessage> {
         PanelTab::Visit => render_visit_tab(model, pal, compact),
     };
 
-    let scroll_body = scrollable(
-        container(body_content)
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 4.0,
-                right: outer_pad,
-                bottom: 14.0,
-                left: outer_pad,
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |theme, status| panel_scrollable_style(pal, theme, status));
+    let scroll_body = scroll_opt(
+        scrollable(
+            container(body_content)
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 4.0,
+                    right: outer_pad,
+                    bottom: 14.0,
+                    left: outer_pad,
+                }),
+        )
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(8)
+                .scroller_width(8)
+                .margin(2)
+                .spacing(4),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |theme, status| panel_scrollable_style(pal, theme, status)),
+        model.effective_scale_factor(),
+    );
 
     let root = column![
         container(header).width(Length::Fill).padding(Padding {
@@ -655,7 +700,8 @@ fn render_settings_tab(
             scale_val,
             PanelMessage::ScaleChanged
         )
-        .step(0.01_f32),
+        .step(0.01_f32)
+        .on_release(PanelMessage::ScaleReleased),
     ]
     .spacing(4);
 
@@ -671,7 +717,8 @@ fn render_settings_tab(
             opacity_val,
             PanelMessage::OpacityChanged
         )
-        .step(0.01_f32),
+        .step(0.01_f32)
+        .on_release(PanelMessage::OpacityReleased),
     ]
     .spacing(4);
 
@@ -828,7 +875,8 @@ fn render_settings_tab(
             volume_val,
             PanelMessage::SoundVolumeChanged
         )
-        .step(0.01_f32),
+        .step(0.01_f32)
+        .on_release(PanelMessage::SoundVolumeReleased),
     ]
     .spacing(4);
 
@@ -1389,7 +1437,8 @@ fn render_wardrobe_tab(
             tf.x,
             PanelMessage::WardrobeOffsetXChanged,
         )
-        .step(0.01_f32),
+        .step(0.01_f32)
+        .on_release(PanelMessage::WardrobeTransformReleased),
     ]
     .spacing(4);
 
@@ -1405,7 +1454,8 @@ fn render_wardrobe_tab(
             tf.y,
             PanelMessage::WardrobeOffsetYChanged,
         )
-        .step(0.01_f32),
+        .step(0.01_f32)
+        .on_release(PanelMessage::WardrobeTransformReleased),
     ]
     .spacing(4);
 
@@ -1421,7 +1471,8 @@ fn render_wardrobe_tab(
             tf.scale,
             PanelMessage::WardrobeScaleChanged,
         )
-        .step(0.01_f32),
+        .step(0.01_f32)
+        .on_release(PanelMessage::WardrobeTransformReleased),
     ]
     .spacing(4);
 

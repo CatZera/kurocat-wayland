@@ -512,6 +512,7 @@ pub enum PanelCommand {
         uid: String,
     },
     VisitRefreshFriends,
+    FlushPendingSaves,
     QuitDaemon,
 }
 
@@ -614,6 +615,7 @@ mod tests {
             PanelCommand::UpdateSettings {
                 settings: Box::new(ProfileSettings::default()),
             },
+            PanelCommand::FlushPendingSaves,
         ];
 
         for cmd in commands {

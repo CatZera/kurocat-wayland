@@ -129,7 +129,10 @@ pub enum DaemonEffect {
     SetExpressionHotkeys(bool),
     SetRenderMode(RenderMode),
     SaveSettings,
+    SaveSettingsDebounced,
     SaveWardrobe,
+    SaveWardrobeDebounced,
+    FlushPendingSaves,
     SaveClientUid(String),
     BroadcastSnapshot,
     OpenPanel { tab: Option<PanelTabTarget> },
@@ -2008,6 +2011,9 @@ impl DaemonCore {
             }
             PanelToDaemon::ResetPosition => self.reset_position(),
             PanelToDaemon::SetDoorPolicy(policy) => self.set_door_policy(policy),
+            PanelToDaemon::FlushPendingSaves => {
+                self.on_panel_command(PanelCommand::FlushPendingSaves)
+            }
         }
     }
 
@@ -2274,7 +2280,7 @@ impl DaemonCore {
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
-                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::SaveSettingsDebounced);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -2293,7 +2299,7 @@ impl DaemonCore {
                             }));
                         }
                     }
-                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(DaemonEffect::SaveSettingsDebounced);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -2326,6 +2332,10 @@ impl DaemonCore {
                 sound_muted,
                 sound_volume,
             } => {
+                let discrete_toggle_changed = self.settings.sound_enabled != sound_enabled
+                    || self.settings.typing_sound_enabled != typing_sound_enabled
+                    || self.settings.idle_purr_enabled != idle_purr_enabled
+                    || self.settings.sound_muted != sound_muted;
                 self.settings.sound_enabled = sound_enabled;
                 self.settings.typing_sound_enabled = typing_sound_enabled;
                 self.settings.idle_purr_enabled = idle_purr_enabled;
@@ -2334,7 +2344,11 @@ impl DaemonCore {
                 effects.push(DaemonEffect::SyncAudioConfig(AudioConfig::from_profile(
                     &self.settings,
                 )));
-                effects.push(DaemonEffect::SaveSettings);
+                effects.push(if discrete_toggle_changed {
+                    DaemonEffect::SaveSettings
+                } else {
+                    DaemonEffect::SaveSettingsDebounced
+                });
                 effects.push(DaemonEffect::BroadcastSnapshot);
             }
             PanelCommand::SetPauseHotkey { hotkey } => {
@@ -2361,10 +2375,15 @@ impl DaemonCore {
                     || self.settings.menu_height != next_h
                     || self.settings.menu_pinned != pinned
                 {
+                    let pin_toggled = self.settings.menu_pinned != pinned;
                     self.settings.menu_width = next_w;
                     self.settings.menu_height = next_h;
                     self.settings.menu_pinned = pinned;
-                    effects.push(DaemonEffect::SaveSettings);
+                    effects.push(if pin_toggled {
+                        DaemonEffect::SaveSettings
+                    } else {
+                        DaemonEffect::SaveSettingsDebounced
+                    });
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -2594,7 +2613,7 @@ impl DaemonCore {
                     if self.effective_visible() {
                         effects.push(self.update_main_scene_effect());
                     }
-                    effects.push(DaemonEffect::SaveWardrobe);
+                    effects.push(DaemonEffect::SaveWardrobeDebounced);
                     effects.push(DaemonEffect::BroadcastSnapshot);
                 }
             }
@@ -3013,6 +3032,9 @@ impl DaemonCore {
                 if !uids.is_empty() {
                     effects.push(DaemonEffect::visit(VisitCommand::CheckFriends { uids }));
                 }
+            }
+            PanelCommand::FlushPendingSaves => {
+                effects.push(DaemonEffect::FlushPendingSaves);
             }
             PanelCommand::QuitDaemon => {
                 effects.push(DaemonEffect::Shutdown);
@@ -3726,6 +3748,113 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
+/// Debounce interval (`250ms`) deferring synchronous `file.sync_all()` disk writes on btrfs/ext4
+/// during high-frequency slider drags and window resize streams while keeping live Wayland scene
+/// updates at 0ms latency.
+pub const PERSIST_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+
+/// Coalesces continuous `SaveSettingsDebounced` / `SaveWardrobeDebounced` requests across a
+/// [`PERSIST_DEBOUNCE_WINDOW`] (`250ms`) quiet window, flushing immediately on discrete saves,
+/// slider release (`FlushPendingSaves`), timer expiry, or daemon shutdown.
+#[derive(Debug, Clone, Default)]
+pub struct PersistDebouncer {
+    settings_deadline: Option<Instant>,
+    wardrobe_deadline: Option<Instant>,
+}
+
+impl PersistDebouncer {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub const fn has_pending(&self) -> bool {
+        self.settings_deadline.is_some() || self.wardrobe_deadline.is_some()
+    }
+
+    #[inline]
+    pub fn schedule_settings(&mut self, now: Instant) {
+        self.settings_deadline = Some(now + PERSIST_DEBOUNCE_WINDOW);
+    }
+
+    #[inline]
+    pub fn schedule_wardrobe(&mut self, now: Instant) {
+        self.wardrobe_deadline = Some(now + PERSIST_DEBOUNCE_WINDOW);
+    }
+
+    #[inline]
+    pub fn cancel_settings(&mut self) {
+        self.settings_deadline = None;
+    }
+
+    #[inline]
+    pub fn cancel_wardrobe(&mut self) {
+        self.wardrobe_deadline = None;
+    }
+
+    /// Return `(save_settings_now, save_wardrobe_now)` for any pending debounce timers whose
+    /// `250ms` quiet deadline has been reached at `now`.
+    #[inline]
+    pub fn flush_due(&mut self, now: Instant) -> (bool, bool) {
+        let save_settings = self.settings_deadline.is_some_and(|d| now >= d);
+        if save_settings {
+            self.settings_deadline = None;
+        }
+        let save_wardrobe = self.wardrobe_deadline.is_some_and(|d| now >= d);
+        if save_wardrobe {
+            self.wardrobe_deadline = None;
+        }
+        (save_settings, save_wardrobe)
+    }
+
+    /// Drain and return `(save_settings_now, save_wardrobe_now)` immediately (used on slider
+    /// `.on_release()` `FlushPendingSaves` and daemon shutdown teardown).
+    #[inline]
+    pub fn flush_all(&mut self) -> (bool, bool) {
+        (
+            self.settings_deadline.take().is_some(),
+            self.wardrobe_deadline.take().is_some(),
+        )
+    }
+
+    /// Shortest remaining wait until the next pending debounced disk write is due.
+    #[inline]
+    pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
+        let s = self
+            .settings_deadline
+            .map(|d| d.saturating_duration_since(now));
+        let w = self
+            .wardrobe_deadline
+            .map(|d| d.saturating_duration_since(now));
+        match (s, w) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Clamp `base_timeout` (e.g. from [`DaemonCore::recommended_poll_timeout`]) so even a 4Hz sleeping
+/// or 0Hz `DeepSleepStatic`/hidden daemon wakes promptly to commit pending debounced saves.
+#[inline]
+pub fn clamp_poll_timeout_for_debouncer(
+    base_timeout: Option<Duration>,
+    debouncer: &PersistDebouncer,
+    now: Instant,
+) -> Option<Duration> {
+    if !debouncer.has_pending() {
+        return base_timeout;
+    }
+    match (base_timeout, debouncer.next_timeout(now)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn persist_settings_safely(profile_dir: &Path, settings: &ProfileSettings) {
     if let Err(err) = save_settings_in(profile_dir, settings) {
         tracing::warn!(
@@ -4123,6 +4252,7 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
 
     let mut last_tick = Instant::now();
     let mut last_input_status_check = Instant::now();
+    let mut persist_debouncer = PersistDebouncer::new();
 
     // Helper closure applying batches of declarative `DaemonEffect`s to live adapters.
     #[allow(clippy::too_many_arguments)]
@@ -4136,10 +4266,14 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                             ipc_server: &PanelIpcServer,
                             tray: &mut TrayController,
                             panel_mgr: &mut PanelProcessManager,
+                            persist_debouncer: &mut PersistDebouncer,
                             shutdown_requested: &AtomicBool| {
+        let now = Instant::now();
         let effects = resolve_effects_with_render_mode_switches(effects, core, shell, renderer);
-        let mut need_save = false;
-        let mut need_save_wardrobe = false;
+        let (mut need_save, mut need_save_wardrobe) = persist_debouncer.flush_due(now);
+        let mut need_save_debounced = false;
+        let mut need_save_wardrobe_debounced = false;
+        let mut need_flush_pending = false;
         let mut need_broadcast = false;
 
         for effect in effects {
@@ -4175,8 +4309,17 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 DaemonEffect::SaveSettings => {
                     need_save = true;
                 }
+                DaemonEffect::SaveSettingsDebounced => {
+                    need_save_debounced = true;
+                }
                 DaemonEffect::SaveWardrobe => {
                     need_save_wardrobe = true;
+                }
+                DaemonEffect::SaveWardrobeDebounced => {
+                    need_save_wardrobe_debounced = true;
+                }
+                DaemonEffect::FlushPendingSaves => {
+                    need_flush_pending = true;
                 }
                 DaemonEffect::SaveClientUid(uid) => {
                     persist_client_uid_safely(&profile_dir, &uid);
@@ -4190,16 +4333,30 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                     }
                 }
                 DaemonEffect::Shutdown => {
+                    need_flush_pending = true;
                     shutdown_requested.store(true, Ordering::SeqCst);
                     shell.enqueue_command(ShellCommand::Shutdown);
                 }
             }
         }
 
+        if need_save_debounced {
+            persist_debouncer.schedule_settings(now);
+        }
+        if need_save_wardrobe_debounced {
+            persist_debouncer.schedule_wardrobe(now);
+        }
+        if need_flush_pending {
+            let (fs, fw) = persist_debouncer.flush_all();
+            need_save |= fs;
+            need_save_wardrobe |= fw;
+        }
         if need_save {
+            persist_debouncer.cancel_settings();
             persist_settings_safely(&profile_dir, &core.settings);
         }
         if need_save_wardrobe {
+            persist_debouncer.cancel_wardrobe();
             persist_wardrobe_safely(&profile_dir, &core.wardrobe);
         }
         if need_broadcast {
@@ -4237,9 +4394,14 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                     &ipc_server,
                     &mut tray,
                     &mut panel_mgr,
+                    &mut persist_debouncer,
                     &shutdown_requested,
                 );
-                return core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL);
+                return clamp_poll_timeout_for_debouncer(
+                    core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL),
+                    &persist_debouncer,
+                    Instant::now(),
+                );
             }
 
             let now = Instant::now();
@@ -4294,11 +4456,26 @@ pub fn run_daemon(custom_socket_path: Option<PathBuf>) -> Result<(), DaemonError
                 &ipc_server,
                 &mut tray,
                 &mut panel_mgr,
+                &mut persist_debouncer,
                 &shutdown_requested,
             );
-            core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL)
+            clamp_poll_timeout_for_debouncer(
+                core.recommended_poll_timeout(INPUT_STATUS_SYNC_INTERVAL),
+                &persist_debouncer,
+                Instant::now(),
+            )
         },
     );
+
+    // Flush any dirty debounced settings/wardrobe writes across every shutdown path
+    // (SIGINT/SIGTERM, QuitDaemon, TrayAction::Quit, SurfaceClosed, or compositor disconnect).
+    let (flush_settings, flush_wardrobe) = persist_debouncer.flush_all();
+    if flush_settings {
+        persist_settings_safely(&profile_dir, &core.settings);
+    }
+    if flush_wardrobe {
+        persist_wardrobe_safely(&profile_dir, &core.wardrobe);
+    }
 
     // Deterministic clean teardown:
     // 0. Drop `renderer` (`eglTerminate`) strictly while `shell`'s `wl_display` is still alive
@@ -6648,7 +6825,7 @@ mod tests {
                 scale: 0.1, // clamped -> 0.5
             },
         });
-        assert!(tf_fx.contains(&DaemonEffect::SaveWardrobe));
+        assert!(tf_fx.contains(&DaemonEffect::SaveWardrobeDebounced));
         assert_eq!(
             core.wardrobe.slot_transform(WardrobeSlot::HeadTop),
             WardrobeTransform::new(1.0, -0.25, 0.5)
@@ -8320,5 +8497,209 @@ mod tests {
                     && item.checked == Some(true)
             })
         }));
+    }
+
+    #[test]
+    fn continuous_slider_and_resize_commands_debounce_disk_writes_and_flush_on_release_timeout_and_shutdown(
+    ) {
+        use kurocat_core::wardrobe::WardrobeTransform;
+
+        let mut core = sample_core_with_extra();
+        let _ = core.on_panel_command(PanelCommand::EquipWardrobeSlot {
+            slot: WardrobeSlot::HeadTop,
+            item_id: Some("witch-hat".to_string()),
+        });
+
+        let mut debouncer = PersistDebouncer::new();
+        let t0 = Instant::now();
+        let mut settings_saves = 0usize;
+        let mut wardrobe_saves = 0usize;
+
+        let apply_batch = |effects: &[DaemonEffect],
+                           debouncer: &mut PersistDebouncer,
+                           now: Instant,
+                           s_saves: &mut usize,
+                           w_saves: &mut usize| {
+            let (mut ns, mut nw) = debouncer.flush_due(now);
+            let mut ns_deb = false;
+            let mut nw_deb = false;
+            let mut flush = false;
+            for fx in effects {
+                match fx {
+                    DaemonEffect::SaveSettings => ns = true,
+                    DaemonEffect::SaveSettingsDebounced => ns_deb = true,
+                    DaemonEffect::SaveWardrobe => nw = true,
+                    DaemonEffect::SaveWardrobeDebounced => nw_deb = true,
+                    DaemonEffect::FlushPendingSaves | DaemonEffect::Shutdown => flush = true,
+                    _ => {}
+                }
+            }
+            if ns_deb {
+                debouncer.schedule_settings(now);
+            }
+            if nw_deb {
+                debouncer.schedule_wardrobe(now);
+            }
+            if flush {
+                let (fs, fw) = debouncer.flush_all();
+                ns |= fs;
+                nw |= fw;
+            }
+            if ns {
+                debouncer.cancel_settings();
+                *s_saves += 1;
+            }
+            if nw {
+                debouncer.cancel_wardrobe();
+                *w_saves += 1;
+            }
+        };
+
+        // 1. Rapid 30-step burst (8ms spacing = 232ms) of Scale + Opacity + Volume + Resize + WardrobeTransform:
+        //    ZERO synchronous disk writes during the entire burst, while live Shell/Audio updates fire immediately!
+        for step in 0..30 {
+            let now = t0 + Duration::from_millis(step * 8);
+            let scale = 0.60 + (step as f64) * 0.02;
+            let fx_scale = core.on_panel_command(PanelCommand::SetScale { scale });
+            assert!(fx_scale.contains(&DaemonEffect::SaveSettingsDebounced));
+            assert!(!fx_scale.contains(&DaemonEffect::SaveSettings));
+            assert!(
+                fx_scale.iter().any(|e| matches!(e, DaemonEffect::Shell(_))),
+                "live pet visual update must remain 0ms immediate during debounced slider drag"
+            );
+
+            let fx_vol = core.on_panel_command(PanelCommand::SetSoundConfig {
+                sound_enabled: true,
+                typing_sound_enabled: true,
+                idle_purr_enabled: false,
+                sound_muted: false,
+                sound_volume: 0.20 + (step as f64) * 0.02,
+            });
+            assert!(fx_vol.contains(&DaemonEffect::SaveSettingsDebounced));
+            assert!(!fx_vol.contains(&DaemonEffect::SaveSettings));
+
+            let fx_resize = core.on_panel_message(PanelToDaemon::PanelResized {
+                width: 400.0 + (step as f64) * 4.0,
+                height: 600.0 + (step as f64) * 4.0,
+            });
+            assert!(fx_resize.contains(&DaemonEffect::SaveSettingsDebounced));
+
+            let fx_tf = core.on_panel_command(PanelCommand::SetWardrobeTransform {
+                slot: WardrobeSlot::HeadTop,
+                transform: WardrobeTransform::new(0.01 * (step as f32 + 1.0), 0.0, 1.0),
+            });
+            assert!(fx_tf.contains(&DaemonEffect::SaveWardrobeDebounced));
+
+            let mut all = Vec::new();
+            all.extend(fx_scale);
+            all.extend(fx_vol);
+            all.extend(fx_resize);
+            all.extend(fx_tf);
+            apply_batch(
+                &all,
+                &mut debouncer,
+                now,
+                &mut settings_saves,
+                &mut wardrobe_saves,
+            );
+        }
+
+        assert_eq!(
+            settings_saves, 0,
+            "expected 0 synchronous settings saves during burst"
+        );
+        assert_eq!(
+            wardrobe_saves, 0,
+            "expected 0 synchronous wardrobe saves during burst"
+        );
+        assert!(debouncer.has_pending());
+
+        // Verify clamp_poll_timeout_for_debouncer wakes even a 2s idle/0-FPS poll within <=250ms
+        let t_last = t0 + Duration::from_millis(29 * 8);
+        let poll = clamp_poll_timeout_for_debouncer(
+            Some(Duration::from_secs(2)),
+            &debouncer,
+            t_last + Duration::from_millis(50),
+        );
+        assert_eq!(poll, Some(Duration::from_millis(200)));
+
+        // 2. Slider `.on_release()` sends `FlushPendingSaves` -> flushes both dirty files immediately!
+        let flush_fx = core.on_panel_message(PanelToDaemon::FlushPendingSaves);
+        assert_eq!(flush_fx, vec![DaemonEffect::FlushPendingSaves]);
+        apply_batch(
+            &flush_fx,
+            &mut debouncer,
+            t_last + Duration::from_millis(10),
+            &mut settings_saves,
+            &mut wardrobe_saves,
+        );
+        assert_eq!(settings_saves, 1);
+        assert_eq!(wardrobe_saves, 1);
+        assert!(!debouncer.has_pending());
+
+        // 3. Window resize without explicit release flushes automatically after 250ms quiet window
+        let t_resize = t_last + Duration::from_millis(100);
+        let fx_r2 = core.on_panel_message(PanelToDaemon::PanelResized {
+            width: 560.0,
+            height: 760.0,
+        });
+        apply_batch(
+            &fx_r2,
+            &mut debouncer,
+            t_resize,
+            &mut settings_saves,
+            &mut wardrobe_saves,
+        );
+        assert_eq!(settings_saves, 1);
+        // Before 250ms -> still 1
+        apply_batch(
+            &[],
+            &mut debouncer,
+            t_resize + Duration::from_millis(240),
+            &mut settings_saves,
+            &mut wardrobe_saves,
+        );
+        assert_eq!(settings_saves, 1);
+        // At 250ms -> flushes to 2
+        apply_batch(
+            &[],
+            &mut debouncer,
+            t_resize + PERSIST_DEBOUNCE_WINDOW,
+            &mut settings_saves,
+            &mut wardrobe_saves,
+        );
+        assert_eq!(settings_saves, 2);
+        assert!(!debouncer.has_pending());
+
+        // 4. Discrete pin toggle & sound mute toggle remain immediate (`SaveSettings`), and daemon
+        //    shutdown flushes any pending debounced mutation immediately before exit!
+        let pin_fx = core.on_panel_message(PanelToDaemon::SetPinned(true));
+        assert!(pin_fx.contains(&DaemonEffect::SaveSettings));
+
+        let t_pre_quit = t_resize + Duration::from_millis(400);
+        let fx_op = core.on_panel_command(PanelCommand::SetOpacity { opacity: 0.72 });
+        apply_batch(
+            &fx_op,
+            &mut debouncer,
+            t_pre_quit,
+            &mut settings_saves,
+            &mut wardrobe_saves,
+        );
+        assert_eq!(settings_saves, 2);
+        assert!(debouncer.has_pending());
+
+        let quit_fx = core.on_panel_command(PanelCommand::QuitDaemon);
+        apply_batch(
+            &quit_fx,
+            &mut debouncer,
+            t_pre_quit + Duration::from_millis(5),
+            &mut settings_saves,
+            &mut wardrobe_saves,
+        );
+        assert_eq!(
+            settings_saves, 3,
+            "daemon shutdown must flush pending saves immediately"
+        );
+        assert!(!debouncer.has_pending());
     }
 }

@@ -159,6 +159,8 @@ pub enum PanelToDaemon {
     ResetPosition,
     /// Update online Visit door policy (`open` / `friends` / `closed`).
     SetDoorPolicy(DoorPolicy),
+    /// Immediately flush any debounced `settings.json` / `wardrobe.json` saves to disk.
+    FlushPendingSaves,
 }
 
 impl From<PanelCommand> for PanelToDaemon {
@@ -208,6 +210,7 @@ impl PanelToDaemon {
                     settings: Box::new(settings),
                 }
             }
+            Self::FlushPendingSaves => PanelCommand::FlushPendingSaves,
         }
     }
 }

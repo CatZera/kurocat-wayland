@@ -1327,3 +1327,96 @@ async fn compositor_awareness_backend_transitions_and_lossless_hide_app_ids_roun
     client.disconnect();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn rapid_30_step_slider_drag_over_unix_ipc_eliminates_rollbacks_and_flushes_on_release() {
+    use kurocat_panel::{ActiveSliderDrag, PanelEffect};
+
+    let dir = tempdir().expect("create temp runtime dir");
+    let sock_path = dir.path().join("kurocat-slider-drag.sock");
+
+    let mut initial = DaemonSnapshot::default();
+    initial.settings.scale = 0.60;
+
+    let mut server = PanelIpcServer::bind_at(&sock_path, initial.clone()).expect("bind server");
+    let mut client = PanelIpcClient::connect_at_async(&sock_path)
+        .await
+        .expect("connect client");
+
+    let PanelIpcEvent::Snapshot(welcome) =
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected welcome snapshot");
+    };
+
+    let mut model = PanelModel::from_snapshot(*welcome);
+    let mut rollbacks = 0usize;
+
+    for step in 0_u32..30 {
+        let target_scale = 0.60_f32 + (step as f32) * 0.02;
+        for fx in model.update(PanelMessage::ScaleChanged(target_scale)) {
+            if let PanelEffect::SendIpc(wire) = fx {
+                client.send(wire).expect("send SetScale");
+            }
+        }
+        assert_eq!(model.active_slider_drag, Some(ActiveSliderDrag::Scale));
+
+        // Simulate lagging daemon BroadcastSnapshot echoes trailing behind the user's thumb
+        let lagged_step = step.saturating_sub(6);
+        let mut lagging_snap = initial.clone();
+        lagging_snap.settings.scale = f64::from(0.60_f32 + (lagged_step as f32) * 0.02);
+        server.broadcast_snapshot(lagging_snap);
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let PanelIpcEvent::Snapshot(incoming) = ev {
+            let before = model.snapshot.settings.scale;
+            let _ = model.update(PanelMessage::IpcSnapshotReceived(incoming));
+            let after = model.snapshot.settings.scale;
+            if after + 0.001 < before {
+                rollbacks += 1;
+            }
+        }
+    }
+
+    assert_eq!(rollbacks, 0, "expected 0 slider rollbacks across 30 steps");
+    assert!((model.snapshot.settings.scale - 1.18).abs() < 1e-6);
+
+    // Release thumb -> emits FlushPendingSaves over Unix socket IPC
+    for fx in model.update(PanelMessage::ScaleReleased) {
+        if let PanelEffect::SendIpc(wire) = fx {
+            client.send(wire).expect("send FlushPendingSaves");
+        }
+    }
+    assert_eq!(model.active_slider_drag, None);
+
+    // Drain server commands and verify all SetScale steps followed by final FlushPendingSaves arrived
+    let mut saw_final_scale = false;
+    let mut saw_flush = false;
+    while !saw_flush {
+        let cmd = tokio::time::timeout(Duration::from_secs(2), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match cmd {
+            PanelCommand::SetScale { scale } if (scale - 1.18).abs() < 1e-6 => {
+                saw_final_scale = true;
+            }
+            PanelCommand::SetScale { .. } => {}
+            PanelCommand::FlushPendingSaves => {
+                saw_flush = true;
+            }
+            other => panic!("unexpected IPC command: {other:?}"),
+        }
+    }
+    assert!(saw_final_scale);
+    assert!(saw_flush);
+
+    client.disconnect();
+    server.shutdown();
+}

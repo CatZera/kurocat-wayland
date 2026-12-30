@@ -5,6 +5,7 @@
 //! command generation from `iced` windowing so every behavior is unit-tested headless.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use kurocat_core::animation::PetExpression;
 use kurocat_core::breeds::{all_breeds, canonical_breed_id, CollarColor};
@@ -21,10 +22,18 @@ use kurocat_core::profile::{
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_core::wardrobe::{
     clamp_wardrobe_offset, clamp_wardrobe_scale, has_glb_extension, has_sticker_extension,
-    normalize_hex_color, normalize_local_asset_path, WardrobeSlot,
+    normalize_hex_color, normalize_local_asset_path, WardrobeSlot, WardrobeTransform,
 };
 
 use crate::ipc::{DoorPolicy, PanelToDaemon};
+use crate::scroll_opt::sanitize_scale_factor;
+
+/// Grace window (`350ms`) after slider release during which in-flight pre-release daemon
+/// snapshots still queued in the Unix socket pipe cannot roll the committed slider value back.
+const POST_RELEASE_COMMIT_GRACE: Duration = Duration::from_millis(350);
+
+/// Maximum number of lagging pre-release snapshots skipped after slider release before yielding.
+const POST_RELEASE_MAX_STALE_SKIPS: u8 = 16;
 
 /// Default logical width when `ProfileSettings.menu_width` has not been customized yet.
 pub const DEFAULT_PANEL_WIDTH: f64 = 410.0;
@@ -252,6 +261,34 @@ pub struct CompositorAwarenessUiStatus {
     pub capability_summary: String,
 }
 
+/// Identifies which continuous slider the user is actively dragging so lagging inbound
+/// [`DaemonSnapshot`] echoes never jump the thumb backwards mid-drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSliderDrag {
+    Scale,
+    Opacity,
+    SoundVolume,
+    WardrobeTransform(WardrobeSlot),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PendingSliderValue {
+    Scale(f64),
+    Opacity(f64),
+    SoundVolume(f64),
+    WardrobeTransform {
+        slot: WardrobeSlot,
+        transform: WardrobeTransform,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingSliderCommit {
+    target: PendingSliderValue,
+    released_at: Instant,
+    remaining_skips: u8,
+}
+
 /// Pure side-effect description returned by [`PanelModel::update`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelEffect {
@@ -279,7 +316,9 @@ pub enum PanelMessage {
     SubmitNiriHideAppIds,
     SelectBreed(String),
     ScaleChanged(f32),
+    ScaleReleased,
     OpacityChanged(f32),
+    OpacityReleased,
     ToggleAlwaysOnTop(bool),
     ToggleYieldOnFullscreen(bool),
     ToggleClickThroughLocked(bool),
@@ -301,6 +340,7 @@ pub enum PanelMessage {
     ToggleIdlePurr(bool),
     ToggleSoundMuted(bool),
     SoundVolumeChanged(f32),
+    SoundVolumeReleased,
     SelectExpression(PetExpression),
     ToggleExpressionHotkeys(bool),
     PauseHotkeyInputChanged(String),
@@ -324,6 +364,7 @@ pub enum PanelMessage {
     WardrobeOffsetXChanged(f32),
     WardrobeOffsetYChanged(f32),
     WardrobeScaleChanged(f32),
+    WardrobeTransformReleased,
     ResetWardrobeSlot(WardrobeSlot),
     WardrobeGlbPathInputChanged(String),
     SubmitWardrobeGlbImport,
@@ -366,6 +407,7 @@ pub enum PanelMessage {
         width: f32,
         height: f32,
     },
+    WindowRescaled(f32),
     WindowFocused,
     WindowUnfocused,
     WindowCloseRequested,
@@ -404,6 +446,9 @@ pub struct PanelModel {
     pub wardrobe_glb_path_input: String,
     pub wardrobe_glb_error: Option<String>,
     pub wardrobe_file_hovered: bool,
+    pub active_slider_drag: Option<ActiveSliderDrag>,
+    pending_slider_commit: Option<PendingSliderCommit>,
+    pub window_scale_factor: Option<f32>,
 }
 
 impl Default for PanelModel {
@@ -447,6 +492,9 @@ impl PanelModel {
             wardrobe_glb_path_input: String::new(),
             wardrobe_glb_error: None,
             wardrobe_file_hovered: false,
+            active_slider_drag: None,
+            pending_slider_commit: None,
+            window_scale_factor: None,
         }
     }
 
@@ -474,6 +522,64 @@ impl PanelModel {
     /// Returns `true` when the live window width is narrow (`< 360` logical px).
     pub fn is_compact_width(&self) -> bool {
         self.live_window_size.0 < COMPACT_LAYOUT_WIDTH_PX
+    }
+
+    /// Resolve the active Wayland HiDPI scale factor (`>= 1.0`) for scroll pixel normalization,
+    /// preferring the live `iced` window scale factor (`WindowRescaled` / `window::scale_factor`)
+    /// and falling back to `DaemonSnapshot`'s active `ConnectedOutput::scale` (or `1.0`).
+    pub fn effective_scale_factor(&self) -> f32 {
+        if let Some(live_sf) = self.window_scale_factor {
+            if live_sf.is_finite() && live_sf >= 1.0 {
+                return live_sf;
+            }
+        }
+
+        let matched_output = self
+            .snapshot
+            .active_output
+            .as_deref()
+            .and_then(|active| {
+                self.snapshot
+                    .connected_outputs
+                    .iter()
+                    .find(|o| o.name == active)
+            })
+            .or_else(|| {
+                normalize_display_id(self.snapshot.settings.display_id.as_deref()).and_then(
+                    |saved| {
+                        self.snapshot
+                            .connected_outputs
+                            .iter()
+                            .find(|o| o.name == saved)
+                    },
+                )
+            })
+            .or_else(|| self.snapshot.connected_outputs.first());
+
+        matched_output
+            .map(|out| sanitize_scale_factor(out.scale as f32))
+            .unwrap_or(1.0)
+    }
+
+    fn arm_pending_slider_commit(&mut self, drag: ActiveSliderDrag) {
+        let target = match drag {
+            ActiveSliderDrag::Scale => PendingSliderValue::Scale(self.snapshot.settings.scale),
+            ActiveSliderDrag::Opacity => {
+                PendingSliderValue::Opacity(self.snapshot.settings.opacity)
+            }
+            ActiveSliderDrag::SoundVolume => {
+                PendingSliderValue::SoundVolume(self.snapshot.settings.sound_volume)
+            }
+            ActiveSliderDrag::WardrobeTransform(slot) => PendingSliderValue::WardrobeTransform {
+                slot,
+                transform: self.snapshot.wardrobe.slot_transform(slot),
+            },
+        };
+        self.pending_slider_commit = Some(PendingSliderCommit {
+            target,
+            released_at: Instant::now(),
+            remaining_skips: POST_RELEASE_MAX_STALE_SKIPS,
+        });
     }
 
     /// Canonical active breed ID resolved against `kurocat_core::breeds`.
@@ -775,6 +881,8 @@ impl PanelModel {
 
         match message {
             PanelMessage::SelectTab(tab) => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.active_tab = tab;
                 self.uid_copied_feedback = false;
             }
@@ -859,6 +967,8 @@ impl PanelModel {
             }
 
             PanelMessage::ScaleChanged(raw_scale) => {
+                self.active_slider_drag = Some(ActiveSliderDrag::Scale);
+                self.pending_slider_commit = None;
                 let clamped = normalize_scale((f64::from(raw_scale) * 100.0).round() / 100.0);
                 if (self.snapshot.settings.scale - clamped).abs() >= 0.005 {
                     self.snapshot.settings.scale = clamped;
@@ -869,7 +979,18 @@ impl PanelModel {
                 }
             }
 
+            PanelMessage::ScaleReleased => {
+                let prev = self
+                    .active_slider_drag
+                    .take()
+                    .unwrap_or(ActiveSliderDrag::Scale);
+                self.arm_pending_slider_commit(prev);
+                self.emit_ipc(&mut effects, PanelToDaemon::FlushPendingSaves);
+            }
+
             PanelMessage::OpacityChanged(raw_opacity) => {
+                self.active_slider_drag = Some(ActiveSliderDrag::Opacity);
+                self.pending_slider_commit = None;
                 let clamped = normalize_opacity((f64::from(raw_opacity) * 100.0).round() / 100.0);
                 if (self.snapshot.settings.opacity - clamped).abs() >= 0.005 {
                     self.snapshot.settings.opacity = clamped;
@@ -878,6 +999,15 @@ impl PanelModel {
                         PanelToDaemon::Command(PanelCommand::SetOpacity { opacity: clamped }),
                     );
                 }
+            }
+
+            PanelMessage::OpacityReleased => {
+                let prev = self
+                    .active_slider_drag
+                    .take()
+                    .unwrap_or(ActiveSliderDrag::Opacity);
+                self.arm_pending_slider_commit(prev);
+                self.emit_ipc(&mut effects, PanelToDaemon::FlushPendingSaves);
             }
 
             PanelMessage::ToggleAlwaysOnTop(enabled) => {
@@ -1028,12 +1158,23 @@ impl PanelModel {
             }
 
             PanelMessage::SoundVolumeChanged(raw_volume) => {
+                self.active_slider_drag = Some(ActiveSliderDrag::SoundVolume);
+                self.pending_slider_commit = None;
                 let clamped =
                     normalize_sound_volume((f64::from(raw_volume) * 100.0).round() / 100.0);
                 if (self.snapshot.settings.sound_volume - clamped).abs() >= 0.005 {
                     self.snapshot.settings.sound_volume = clamped;
                     self.emit_sound_update(&mut effects);
                 }
+            }
+
+            PanelMessage::SoundVolumeReleased => {
+                let prev = self
+                    .active_slider_drag
+                    .take()
+                    .unwrap_or(ActiveSliderDrag::SoundVolume);
+                self.arm_pending_slider_commit(prev);
+                self.emit_ipc(&mut effects, PanelToDaemon::FlushPendingSaves);
             }
 
             PanelMessage::ToggleExpressionHotkeys(enabled) => {
@@ -1085,16 +1226,22 @@ impl PanelModel {
             }
 
             PanelMessage::ResetPosition => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.snapshot.settings.x = None;
                 self.snapshot.settings.y = None;
                 self.emit_ipc(&mut effects, PanelToDaemon::ResetPosition);
             }
 
             PanelMessage::SelectWardrobeSlot(slot) => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.active_wardrobe_slot = slot;
             }
 
             PanelMessage::EquipWardrobeAccessory { slot, item_id } => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.active_wardrobe_slot = slot;
                 let clean_item = item_id
                     .map(|s| s.trim().to_string())
@@ -1165,6 +1312,8 @@ impl PanelModel {
 
             PanelMessage::WardrobeOffsetXChanged(raw_x) => {
                 let slot = self.active_wardrobe_slot;
+                self.active_slider_drag = Some(ActiveSliderDrag::WardrobeTransform(slot));
+                self.pending_slider_commit = None;
                 let rounded = clamp_wardrobe_offset((raw_x * 100.0).round() / 100.0);
                 let mut tf = self.snapshot.wardrobe.slot_transform(slot);
                 if (tf.x - rounded).abs() >= 0.005 {
@@ -1184,6 +1333,8 @@ impl PanelModel {
 
             PanelMessage::WardrobeOffsetYChanged(raw_y) => {
                 let slot = self.active_wardrobe_slot;
+                self.active_slider_drag = Some(ActiveSliderDrag::WardrobeTransform(slot));
+                self.pending_slider_commit = None;
                 let rounded = clamp_wardrobe_offset((raw_y * 100.0).round() / 100.0);
                 let mut tf = self.snapshot.wardrobe.slot_transform(slot);
                 if (tf.y - rounded).abs() >= 0.005 {
@@ -1203,6 +1354,8 @@ impl PanelModel {
 
             PanelMessage::WardrobeScaleChanged(raw_scale) => {
                 let slot = self.active_wardrobe_slot;
+                self.active_slider_drag = Some(ActiveSliderDrag::WardrobeTransform(slot));
+                self.pending_slider_commit = None;
                 let rounded = clamp_wardrobe_scale((raw_scale * 100.0).round() / 100.0);
                 let mut tf = self.snapshot.wardrobe.slot_transform(slot);
                 if (tf.scale - rounded).abs() >= 0.005 {
@@ -1220,7 +1373,19 @@ impl PanelModel {
                 }
             }
 
+            PanelMessage::WardrobeTransformReleased => {
+                let slot = self.active_wardrobe_slot;
+                let prev = self
+                    .active_slider_drag
+                    .take()
+                    .unwrap_or(ActiveSliderDrag::WardrobeTransform(slot));
+                self.arm_pending_slider_commit(prev);
+                self.emit_ipc(&mut effects, PanelToDaemon::FlushPendingSaves);
+            }
+
             PanelMessage::ResetWardrobeSlot(slot) => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.active_wardrobe_slot = slot;
                 if self.snapshot.wardrobe.reset_slot(slot) {
                     self.emit_ipc(
@@ -1560,21 +1725,43 @@ impl PanelModel {
                 }
             }
 
+            PanelMessage::WindowRescaled(scale_factor) => {
+                let clamped = sanitize_scale_factor(scale_factor);
+                if self
+                    .window_scale_factor
+                    .is_none_or(|prev| (prev - clamped).abs() > 1e-4)
+                {
+                    self.window_scale_factor = Some(clamped);
+                }
+            }
+
             PanelMessage::WindowFocused => {
                 self.has_focused = true;
             }
 
             PanelMessage::WindowUnfocused => {
+                let was_dragging = self.active_slider_drag.take().is_some();
+                self.pending_slider_commit = None;
+                if was_dragging {
+                    self.emit_ipc(&mut effects, PanelToDaemon::FlushPendingSaves);
+                }
                 if self.has_focused && !self.snapshot.settings.menu_pinned {
                     effects.push(PanelEffect::ExitPanel);
                 }
             }
 
             PanelMessage::WindowCloseRequested | PanelMessage::IpcCloseRequested => {
+                let was_dragging = self.active_slider_drag.take().is_some();
+                self.pending_slider_commit = None;
+                if was_dragging {
+                    self.emit_ipc(&mut effects, PanelToDaemon::FlushPendingSaves);
+                }
                 effects.push(PanelEffect::ExitPanel);
             }
 
             PanelMessage::IpcFocusTabReceived(target) => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.active_tab = PanelTab::from(target);
                 self.uid_copied_feedback = false;
             }
@@ -1621,7 +1808,80 @@ impl PanelModel {
             PanelMessage::IpcSnapshotReceived(mut incoming) => {
                 incoming.settings.normalize();
                 incoming.wardrobe.normalize();
+
+                // 1. Preserve live optimistic slider value while the user is actively dragging
+                match self.active_slider_drag {
+                    Some(ActiveSliderDrag::Scale) => {
+                        incoming.settings.scale = self.snapshot.settings.scale;
+                    }
+                    Some(ActiveSliderDrag::Opacity) => {
+                        incoming.settings.opacity = self.snapshot.settings.opacity;
+                    }
+                    Some(ActiveSliderDrag::SoundVolume) => {
+                        incoming.settings.sound_volume = self.snapshot.settings.sound_volume;
+                    }
+                    Some(ActiveSliderDrag::WardrobeTransform(slot)) => {
+                        let local_tf = self.snapshot.wardrobe.slot_transform(slot);
+                        incoming.wardrobe.set_slot_transform(slot, local_tf);
+                    }
+                    None => {
+                        // 2. Guard against in-flight pre-release snapshots still sitting in the
+                        //    socket buffer right after finger lift until the daemon echoes the
+                        //    committed value or the short post-release grace window expires.
+                        if let Some(mut commit) = self.pending_slider_commit {
+                            let within_grace = Instant::now()
+                                .saturating_duration_since(commit.released_at)
+                                < POST_RELEASE_COMMIT_GRACE
+                                && commit.remaining_skips > 0;
+
+                            let confirmed = match commit.target {
+                                PendingSliderValue::Scale(v) => {
+                                    (incoming.settings.scale - v).abs() < 0.005
+                                }
+                                PendingSliderValue::Opacity(v) => {
+                                    (incoming.settings.opacity - v).abs() < 0.005
+                                }
+                                PendingSliderValue::SoundVolume(v) => {
+                                    (incoming.settings.sound_volume - v).abs() < 0.005
+                                }
+                                PendingSliderValue::WardrobeTransform { slot, transform } => {
+                                    let inc = incoming.wardrobe.slot_transform(slot);
+                                    (inc.x - transform.x).abs() < 0.005
+                                        && (inc.y - transform.y).abs() < 0.005
+                                        && (inc.scale - transform.scale).abs() < 0.005
+                                }
+                            };
+
+                            if confirmed || !within_grace {
+                                self.pending_slider_commit = None;
+                            } else {
+                                commit.remaining_skips -= 1;
+                                self.pending_slider_commit = Some(commit);
+                                match commit.target {
+                                    PendingSliderValue::Scale(v) => {
+                                        incoming.settings.scale = v;
+                                    }
+                                    PendingSliderValue::Opacity(v) => {
+                                        incoming.settings.opacity = v;
+                                    }
+                                    PendingSliderValue::SoundVolume(v) => {
+                                        incoming.settings.sound_volume = v;
+                                    }
+                                    PendingSliderValue::WardrobeTransform { slot, transform } => {
+                                        incoming.wardrobe.set_slot_transform(slot, transform);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let was_connected = self.daemon_connected;
                 self.daemon_connected = true;
+                if was_connected && *incoming == self.snapshot {
+                    return effects;
+                }
+
                 self.door_policy = DoorPolicy::from_settings(&incoming.settings);
                 let prev_saved_tag = self
                     .snapshot
@@ -1658,6 +1918,8 @@ impl PanelModel {
             }
 
             PanelMessage::IpcDisconnected => {
+                self.active_slider_drag = None;
+                self.pending_slider_commit = None;
                 self.daemon_connected = false;
             }
         }
@@ -3150,5 +3412,115 @@ mod tests {
             vec!["mpv", "steam_app_730"]
         );
         let _ = render_panel(&gnome_model);
+    }
+
+    #[test]
+    fn rapid_30_step_slider_drags_ignore_lagging_snapshots_and_emit_flush_on_release() {
+        let mut init = DaemonSnapshot::default();
+        init.settings.scale = 0.60;
+        init.settings.opacity = 0.40;
+        init.settings.sound_volume = 0.20;
+        init.wardrobe
+            .equip_slot(WardrobeSlot::HeadTop, Some("witch-hat".to_string()));
+
+        let mut model = PanelModel::from_snapshot(init.clone());
+
+        // 1. Scale 30-step drag (0.60 -> 1.18) with lagging snapshots interleaved every step
+        for step in 0_u32..30 {
+            let target = 0.60_f32 + (step as f32) * 0.02;
+            let _ = model.update(PanelMessage::ScaleChanged(target));
+            assert_eq!(model.active_slider_drag, Some(ActiveSliderDrag::Scale));
+            let expected = f64::from((target * 100.0).round() / 100.0);
+            assert!((model.snapshot.settings.scale - expected).abs() < 1e-6);
+
+            // Inject lagging snapshot trailing 5 steps behind while simultaneously updating an
+            // unrelated field (Visit rtt_ms) — rtt_ms MUST update while scale MUST NOT roll back!
+            let lagged_step = step.saturating_sub(5);
+            let mut stale = init.clone();
+            stale.settings.scale = f64::from(0.60_f32 + (lagged_step as f32) * 0.02);
+            stale.visit.rtt_ms = Some(10 + step);
+            let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(stale)));
+
+            assert!(
+                (model.snapshot.settings.scale - expected).abs() < 1e-6,
+                "Scale rolled back at step {step}: expected {expected}, got {}",
+                model.snapshot.settings.scale
+            );
+            assert_eq!(model.snapshot.visit.rtt_ms, Some(10 + step));
+        }
+
+        // Release slider -> clears active_slider_drag and emits FlushPendingSaves
+        let rel_fx = model.update(PanelMessage::ScaleReleased);
+        assert_eq!(model.active_slider_drag, None);
+        assert_eq!(
+            rel_fx,
+            vec![PanelEffect::SendIpc(PanelToDaemon::FlushPendingSaves)]
+        );
+
+        // In-flight pre-release snapshot arriving right after release still cannot roll 1.18 back!
+        let mut inflight_stale = init.clone();
+        inflight_stale.settings.scale = 1.04;
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(inflight_stale)));
+        assert!((model.snapshot.settings.scale - 1.18).abs() < 1e-6);
+
+        // Once daemon echoes the confirmed 1.18 snapshot, subsequent external updates apply normally
+        let mut confirmed = init.clone();
+        confirmed.settings.scale = 1.18;
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(confirmed)));
+
+        let mut external = init.clone();
+        external.settings.scale = 0.90;
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(external)));
+        assert!((model.snapshot.settings.scale - 0.90).abs() < 1e-6);
+
+        // 2. Opacity, SoundVolume, and WardrobeTransform drags + releases also guard & flush cleanly
+        let _ = model.update(PanelMessage::OpacityChanged(0.85));
+        assert_eq!(model.active_slider_drag, Some(ActiveSliderDrag::Opacity));
+        let mut stale_op = model.snapshot.clone();
+        stale_op.settings.opacity = 0.40;
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(stale_op)));
+        assert!((model.snapshot.settings.opacity - 0.85).abs() < 1e-6);
+        assert_eq!(
+            model.update(PanelMessage::OpacityReleased),
+            vec![PanelEffect::SendIpc(PanelToDaemon::FlushPendingSaves)]
+        );
+
+        let _ = model.update(PanelMessage::SoundVolumeChanged(0.72));
+        assert_eq!(
+            model.active_slider_drag,
+            Some(ActiveSliderDrag::SoundVolume)
+        );
+        let mut stale_vol = model.snapshot.clone();
+        stale_vol.settings.sound_volume = 0.20;
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(stale_vol)));
+        assert!((model.snapshot.settings.sound_volume - 0.72).abs() < 1e-6);
+        assert_eq!(
+            model.update(PanelMessage::SoundVolumeReleased),
+            vec![PanelEffect::SendIpc(PanelToDaemon::FlushPendingSaves)]
+        );
+
+        let _ = model.update(PanelMessage::SelectTab(PanelTab::Wardrobe));
+        let _ = model.update(PanelMessage::WardrobeOffsetXChanged(0.32));
+        let _ = model.update(PanelMessage::WardrobeScaleChanged(1.45));
+        assert_eq!(
+            model.active_slider_drag,
+            Some(ActiveSliderDrag::WardrobeTransform(WardrobeSlot::HeadTop))
+        );
+        let mut stale_wd = model.snapshot.clone();
+        stale_wd
+            .wardrobe
+            .set_slot_transform(WardrobeSlot::HeadTop, WardrobeTransform::default());
+        let _ = model.update(PanelMessage::IpcSnapshotReceived(Box::new(stale_wd)));
+        let live_tf = model
+            .snapshot
+            .wardrobe
+            .slot_transform(WardrobeSlot::HeadTop);
+        assert!((live_tf.x - 0.32).abs() < 1e-5);
+        assert!((live_tf.scale - 1.45).abs() < 1e-5);
+        assert_eq!(
+            model.update(PanelMessage::WardrobeTransformReleased),
+            vec![PanelEffect::SendIpc(PanelToDaemon::FlushPendingSaves)]
+        );
+        assert_eq!(model.active_slider_drag, None);
     }
 }
