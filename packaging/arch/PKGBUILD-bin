@@ -27,8 +27,7 @@ optdepends=(
 )
 options=('!strip' '!debug')
 source=("${_pkgname}-v${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/${_pkgname}-v${pkgver}-x86_64-linux.tar.gz")
-# Human-gated release step: replace 'SKIP' with the real release archive SHA-256 from `dist/SHA256SUMS` once tag `v0.3.0` is published on GitHub.
-sha256sums=('SKIP')
+sha256sums=('e9c1ec71c52f62ea6d4fef28e04bd8e5354f8632af681b70a2ce0fbb41233a35')
 
 package() {
   install -Dm755 "${srcdir}/bin/kurocat-wayland" \
