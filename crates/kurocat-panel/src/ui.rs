@@ -16,7 +16,7 @@ use iced::{
 };
 use kurocat_core::breeds::{all_breeds, breed_palette, BreedPalette, CollarColor};
 use kurocat_core::ipc::{
-    OverlayMode, PanelTabTarget, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
+    PanelTabTarget, PendingFriendRequest, VisitConnectionState, VisitFriendSummary,
     VisitSessionPhase,
 };
 use kurocat_core::profile::{
@@ -27,8 +27,8 @@ use kurocat_core::profile::{
 use kurocat_core::state::{CompanionProp, GuestDockMode};
 use kurocat_core::wardrobe::{
     builtin_accessories_for_slot, builtin_accessory_meta, parse_hex_rgb_u8, BuiltinAccessoryMeta,
-    WardrobeImportedAccessory, WardrobeSlot, BUILTIN_HEADSET_META, WARDROBE_COLOR_PRESETS,
-    WARDROBE_OFFSET_MAX, WARDROBE_OFFSET_MIN, WARDROBE_SCALE_MAX, WARDROBE_SCALE_MIN,
+    WardrobeImportedAccessory, WardrobeSlot, WARDROBE_COLOR_PRESETS, WARDROBE_OFFSET_MAX,
+    WARDROBE_OFFSET_MIN, WARDROBE_SCALE_MAX, WARDROBE_SCALE_MIN,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -39,10 +39,9 @@ use crate::ipc::{
 };
 use crate::scroll_opt::scroll_opt;
 use crate::state::{
-    format_output_scale, initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage,
-    PanelModel, PanelTab, PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES,
-    PANEL_EXPRESSIONS, PANEL_KEYBOARD_ORIENTATIONS, PANEL_RENDER_MODES, PANEL_TAIL_KEY_MODES,
-    PANEL_WARDROBE_SLOTS,
+    initial_panel_size, BannerTone, MonitorOption, PanelEffect, PanelMessage, PanelModel, PanelTab,
+    PanelThemeMode, StatusBanner, PANEL_COMPANION_PROPS, PANEL_DOCK_MODES, PANEL_EXPRESSIONS,
+    PANEL_KEYBOARD_ORIENTATIONS, PANEL_RENDER_MODES, PANEL_TAIL_KEY_MODES, PANEL_WARDROBE_SLOTS,
 };
 
 /// Maximum startup wait for the daemon's immediate welcome `DaemonSnapshot` so the
@@ -249,9 +248,9 @@ fn build_ipc_stream(
 impl PanelRuntime {
     fn title(&self) -> String {
         if self.model.is_pinned() {
-            "KuroCat 面板 (已固定 · Pinned)".to_string()
+            "KuroCat (已固定)".to_string()
         } else {
-            "KuroCat 面板 · Panel".to_string()
+            "KuroCat".to_string()
         }
     }
 
@@ -489,13 +488,7 @@ pub fn render_panel(model: &PanelModel) -> Element<'_, PanelMessage> {
         .into()
 }
 
-fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'_, PanelMessage> {
-    let title_label = if compact {
-        "KuroCat"
-    } else {
-        "KuroCat · 小黑猫"
-    };
-
+fn render_header(model: &PanelModel, pal: UiPalette, _compact: bool) -> Element<'_, PanelMessage> {
     let theme_label = match model.theme_mode {
         PanelThemeMode::Dark => "☀",
         PanelThemeMode::Light => "☾",
@@ -506,24 +499,14 @@ fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'
         .style(move |_theme, status| pill_button_style(pal, false, status));
 
     let pinned = model.is_pinned();
-    let pin_label = if compact {
-        if pinned {
-            "📌 固定"
-        } else {
-            "📍 固定"
-        }
-    } else if pinned {
-        "📌 已固定 Pinned"
-    } else {
-        "📍 固定 Pin"
-    };
+    let pin_label = if pinned { "已固定" } else { "固定" };
     let pin_btn = button(text(pin_label).size(12))
         .padding([5, 10])
         .on_press(PanelMessage::TogglePinned)
         .style(move |_theme, status| pin_button_style(pal, pinned, status));
 
     let top_bar = row![
-        text(title_label).size(16).color(pal.text_primary),
+        text("KuroCat").size(16).color(pal.text_primary),
         space::horizontal(),
         theme_btn,
         pin_btn,
@@ -536,39 +519,25 @@ fn render_header(model: &PanelModel, pal: UiPalette, compact: bool) -> Element<'
     let wardrobe_active = model.active_tab == PanelTab::Wardrobe;
     let visit_active = model.active_tab == PanelTab::Visit;
 
-    let settings_label = if compact {
-        "⚙ 设置"
-    } else {
-        "⚙ 设置 · Settings"
-    };
     let wardrobe_badge = if model.snapshot.wardrobe.has_any_equipped() {
         " ●"
     } else {
         ""
     };
-    let wardrobe_label = if compact {
-        format!("🎀 装扮{wardrobe_badge}")
-    } else {
-        format!("🎀 装扮 · Wardrobe{wardrobe_badge}")
-    };
+    let wardrobe_label = format!("装扮{wardrobe_badge}");
     let visit_badge = if model.snapshot.visit.incoming_knock_from.is_some()
         || model.snapshot.visit.phase == VisitSessionPhase::IncomingKnock
         || !model.snapshot.visit.pending_friend_requests.is_empty()
+        || model.snapshot.visit.connection == VisitConnectionState::Online
     {
-        " 🔔"
-    } else if model.snapshot.visit.connection == VisitConnectionState::Online {
         " ●"
     } else {
         ""
     };
-    let visit_label = if compact {
-        format!("🚪 串门{visit_badge}")
-    } else {
-        format!("🚪 串门 · Visit{visit_badge}")
-    };
+    let visit_label = format!("串门{visit_badge}");
 
     let tab_settings = button(
-        container(text(settings_label).size(13))
+        container(text("设置").size(13))
             .width(Length::Fill)
             .align_x(Alignment::Center),
     )
@@ -639,13 +608,13 @@ fn render_settings_tab(
     let active_breed = model.active_breed_id();
     let breed_chips: Vec<Element<'_, PanelMessage>> = all_breeds()
         .iter()
-        .map(|breed| render_breed_chip(*breed, active_breed == breed.id, pal, compact))
+        .map(|breed| render_breed_chip(*breed, active_breed == breed.id, pal))
         .collect();
 
     let breed_card = card_box(
         pal,
         column![
-            section_heading("猫咪品种 · Cat Breed", pal),
+            section_heading("品种", pal),
             row(breed_chips).spacing(6).wrap(),
         ]
         .spacing(8)
@@ -660,12 +629,7 @@ fn render_settings_tab(
         .into_iter()
         .map(|expr| {
             let selected = active_expr == expr;
-            let label = if compact {
-                expr.name_zh().to_string()
-            } else {
-                format!("{} · {}", expr.name_zh(), expr.name_en())
-            };
-            button(text(label).size(12))
+            button(text(expr.name_zh()).size(12))
                 .padding([5, 10])
                 .on_press(PanelMessage::SelectExpression(expr))
                 .style(move |_theme, status| pill_button_style(pal, selected, status))
@@ -675,7 +639,7 @@ fn render_settings_tab(
     sections.push(card_box(
         pal,
         column![
-            section_heading("快捷表情 · Quick Expressions", pal),
+            section_heading("表情", pal),
             row(expr_chips).spacing(6).wrap(),
         ]
         .spacing(8)
@@ -690,7 +654,7 @@ fn render_settings_tab(
 
     let scale_row = column![
         row![
-            text("缩放大小 · Scale").size(13).color(pal.text_primary),
+            text("缩放").size(13).color(pal.text_primary),
             space::horizontal(),
             badge_pill(format!("{:.2}x", s.scale), pal),
         ]
@@ -707,7 +671,7 @@ fn render_settings_tab(
 
     let opacity_row = column![
         row![
-            text("不透明度 · Opacity").size(13).color(pal.text_primary),
+            text("不透明度").size(13).color(pal.text_primary),
             space::horizontal(),
             badge_pill(format!("{:.0}%", s.opacity * 100.0), pal),
         ]
@@ -723,24 +687,24 @@ fn render_settings_tab(
     .spacing(4);
 
     let pos_text = match (s.x, s.y) {
-        (Some(x), Some(y)) => format!("坐标 ({x}, {y})"),
-        _ => "默认位置 · Default".to_string(),
+        (Some(x), Some(y)) => format!("({x}, {y})"),
+        _ => "默认位置".to_string(),
     };
-    let reset_btn = button(text("↺ 重置位置 · Reset Position").size(12))
+    let reset_btn = button(text("重置位置").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::ResetPosition)
         .style(move |_theme, status| secondary_button_style(pal, status));
 
     let reset_row: Element<'_, PanelMessage> = if compact {
         column![
-            text(pos_text).size(12).color(pal.text_secondary),
+            text(pos_text).size(13).color(pal.text_primary),
             reset_btn.width(Length::Fill),
         ]
         .spacing(6)
         .into()
     } else {
         row![
-            text(pos_text).size(12).color(pal.text_secondary),
+            text(pos_text).size(13).color(pal.text_primary),
             space::horizontal(),
             reset_btn,
         ]
@@ -751,7 +715,7 @@ fn render_settings_tab(
     sections.push(card_box(
         pal,
         column![
-            section_heading("尺寸与位置 · Scale & Position", pal),
+            section_heading("尺寸与位置", pal),
             scale_row,
             opacity_row,
             rule::horizontal(1),
@@ -765,30 +729,32 @@ fn render_settings_tab(
     // 3b. Monitor Selector Card (`Output Affinity` — ADR 0009)
     sections.push(render_monitor_card(model, pal, compact));
 
-    // 3c. Generalized `Compositor Awareness` Card (`NiriIpc` / `ForeignToplevel` / standard `None` — ADR 0012)
-    sections.push(render_compositor_awareness_card(model, pal, compact));
+    // 3c. Generalized `Compositor Awareness` Card (`NiriIpc` / `ForeignToplevel` / saved app_ids — ADR 0012)
+    let ca_ui = model.compositor_awareness_ui_status(compact);
+    if ca_ui.show_niri_overview_toggle
+        || ca_ui.app_id_editor_enabled
+        || !s.niri_hide_app_ids().is_empty()
+    {
+        sections.push(render_compositor_awareness_card(model, pal, compact));
+    }
 
     // 3d. Desk Peripherals, Collar & Per-Breed Name Tag Card
-    sections.push(render_desk_appearance_card(model, pal, compact));
+    sections.push(render_desk_appearance_card(model, pal));
 
     // 4. Window & Hotkeys Card
     let active_pause_hk = if s.pause_hotkey.trim().is_empty() {
-        "未启用 Off".to_string()
+        "未启用".to_string()
     } else {
         s.pause_hotkey.trim().to_string()
     };
-    let hk_input = text_input(
-        "暂停热键 (如 Alt+Shift+P，留空关闭)…",
-        &model.pause_hotkey_input,
-    )
-    .on_input(PanelMessage::PauseHotkeyInputChanged)
-    .on_submit(PanelMessage::SubmitPauseHotkey)
-    .size(13)
-    .padding([6, 8])
-    .width(Length::Fill);
+    let hk_input = text_input("如 Alt+Shift+P，留空关闭", &model.pause_hotkey_input)
+        .on_input(PanelMessage::PauseHotkeyInputChanged)
+        .on_submit(PanelMessage::SubmitPauseHotkey)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
 
-    let hk_apply_label = if compact { "应用" } else { "应用 · Apply" };
-    let hk_apply_btn = button(text(hk_apply_label).size(12))
+    let hk_apply_btn = button(text("应用").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::SubmitPauseHotkey)
         .style(move |_theme, status| secondary_button_style(pal, status));
@@ -796,54 +762,52 @@ fn render_settings_tab(
     let behavior_card = card_box(
         pal,
         column![
-            section_heading("窗口与快捷键 · Window & Hotkeys", pal),
+            section_heading("窗口与快捷键", pal),
             setting_toggle_row(
-                "置顶显示 · Always on Top",
+                "置顶显示",
                 s.always_on_top,
                 PanelMessage::ToggleAlwaysOnTop,
                 pal,
             ),
             setting_toggle_row(
-                "全屏避让 · Yield on Fullscreen",
+                "全屏避让",
                 s.yield_on_fullscreen,
                 PanelMessage::ToggleYieldOnFullscreen,
                 pal,
             ),
             setting_toggle_row(
-                "穿透锁定 · Click-Through Lock",
+                "穿透锁定",
                 s.click_through_locked,
                 PanelMessage::ToggleClickThroughLocked,
                 pal,
             ),
             setting_toggle_row(
-                "悬停半透明避让 · Hover Fade (~25%)",
+                "悬停半透明",
                 s.hover_fade_enabled(),
                 PanelMessage::ToggleHoverFadeMode,
                 pal,
             ),
             setting_toggle_row(
-                "开机自动启动 · Launch at Login",
+                "开机自启",
                 s.autostart_enabled(),
                 PanelMessage::ToggleAutostart,
                 pal,
             ),
             setting_toggle_row(
-                "暂停动画 · Pause Pet",
+                "暂停动画",
                 model.snapshot.paused,
                 PanelMessage::TogglePaused,
                 pal,
             ),
             rule::horizontal(1),
             setting_toggle_row(
-                "表情快捷键 · Expression Hotkeys",
+                "表情快捷键",
                 s.expression_hotkeys,
                 PanelMessage::ToggleExpressionHotkeys,
                 pal,
             ),
             row![
-                text("暂停快捷键 · Pause Hotkey")
-                    .size(13)
-                    .color(pal.text_primary),
+                text("暂停快捷键").size(13).color(pal.text_primary),
                 space::horizontal(),
                 badge_pill(active_pause_hk, pal),
             ]
@@ -863,9 +827,7 @@ fn render_settings_tab(
         (s.sound_volume as f32).clamp(SOUND_VOLUME_MIN as f32, SOUND_VOLUME_MAX as f32);
     let volume_row = column![
         row![
-            text("音量大小 · Sound Volume")
-                .size(13)
-                .color(pal.text_primary),
+            text("音量").size(13).color(pal.text_primary),
             space::horizontal(),
             badge_pill(format!("{:.0}%", s.sound_volume * 100.0), pal),
         ]
@@ -883,42 +845,34 @@ fn render_settings_tab(
     let audio_visit_card = card_box(
         pal,
         column![
-            section_heading("音效与访客反馈 · Audio & Guest Feedback", pal),
+            section_heading("音效与访客", pal),
             setting_toggle_row(
-                "启用音效 · Sound Enabled",
+                "启用音效",
                 s.sound_enabled,
                 PanelMessage::ToggleSoundEnabled,
                 pal,
             ),
             setting_toggle_row(
-                "打字音效 · Typing Sound",
+                "打字音效",
                 s.typing_sound_enabled,
                 PanelMessage::ToggleTypingSound,
                 pal,
             ),
             setting_toggle_row(
-                "抚摸与打盹呼噜声 · Purr Sound",
+                "呼噜声",
                 s.idle_purr_enabled,
                 PanelMessage::ToggleIdlePurr,
                 pal,
             ),
-            setting_toggle_row(
-                "全局静音 · Mute",
-                s.sound_muted,
-                PanelMessage::ToggleSoundMuted,
-                pal,
-            ),
+            setting_toggle_row("静音", s.sound_muted, PanelMessage::ToggleSoundMuted, pal),
             volume_row,
             rule::horizontal(1),
             setting_toggle_row(
-                "访客打字反馈 · Guest Typing Feedback",
+                "访客打字反馈",
                 s.visit_guest_show_typing,
                 PanelMessage::ToggleGuestTypingFeedback,
                 pal,
             ),
-            text("在到访好友桌宠旁显示本地打字状态角标与轻拍动作 (visitGuestShowTyping)")
-                .size(11)
-                .color(pal.text_secondary),
         ]
         .spacing(9)
         .width(Length::Fill)
@@ -941,52 +895,30 @@ fn render_wardrobe_accessory_card<'a>(
     equipped: bool,
     swatch_hex: &str,
     pal: UiPalette,
-    compact: bool,
 ) -> Element<'a, PanelMessage> {
     let swatch = hex_swatch_color(swatch_hex, pal.accent_bg);
-    let title = if compact {
-        format!("{} {}", item.emoji, item.name_zh)
-    } else {
-        format!("{} {} · {}", item.emoji, item.name_zh, item.name_en)
-    };
-    let status_label = if equipped {
-        if compact {
-            "✓ 已戴"
-        } else {
-            "✓ 已佩戴 · Equipped"
-        }
-    } else if compact {
-        "佩戴"
-    } else {
-        "点击佩戴 · Equip"
-    };
-
     let next_id = if equipped {
         None
     } else {
         Some(item.id.to_string())
     };
 
-    let header_row = row![
+    let mut header_row = row![
         text("●").size(13).color(swatch),
-        text(title)
+        text(item.name_zh)
             .size(13)
             .color(pal.text_primary)
             .width(Length::Fill),
-        badge_pill(status_label.to_string(), pal),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let card_body = column![
-        header_row,
-        text(item.description_zh).size(11).color(pal.text_secondary),
-    ]
-    .spacing(4)
-    .width(Length::Fill);
+    if equipped {
+        header_row = header_row.push(badge_pill("已佩戴".to_string(), pal));
+    }
 
-    button(card_body)
+    button(header_row)
         .width(Length::Fill)
         .padding([8, 10])
         .on_press(PanelMessage::EquipWardrobeAccessory {
@@ -1021,25 +953,9 @@ fn render_imported_glb_accessory_card<'a>(
     item_slot: WardrobeSlot,
     equipped: bool,
     pal: UiPalette,
-    compact: bool,
 ) -> Element<'a, PanelMessage> {
-    let slot_tag = format!("{} {}", item_slot.emoji(), item_slot.name_zh());
-    let equip_label = if equipped {
-        if compact {
-            "卸下"
-        } else {
-            "卸下 · Unequip"
-        }
-    } else if compact {
-        "佩戴"
-    } else {
-        "佩戴 · Equip"
-    };
-    let remove_label = if compact {
-        "删除"
-    } else {
-        "删除 · Remove"
-    };
+    let slot_tag = item_slot.name_zh().to_string();
+    let equip_label = if equipped { "卸下" } else { "佩戴" };
 
     let next_id = if equipped {
         None
@@ -1055,23 +971,21 @@ fn render_imported_glb_accessory_card<'a>(
         })
         .style(move |_theme, status| pill_button_style(pal, equipped, status));
 
-    let remove_btn = button(text(remove_label).size(12))
+    let remove_btn = button(text("删除").size(12))
         .padding([4, 9])
         .on_press(PanelMessage::RemoveWardrobeImportedAccessory(
             item.id.clone(),
         ))
         .style(move |_theme, status| danger_button_style(pal, status));
 
-    let (mode_icon, mode_badge) = match item.community_mode.as_deref() {
-        Some("sticker_2d") => ("🖼️", "贴纸 2D/3D"),
-        Some("procedural_3d") => ("🧩", "Procedural 3D"),
-        _ => ("📦", "GLB 3D"),
+    let mode_badge = match item.community_mode.as_deref() {
+        Some("sticker_2d") => "贴纸",
+        Some("procedural_3d") => "3D",
+        _ => "GLB",
     };
 
     let info_col = column![
-        text(format!("{mode_icon} {}", item.name))
-            .size(13)
-            .color(pal.text_primary),
+        text(&item.name).size(13).color(pal.text_primary),
         row![
             badge_pill(slot_tag, pal),
             badge_pill(mode_badge.to_string(), pal),
@@ -1126,12 +1040,8 @@ fn render_wardrobe_tab(
         sections.push(
             container(
                 column![
-                    text("守护进程已断开 · Daemon Disconnected")
-                        .size(13)
-                        .color(pal.danger_fg),
-                    text("与 kurocat-wayland 后台进程的连接已关闭，装扮变更将无法保存。")
-                        .size(11)
-                        .color(pal.danger_fg),
+                    text("守护进程已断开").size(13).color(pal.danger_fg),
+                    text("请重启主程序").size(11).color(pal.danger_fg),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -1143,15 +1053,15 @@ fn render_wardrobe_tab(
         );
     }
 
-    // 1. 2D / 3D Mode Switcher + EGL Fallback Warning + 2D Mode Informational Notice
+    // 1. 2D / 3D Mode Switcher + EGL Fallback Warning
     let desired_render_mode = s.render_mode_enum();
     let render_mode_chips: Vec<Element<'_, PanelMessage>> = PANEL_RENDER_MODES
         .into_iter()
         .map(|mode| {
             let selected = desired_render_mode == mode;
             let label = match mode {
-                RenderMode::TwoD => "2D (CPU)",
-                RenderMode::ThreeD => "3D (EGL)",
+                RenderMode::TwoD => "2D",
+                RenderMode::ThreeD => "3D",
             };
             button(text(label).size(12))
                 .padding([5, 10])
@@ -1161,26 +1071,16 @@ fn render_wardrobe_tab(
         })
         .collect();
 
-    let active_render_badge = if model.snapshot.render_fallback_notice.is_some() {
-        "回退 2D · Fallback".to_string()
-    } else {
-        match model.snapshot.active_render_mode {
-            RenderMode::TwoD => "生效: 2D (CPU)".to_string(),
-            RenderMode::ThreeD => "生效: 3D (EGL)".to_string(),
-        }
-    };
+    let mut render_header = row![section_heading("渲染模式", pal)].align_y(Alignment::Center);
+    if model.snapshot.render_fallback_notice.is_some() {
+        render_header = render_header
+            .push(space::horizontal())
+            .push(badge_pill("已回退 2D".to_string(), pal));
+    }
 
-    let mut render_col = column![
-        row![
-            section_heading("渲染模式 · Render Mode", pal),
-            space::horizontal(),
-            badge_pill(active_render_badge, pal),
-        ]
-        .align_y(Alignment::Center),
-        row(render_mode_chips).spacing(6).wrap(),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
+    let mut render_col = column![render_header, row(render_mode_chips).spacing(6).wrap()]
+        .spacing(8)
+        .width(Length::Fill);
 
     if let Some(fallback_msg) = model
         .snapshot
@@ -1197,64 +1097,18 @@ fn render_wardrobe_tab(
         );
     }
 
-    if model.should_show_wardrobe_2d_notice() {
-        render_col = render_col.push(
-            container(
-                column![
-                    text("✨ 内置饰品与 2D 贴纸支持 2D / 3D 双模式 · Built-ins & Stickers Render in 2D & 3D")
-                        .size(12)
-                        .color(pal.info_fg),
-                    text(
-                        "当前处于 2D (CPU) 渲染模式：全部 12 款官方内置饰品、霓虹电竞耳机以及本地导入的 .png / .webp / .jpg 贴纸均在 2D 与 3D 模式下同步显示；本地 .glb 与 procedural_3d 3D 模型需切换至 3D (EGL) 模式渲染。"
-                    )
-                    .size(11)
-                    .color(pal.info_fg),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(move |_theme| tinted_banner_style(pal.info_bg, pal.info_border)),
-        );
-    }
-
     sections.push(card_box(pal, render_col.into()));
 
-    // 2. Built-in 3D Neon Gaming Headset Toggle Card
+    // 2. Built-in 3D Neon Gaming Headset Toggle
     let headset_on = w.headset_enabled();
-    let headset_badge = if headset_on {
-        "已佩戴 · Equipped".to_string()
-    } else {
-        "未佩戴 · Off".to_string()
-    };
-    let headset_toggle_label = if compact {
-        "🎧 霓虹电竞耳机"
-    } else {
-        "🎧 霓虹电竞耳机 · Neon Gaming Headset"
-    };
     sections.push(card_box(
         pal,
-        column![
-            row![
-                section_heading("独立头戴配件 · Headset", pal),
-                space::horizontal(),
-                badge_pill(headset_badge, pal),
-            ]
-            .align_y(Alignment::Center),
-            setting_toggle_row(
-                headset_toggle_label,
-                headset_on,
-                PanelMessage::ToggleWardrobeHeadset,
-                pal,
-            ),
-            text(BUILTIN_HEADSET_META.description_zh)
-                .size(11)
-                .color(pal.text_secondary),
-        ]
-        .spacing(7)
-        .width(Length::Fill)
-        .into(),
+        setting_toggle_row(
+            "霓虹电竞耳机",
+            headset_on,
+            PanelMessage::ToggleWardrobeHeadset,
+            pal,
+        ),
     ));
 
     // 3. Slot Filter (`headTop`, `face`, `neck`) + Built-in 3D Accessory Cards + Unequip
@@ -1267,17 +1121,7 @@ fn render_wardrobe_tab(
             } else {
                 ""
             };
-            let label = if compact {
-                format!("{} {}{}", slot.emoji(), slot.name_zh(), dot)
-            } else {
-                format!(
-                    "{} {} ({}){}",
-                    slot.emoji(),
-                    slot.name_zh(),
-                    slot.as_wire_str(),
-                    dot
-                )
-            };
+            let label = format!("{}{}", slot.name_zh(), dot);
             button(text(label).size(12))
                 .padding([6, 10])
                 .on_press(PanelMessage::SelectWardrobeSlot(slot))
@@ -1290,25 +1134,13 @@ fn render_wardrobe_tab(
     let equipped_meta = equipped_id.and_then(builtin_accessory_meta);
     let equipped_imported = equipped_id.and_then(|id| w.imported_accessory_for_id(id));
     let equipped_summary = match (equipped_id, equipped_meta, equipped_imported) {
-        (_, Some(meta), _) => format!("当前: {} {}", meta.emoji, meta.name_zh),
-        (_, None, Some(imp)) => {
-            let icon = match imp.community_mode.as_deref() {
-                Some("sticker_2d") => "🖼️",
-                Some("procedural_3d") => "🧩",
-                _ => "📦",
-            };
-            format!("当前: {icon} {}", imp.name)
-        }
-        (Some(custom_id), None, None) => format!("当前: {custom_id}"),
-        (None, None, None) => "当前: 未佩戴 · Empty".to_string(),
+        (_, Some(meta), _) => format!("当前：{}", meta.name_zh),
+        (_, None, Some(imp)) => format!("当前：{}", imp.name),
+        (Some(custom_id), None, None) => format!("当前：{custom_id}"),
+        (None, None, None) => "未佩戴".to_string(),
     };
 
-    let unequip_label = if compact {
-        "✕ 不佩戴"
-    } else {
-        "✕ 不佩戴 · Unequip"
-    };
-    let unequip_btn = button(text(unequip_label).size(12))
+    let unequip_btn = button(text("不佩戴").size(12))
         .padding([5, 10])
         .on_press(PanelMessage::EquipWardrobeAccessory {
             slot: active_slot,
@@ -1349,14 +1181,13 @@ fn render_wardrobe_tab(
             is_equipped,
             swatch_hex,
             pal,
-            compact,
         ));
     }
 
     sections.push(card_box(
         pal,
         column![
-            section_heading("装扮槽位与内置饰品 · Built-in Accessories", pal),
+            section_heading("内置饰品", pal),
             row(slot_chips).spacing(6).wrap(),
             slot_status_row,
             rule::horizontal(1),
@@ -1372,15 +1203,10 @@ fn render_wardrobe_tab(
     let custom_acc = w.slot_accent(active_slot);
 
     let default_color_selected = custom_col.is_none();
-    let default_color_label = if compact {
-        "默认色"
-    } else {
-        "默认配色 · Default"
-    };
     let mut color_chips: Vec<Element<'_, PanelMessage>> =
         Vec::with_capacity(WARDROBE_COLOR_PRESETS.len() + 1);
     color_chips.push(
-        button(text(default_color_label).size(12))
+        button(text("默认").size(12))
             .padding([5, 9])
             .on_press(PanelMessage::SelectWardrobeColor {
                 slot: active_slot,
@@ -1398,17 +1224,12 @@ fn render_wardrobe_tab(
                 .unwrap_or(true);
         let p_col = hex_swatch_color(preset.color, pal.accent_bg);
         let p_acc = hex_swatch_color(preset.accent, pal.pin_active_fg);
-        let label = if compact {
-            preset.name_zh.to_string()
-        } else {
-            format!("{} · {}", preset.name_zh, preset.name_en)
-        };
         color_chips.push(
             button(
                 row![
                     text("●").size(12).color(p_col),
                     text("●").size(10).color(p_acc),
-                    text(label).size(12),
+                    text(preset.name_zh).size(12),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -1427,7 +1248,7 @@ fn render_wardrobe_tab(
     let tf = w.slot_transform(active_slot);
     let x_row = column![
         row![
-            text("水平偏移 · Offset X").size(13).color(pal.text_primary),
+            text("水平偏移").size(13).color(pal.text_primary),
             space::horizontal(),
             badge_pill(format!("{:+.2}", tf.x), pal),
         ]
@@ -1444,7 +1265,7 @@ fn render_wardrobe_tab(
 
     let y_row = column![
         row![
-            text("垂直偏移 · Offset Y").size(13).color(pal.text_primary),
+            text("垂直偏移").size(13).color(pal.text_primary),
             space::horizontal(),
             badge_pill(format!("{:+.2}", tf.y), pal),
         ]
@@ -1461,7 +1282,7 @@ fn render_wardrobe_tab(
 
     let scale_row = column![
         row![
-            text("饰品缩放 · Scale").size(13).color(pal.text_primary),
+            text("缩放").size(13).color(pal.text_primary),
             space::horizontal(),
             badge_pill(format!("{:.2}x", tf.scale), pal),
         ]
@@ -1476,32 +1297,17 @@ fn render_wardrobe_tab(
     ]
     .spacing(4);
 
-    let reset_slot_label = if compact {
-        "↺ 重置当前槽位配色与位置"
-    } else {
-        "↺ 重置当前槽位配色与位置 · Reset Slot Style & Transform"
-    };
-    let reset_slot_btn = button(text(reset_slot_label).size(12))
+    let reset_slot_btn = button(text("重置").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::ResetWardrobeSlot(active_slot))
         .style(move |_theme, status| secondary_button_style(pal, status));
 
-    let style_heading = if compact {
-        format!("配色与位置微调 ({})", active_slot.name_zh())
-    } else {
-        format!(
-            "配色与位置微调 ({}) · Color & Transform",
-            active_slot.name_zh()
-        )
-    };
+    let style_heading = format!("配色与微调（{}）", active_slot.name_zh());
 
     sections.push(card_box(
         pal,
         column![
             section_heading(&style_heading, pal),
-            text("预设配色 · Color Presets")
-                .size(12)
-                .color(pal.text_secondary),
             row(color_chips).spacing(6).wrap(),
             rule::horizontal(1),
             x_row,
@@ -1516,61 +1322,44 @@ fn render_wardrobe_tab(
     ));
 
     // 5. Local `.glb` (3D) & `.png`/`.webp`/`.jpg` Sticker (2D + 3D) Import & Imported Accessories List
-    let import_slot_badge = format!(
-        "目标槽位: {} {}",
-        active_slot.emoji(),
-        active_slot.name_zh()
-    );
-    let dropzone_text = if model.wardrobe_file_hovered {
-        "📥 松开鼠标即可导入 .glb (3D) 或 .png/.webp/.jpg 贴纸 (2D+3D) 至当前槽位 · Release to import into active slot"
-    } else {
-        "📥 将本地 .glb 模型 (3D, ≤ 12 MiB) 或 .png / .webp / .jpg 贴纸 (2D+3D, ≤ 4 MiB, ≤ 2048 px) 拖入窗口自动导入，或在下方输入路径 / file:// 地址"
-    };
-    let (dz_bg, dz_border, dz_fg) = if model.wardrobe_file_hovered {
-        (pal.accent_soft_bg, pal.accent_border, pal.text_primary)
-    } else {
-        (pal.bg_elevated, pal.border_strong, pal.text_secondary)
-    };
-    let dropzone_box = container(text(dropzone_text).size(11).color(dz_fg))
-        .width(Length::Fill)
-        .padding([9, 10])
-        .style(move |_theme| tinted_banner_style(dz_bg, dz_border));
+    let import_slot_badge = active_slot.name_zh().to_string();
 
-    let glb_path_input = text_input(
-        "输入本地 .glb 或 .png/.webp/.jpg 路径（如 ~/Stickers/bow.png）…",
-        &model.wardrobe_glb_path_input,
-    )
-    .on_input(PanelMessage::WardrobeGlbPathInputChanged)
-    .on_submit(PanelMessage::SubmitWardrobeGlbImport)
-    .size(13)
-    .padding([6, 8])
-    .width(Length::Fill);
+    let glb_path_input = text_input("拖入或输入 .glb / 图片路径", &model.wardrobe_glb_path_input)
+        .on_input(PanelMessage::WardrobeGlbPathInputChanged)
+        .on_submit(PanelMessage::SubmitWardrobeGlbImport)
+        .size(13)
+        .padding([6, 8])
+        .width(Length::Fill);
 
-    let import_btn_label = if compact {
-        "导入"
-    } else {
-        "导入 · Import"
-    };
-    let import_glb_btn = button(text(import_btn_label).size(12))
+    let import_glb_btn = button(text("导入").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::SubmitWardrobeGlbImport)
         .style(move |_theme, status| primary_button_style(pal, status));
 
-    let mut glb_col = column![
-        row![
-            section_heading("本地饰品导入 (.glb / 贴纸) · Local Asset Import", pal),
-            space::horizontal(),
-            badge_pill(import_slot_badge, pal),
-        ]
-        .align_y(Alignment::Center)
-        .wrap(),
-        dropzone_box,
+    let mut glb_col = column![row![
+        section_heading("自定义饰品", pal),
+        space::horizontal(),
+        badge_pill(import_slot_badge, pal),
+    ]
+    .align_y(Alignment::Center)
+    .wrap(),]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if model.wardrobe_file_hovered {
+        glb_col = glb_col.push(
+            container(text("松开以导入").size(12).color(pal.text_primary))
+                .width(Length::Fill)
+                .padding([9, 10])
+                .style(move |_theme| tinted_banner_style(pal.accent_soft_bg, pal.accent_border)),
+        );
+    }
+
+    glb_col = glb_col.push(
         row![glb_path_input, import_glb_btn]
             .spacing(6)
             .align_y(Alignment::Center),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
+    );
 
     if let Some(err_msg) = model
         .wardrobe_glb_error
@@ -1610,14 +1399,8 @@ fn render_wardrobe_tab(
     }
 
     let imported_sidecars = w.imported_sidecar_accessories(None);
-    glb_col = glb_col.push(rule::horizontal(1));
-    if imported_sidecars.is_empty() {
-        glb_col = glb_col.push(
-            text("尚未导入自定义饰品；可拖入或输入 .glb (3D) 或 .png / .webp / .jpg 贴纸 (2D + 3D 双模式) 自动挂载至所选槽位。")
-                .size(11)
-                .color(pal.text_secondary),
-        );
-    } else {
+    if !imported_sidecars.is_empty() {
+        glb_col = glb_col.push(rule::horizontal(1));
         let mut imported_list = column![].spacing(7).width(Length::Fill);
         for item in imported_sidecars {
             if let Some(item_slot) = WardrobeSlot::from_wire_str(&item.slot) {
@@ -1629,7 +1412,6 @@ fn render_wardrobe_tab(
                     item_slot,
                     is_equipped,
                     pal,
-                    compact,
                 ));
             }
         }
@@ -1644,27 +1426,21 @@ fn render_wardrobe_tab(
 fn render_visit_tab(
     model: &PanelModel,
     pal: UiPalette,
-    compact: bool,
+    _compact: bool,
 ) -> Element<'_, PanelMessage> {
     let mut sections: Vec<Element<'_, PanelMessage>> = Vec::new();
     let v = &model.snapshot.visit;
 
     // 1. Connection Status, Own UID & Door Policy Card
     let (conn_dot_color, conn_text, conn_btn_label) = match v.connection {
-        VisitConnectionState::Online => (pal.success, "● 在线 Online", "断开 · Disconnect"),
-        VisitConnectionState::Connecting => {
-            (pal.warning_border, "◌ 连接中 Connecting", "取消 · Cancel")
-        }
-        VisitConnectionState::Reconnecting => (
-            pal.warning_border,
-            "↻ 重连中 Reconnecting",
-            "断开 · Disconnect",
-        ),
-        VisitConnectionState::Offline => (pal.text_secondary, "○ 离线 Offline", "连接 · Connect"),
+        VisitConnectionState::Online => (pal.success, "● 在线", "断开"),
+        VisitConnectionState::Connecting => (pal.warning_border, "◌ 连接中", "取消"),
+        VisitConnectionState::Reconnecting => (pal.warning_border, "↻ 重连中", "断开"),
+        VisitConnectionState::Offline => (pal.text_secondary, "○ 离线", "连接"),
     };
 
     let stats_text = match v.rtt_ms {
-        Some(rtt) => format!("在线 {} · {} ms", v.online_count, rtt),
+        Some(rtt) => format!("在线 {} · {}ms", v.online_count, rtt),
         None => format!("在线 {}", v.online_count),
     };
 
@@ -1690,16 +1466,14 @@ fn render_visit_tab(
     .wrap();
 
     let display_uid = if v.my_uid.trim().is_empty() {
-        "未分配 · Pending"
+        "未分配"
     } else {
         v.my_uid.trim()
     };
     let copy_label = if model.uid_copied_feedback {
-        "✓ 已复制 Copied"
-    } else if compact {
-        "复制 UID"
+        "已复制"
     } else {
-        "复制 UID · Copy"
+        "复制"
     };
     let mut copy_btn = button(text(copy_label).size(12))
         .padding([5, 10])
@@ -1709,7 +1483,7 @@ fn render_visit_tab(
     }
 
     let uid_row = row![
-        text("我的 UID:").size(12).color(pal.text_secondary),
+        text("UID").size(13).color(pal.text_primary),
         badge_pill(display_uid.to_string(), pal),
         space::horizontal(),
         copy_btn,
@@ -1718,21 +1492,18 @@ fn render_visit_tab(
     .align_y(Alignment::Center)
     .wrap();
 
-    let nick_input = text_input("串门昵称 (最多 16 字)…", &model.visit_nick_input)
+    let nick_input = text_input("昵称（最多 16 字）", &model.visit_nick_input)
         .on_input(PanelMessage::VisitNickInputChanged)
         .on_submit(PanelMessage::SubmitVisitNick)
         .size(13)
         .padding([5, 8])
         .width(Length::Fill);
-    let nick_save_label = if compact { "保存" } else { "保存 · Save" };
-    let nick_save_btn = button(text(nick_save_label).size(12))
+    let nick_save_btn = button(text("保存").size(12))
         .padding([5, 10])
         .on_press(PanelMessage::SubmitVisitNick)
         .style(move |_theme, status| secondary_button_style(pal, status));
     let nick_row = column![
-        text("我的昵称 · Visit Nickname")
-            .size(12)
-            .color(pal.text_secondary),
+        text("昵称").size(13).color(pal.text_primary),
         row![nick_input, nick_save_btn]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -1745,9 +1516,9 @@ fn render_visit_tab(
         .map(|policy| {
             let active = model.door_policy == policy;
             let label = match policy {
-                DoorPolicy::Open => "开放 open",
-                DoorPolicy::Friends => "仅好友 friends",
-                DoorPolicy::Closed => "免打扰 closed",
+                DoorPolicy::Open => "开放",
+                DoorPolicy::Friends => "仅好友",
+                DoorPolicy::Closed => "免打扰",
             };
             button(text(label).size(12))
                 .padding([5, 10])
@@ -1758,14 +1529,12 @@ fn render_visit_tab(
         .collect();
 
     let mut status_col = column![
-        section_heading("联机串门 · Online Visit", pal),
+        section_heading("联机串门", pal),
         status_header,
         uid_row,
         nick_row,
         rule::horizontal(1),
-        text("门禁策略 · Door Policy")
-            .size(12)
-            .color(pal.text_secondary),
+        text("门禁").size(13).color(pal.text_primary),
         row(door_chips).spacing(6).wrap(),
     ]
     .spacing(8)
@@ -1787,15 +1556,15 @@ fn render_visit_tab(
         let who = friend_display_label(knocker);
         let knock_card = container(
             column![
-                text(format!("🔔 {who} 正在敲门串门！ · Incoming Knock"))
+                text(format!("{who} 正在敲门"))
                     .size(13)
                     .color(pal.warning_fg),
                 row![
-                    button(text("接受 · Accept").size(12))
+                    button(text("接受").size(12))
                         .padding([6, 12])
                         .on_press(PanelMessage::ReplyIncomingKnock(true))
                         .style(move |_theme, status| primary_button_style(pal, status)),
-                    button(text("婉拒 · Decline").size(12))
+                    button(text("婉拒").size(12))
                         .padding([6, 12])
                         .on_press(PanelMessage::ReplyIncomingKnock(false))
                         .style(move |_theme, status| secondary_button_style(pal, status)),
@@ -1813,11 +1582,9 @@ fn render_visit_tab(
     } else if v.phase == VisitSessionPhase::OutgoingKnock {
         let outgoing_card = container(
             row![
-                text("🚪 正在敲门等待好友回应… · Knocking…")
-                    .size(12)
-                    .color(pal.info_fg),
+                text("正在敲门…").size(12).color(pal.info_fg),
                 space::horizontal(),
-                button(text("取消 · Cancel").size(12))
+                button(text("取消").size(12))
                     .padding([5, 10])
                     .on_press(PanelMessage::CancelOutgoingKnock)
                     .style(move |_theme, status| secondary_button_style(pal, status)),
@@ -1834,22 +1601,19 @@ fn render_visit_tab(
 
     // 3. Active Visit Banner + All 7 Dock Modes + Companion Prop Picker + Leave
     sections.push(render_active_visit_card(model, pal));
-    sections.push(render_companion_prop_card(model, pal, compact));
+    sections.push(render_companion_prop_card(model, pal));
 
     // 3b. Pending Incoming UID Friend Requests Banner (when present)
     if !v.pending_friend_requests.is_empty() {
         let mut req_list = column![section_heading(
-            &format!(
-                "📩 待处理好友申请 · Friend Requests ({})",
-                v.pending_friend_requests.len()
-            ),
+            &format!("好友申请 ({})", v.pending_friend_requests.len()),
             pal
         )]
         .spacing(7)
         .width(Length::Fill);
 
         for req in &v.pending_friend_requests {
-            req_list = req_list.push(render_pending_friend_request_row(req, pal, compact));
+            req_list = req_list.push(render_pending_friend_request_row(req, pal));
         }
         sections.push(
             container(req_list)
@@ -1861,38 +1625,30 @@ fn render_visit_tab(
     }
 
     // 4. Friends List + Send UID Friend Request Card
-    let uid_input = text_input("输入好友 UID (如 KC-7K9M3P2)…", &model.add_friend_uid_input)
+    let uid_input = text_input("好友 UID（如 KC-7K9M3P2）", &model.add_friend_uid_input)
         .on_input(PanelMessage::FriendUidInputChanged)
         .on_submit(PanelMessage::SubmitAddFriend)
         .size(13)
         .padding([6, 8])
         .width(Length::Fill);
 
-    let note_input = text_input(
-        "好友申请附言 (可选 · Optional note)…",
-        &model.add_friend_note_input,
-    )
-    .on_input(PanelMessage::FriendNoteInputChanged)
-    .on_submit(PanelMessage::SubmitAddFriend)
-    .size(12)
-    .padding([5, 8])
-    .width(Length::Fill);
+    let note_input = text_input("附言（可选）", &model.add_friend_note_input)
+        .on_input(PanelMessage::FriendNoteInputChanged)
+        .on_submit(PanelMessage::SubmitAddFriend)
+        .size(12)
+        .padding([5, 8])
+        .width(Length::Fill);
 
-    let add_btn_label = if compact {
-        "申请"
-    } else {
-        "加好友 · Request"
-    };
-    let add_btn = button(text(add_btn_label).size(12))
+    let add_btn = button(text("加好友").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::SubmitAddFriend)
         .style(move |_theme, status| primary_button_style(pal, status));
 
     let mut friends_col = column![
         row![
-            section_heading(&format!("好友列表 · Friends ({})", v.friends.len()), pal),
+            section_heading(&format!("好友 ({})", v.friends.len()), pal),
             space::horizontal(),
-            button(text("↻ 刷新").size(11))
+            button(text("刷新").size(11))
                 .padding([4, 8])
                 .on_press(PanelMessage::RefreshFriends)
                 .style(move |_theme, status| secondary_button_style(pal, status)),
@@ -1910,54 +1666,37 @@ fn render_visit_tab(
         friends_col = friends_col.push(text(err).size(11).color(pal.danger_fg));
     }
 
-    if v.friends.is_empty() {
-        friends_col = friends_col.push(
-            text("暂无好友，添加好友 UID 后即可敲门串门 · No friends saved yet")
-                .size(12)
-                .color(pal.text_secondary),
-        );
-    } else {
+    if !v.friends.is_empty() {
         let mut list_col = column![].spacing(6).width(Length::Fill);
         for friend in &v.friends {
-            list_col = list_col.push(render_friend_row(friend, pal, compact));
+            list_col = list_col.push(render_friend_row(friend, pal));
         }
         friends_col = friends_col.push(list_col);
     }
 
     sections.push(card_box(pal, friends_col.into()));
 
-    // 5. Fallback Quick Chat Input Card (supports fcitx5 Chinese IME cleanly everywhere)
-    let chat_input = text_input("输入聊天内容 (支持 fcitx5 中文)…", &model.chat_input)
+    // 5. Fallback Quick Chat Input Card
+    let chat_input = text_input("输入聊天内容", &model.chat_input)
         .on_input(PanelMessage::ChatInputChanged)
         .on_submit(PanelMessage::SubmitChat)
         .size(13)
         .padding([6, 8])
         .width(Length::Fill);
 
-    let send_label = if compact { "发送" } else { "发送 · Send" };
-    let send_btn = button(text(send_label).size(12))
+    let send_btn = button(text("发送").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::SubmitChat)
         .style(move |_theme, status| primary_button_style(pal, status));
 
-    let inline_host_label = if compact {
-        "💬 桌宠原位输入"
-    } else {
-        "💬 在桌宠唤起内联输入 · Inline Chat on Pet"
-    };
-    let mut inline_actions = row![button(text(inline_host_label).size(12))
+    let mut inline_actions = row![button(text("桌宠输入").size(12))
         .padding([5, 10])
         .on_press(PanelMessage::OpenInlineChat { guest: false })
         .style(move |_theme, status| secondary_button_style(pal, status)),]
     .spacing(6);
     if model.has_active_visit() {
-        let inline_guest_label = if compact {
-            "💬 访客原位输入"
-        } else {
-            "💬 在访客唤起 · Inline Chat on Guest"
-        };
         inline_actions = inline_actions.push(
-            button(text(inline_guest_label).size(12))
+            button(text("访客输入").size(12))
                 .padding([5, 10])
                 .on_press(PanelMessage::OpenInlineChat { guest: true })
                 .style(move |_theme, status| secondary_button_style(pal, status)),
@@ -1968,16 +1707,11 @@ fn render_visit_tab(
     let chat_card = card_box(
         pal,
         column![
-            section_heading("快捷聊天 · Quick Chat", pal),
+            section_heading("聊天", pal),
             row![chat_input, send_btn]
                 .spacing(6)
                 .align_y(Alignment::Center),
             inline_actions,
-            text(
-                "💡 提示：直接点击主桌宠或到访好友的键盘 / 名牌，也可在对应猫咪原位唤起内联输入框（回车发送 / Esc 关闭） · Tip: Click the pet's or guest's keyboard/name tag to open inline chat directly on that surface."
-            )
-            .size(11)
-            .color(pal.text_secondary),
         ]
         .spacing(7)
         .width(Length::Fill)
@@ -2000,13 +1734,13 @@ fn render_active_visit_card<'a>(
         .map(|mode| {
             let selected = v.dock_mode == mode;
             let label = match mode {
-                GuestDockMode::Beside => "并排 beside",
-                GuestDockMode::Free => "自由 free",
-                GuestDockMode::Stack => "叠猫猫 stack",
-                GuestDockMode::StackHostTop => "主猫在上 stack-host-top",
-                GuestDockMode::CoType => "共敲键盘 co-type",
-                GuestDockMode::EdgeLeft => "靠左边缘 edge-left",
-                GuestDockMode::EdgeRight => "靠右边缘 edge-right",
+                GuestDockMode::Beside => "并排",
+                GuestDockMode::Free => "自由",
+                GuestDockMode::Stack => "叠猫猫",
+                GuestDockMode::StackHostTop => "主猫在上",
+                GuestDockMode::CoType => "共敲键盘",
+                GuestDockMode::EdgeLeft => "靠左",
+                GuestDockMode::EdgeRight => "靠右",
             };
             button(text(label).size(12))
                 .padding([5, 9])
@@ -2021,15 +1755,15 @@ fn render_active_visit_card<'a>(
             .active_guest_nick
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("好友 · Guest");
+            .unwrap_or("好友");
         let guest_uid = v.active_guest_uid.as_deref().unwrap_or("");
         let guest_label = if guest_uid.is_empty() {
-            format!("🐾 串门进行中：{guest_name}")
+            format!("串门中：{guest_name}")
         } else {
-            format!("🐾 串门进行中：{guest_name} ({guest_uid})")
+            format!("串门中：{guest_name} ({guest_uid})")
         };
 
-        let leave_btn = button(text("离开 · Leave").size(12))
+        let leave_btn = button(text("离开").size(12))
             .padding([5, 10])
             .on_press(PanelMessage::LeaveVisit)
             .style(move |_theme, status| danger_button_style(pal, status));
@@ -2044,9 +1778,7 @@ fn render_active_visit_card<'a>(
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .wrap(),
-                text("停靠模式 · Dock Mode")
-                    .size(12)
-                    .color(pal.text_secondary),
+                text("停靠").size(13).color(pal.text_primary),
                 row(dock_chips).spacing(6).wrap(),
             ]
             .spacing(8)
@@ -2060,10 +1792,7 @@ fn render_active_visit_card<'a>(
         card_box(
             pal,
             column![
-                section_heading("访客停靠布局 · Guest Dock Mode", pal),
-                text("当前无活跃串门房间，可预先选择访客停靠位置")
-                    .size(11)
-                    .color(pal.text_secondary),
+                section_heading("访客停靠", pal),
                 row(dock_chips).spacing(6).wrap(),
             ]
             .spacing(7)
@@ -2076,26 +1805,19 @@ fn render_active_visit_card<'a>(
 fn render_companion_prop_card<'a>(
     model: &'a PanelModel,
     pal: UiPalette,
-    compact: bool,
 ) -> Element<'a, PanelMessage> {
     let active_prop = model.snapshot.visit.my_prop;
     let prop_chips: Vec<Element<'_, PanelMessage>> = PANEL_COMPANION_PROPS
         .into_iter()
         .map(|prop| {
             let selected = active_prop == prop;
-            let label = match (prop, compact) {
-                (CompanionProp::Cushion, true) => "软垫",
-                (CompanionProp::Cushion, false) => "软垫 · Cushion",
-                (CompanionProp::Pure, true) => "纯猫",
-                (CompanionProp::Pure, false) => "纯猫无道具 · Pure",
-                (CompanionProp::Keyboard, true) => "键盘",
-                (CompanionProp::Keyboard, false) => "小键盘 · Keyboard",
-                (CompanionProp::Book, true) => "书本",
-                (CompanionProp::Book, false) => "阅读书本 · Book",
-                (CompanionProp::Cafe, true) => "咖啡",
-                (CompanionProp::Cafe, false) => "咖啡下午茶 · Cafe",
-                (CompanionProp::Scratcher, true) => "猫抓板",
-                (CompanionProp::Scratcher, false) => "猫抓板 · Scratcher",
+            let label = match prop {
+                CompanionProp::Cushion => "软垫",
+                CompanionProp::Pure => "纯猫",
+                CompanionProp::Keyboard => "键盘",
+                CompanionProp::Book => "书本",
+                CompanionProp::Cafe => "咖啡",
+                CompanionProp::Scratcher => "猫抓板",
             };
             button(text(label).size(12))
                 .padding([5, 9])
@@ -2108,7 +1830,7 @@ fn render_companion_prop_card<'a>(
     card_box(
         pal,
         column![
-            section_heading("串门伴手道具 · Companion Prop", pal),
+            section_heading("伴手道具", pal),
             row(prop_chips).spacing(6).wrap(),
         ]
         .spacing(7)
@@ -2120,20 +1842,8 @@ fn render_companion_prop_card<'a>(
 fn render_pending_friend_request_row<'a>(
     req: &'a PendingFriendRequest,
     pal: UiPalette,
-    compact: bool,
 ) -> Element<'a, PanelMessage> {
-    let accept_label = if compact {
-        "接受"
-    } else {
-        "接受 · Accept"
-    };
-    let decline_label = if compact {
-        "婉拒"
-    } else {
-        "婉拒 · Decline"
-    };
-
-    let accept_btn = button(text(accept_label).size(12))
+    let accept_btn = button(text("接受").size(12))
         .padding([5, 10])
         .on_press(PanelMessage::ReplyFriendRequest {
             req_id: req.req_id.clone(),
@@ -2142,7 +1852,7 @@ fn render_pending_friend_request_row<'a>(
         })
         .style(move |_theme, status| primary_button_style(pal, status));
 
-    let decline_btn = button(text(decline_label).size(12))
+    let decline_btn = button(text("婉拒").size(12))
         .padding([5, 10])
         .on_press(PanelMessage::ReplyFriendRequest {
             req_id: req.req_id.clone(),
@@ -2189,7 +1899,6 @@ fn render_pending_friend_request_row<'a>(
 fn render_friend_row<'a>(
     friend: &'a VisitFriendSummary,
     pal: UiPalette,
-    compact: bool,
 ) -> Element<'a, PanelMessage> {
     let dot_color = if friend.online {
         pal.success
@@ -2198,9 +1907,8 @@ fn render_friend_row<'a>(
     };
     let dot = if friend.online { "●" } else { "○" };
     let name = friend_display_label(friend);
-    let knock_label = if compact { "敲门" } else { "敲门 · Knock" };
 
-    let knock_btn = button(text(knock_label).size(12))
+    let knock_btn = button(text("敲门").size(12))
         .padding([4, 9])
         .on_press(PanelMessage::KnockFriend(friend.uid.clone()))
         .style(move |_theme, status| pill_button_style(pal, friend.online, status));
@@ -2257,11 +1965,7 @@ fn friend_display_label(friend: &VisitFriendSummary) -> String {
     }
 }
 
-fn render_desk_appearance_card(
-    model: &PanelModel,
-    pal: UiPalette,
-    compact: bool,
-) -> Element<'_, PanelMessage> {
+fn render_desk_appearance_card(model: &PanelModel, pal: UiPalette) -> Element<'_, PanelMessage> {
     let s = &model.snapshot.settings;
     let active_collar = s.collar_color();
     let cur_breed = breed_palette(model.active_breed_id());
@@ -2270,17 +1974,12 @@ fn render_desk_appearance_card(
         .into_iter()
         .map(|color| {
             let selected = active_collar == color;
-            let (zh, en) = match color {
-                CollarColor::None => ("无", "None"),
-                CollarColor::Red => ("红", "Red"),
-                CollarColor::Blue => ("蓝", "Blue"),
-                CollarColor::Pink => ("粉", "Pink"),
-                CollarColor::Green => ("绿", "Green"),
-            };
-            let label = if compact {
-                zh.to_string()
-            } else {
-                format!("{zh} · {en}")
+            let label = match color {
+                CollarColor::None => "无",
+                CollarColor::Red => "红",
+                CollarColor::Blue => "蓝",
+                CollarColor::Pink => "粉",
+                CollarColor::Green => "绿",
             };
             let content: Element<'_, PanelMessage> = if let Some((fill, _)) = color.strap_colors() {
                 let dot = Color::from_rgba8(fill[0], fill[1], fill[2], 1.0);
@@ -2300,25 +1999,20 @@ fn render_desk_appearance_card(
         })
         .collect();
 
-    let tag_heading = if compact {
-        format!("猫咪名牌 ({})", cur_breed.name_zh)
-    } else {
-        format!("猫咪名牌 · Name Tag ({})", cur_breed.name_zh)
-    };
+    let tag_heading = format!("名牌（{}）", cur_breed.name_zh);
     let active_tag_badge = match s.visible_cat_name_tag(&s.cat_breed) {
-        Some(tag) => tag,
-        None if !s.cat_name_tag_name(&s.cat_breed).is_empty() => "已隐藏 Hidden".to_string(),
-        None => "未设置 Off".to_string(),
+        Some(tag) => Some(tag),
+        None if !s.cat_name_tag_name(&s.cat_breed).is_empty() => Some("已隐藏".to_string()),
+        None => None,
     };
-    let tag_input = text_input("输入当前品种名牌 (留空不显示)…", &model.cat_name_tag_input)
+    let tag_input = text_input("输入名牌（留空关闭）", &model.cat_name_tag_input)
         .on_input(PanelMessage::CatNameTagInputChanged)
         .on_submit(PanelMessage::SubmitCatNameTag)
         .size(13)
         .padding([6, 8])
         .width(Length::Fill);
 
-    let apply_label = if compact { "保存" } else { "保存 · Save" };
-    let tag_save_btn = button(text(apply_label).size(12))
+    let tag_save_btn = button(text("保存").size(12))
         .padding([6, 11])
         .on_press(PanelMessage::SubmitCatNameTag)
         .style(move |_theme, status| secondary_button_style(pal, status));
@@ -2329,8 +2023,8 @@ fn render_desk_appearance_card(
         .map(|mode| {
             let selected = desired_render_mode == mode;
             let label = match mode {
-                RenderMode::TwoD => "2D (CPU)",
-                RenderMode::ThreeD => "3D (EGL)",
+                RenderMode::TwoD => "2D",
+                RenderMode::ThreeD => "3D",
             };
             button(text(label).size(12))
                 .padding([5, 10])
@@ -2339,15 +2033,6 @@ fn render_desk_appearance_card(
                 .into()
         })
         .collect();
-
-    let active_render_badge = if model.snapshot.render_fallback_notice.is_some() {
-        "回退 2D · Fallback".to_string()
-    } else {
-        match model.snapshot.active_render_mode {
-            RenderMode::TwoD => "生效: 2D (CPU)".to_string(),
-            RenderMode::ThreeD => "生效: 3D (EGL)".to_string(),
-        }
-    };
 
     let render_fallback_hint: Option<Element<'_, PanelMessage>> = model
         .snapshot
@@ -2376,11 +2061,9 @@ fn render_desk_appearance_card(
         .into_iter()
         .map(|orientation| {
             let selected = active_orientation == orientation;
-            let label = match (orientation, compact) {
-                (KeyboardOrientation::Cat, true) => "面向小猫",
-                (KeyboardOrientation::Cat, false) => "面向小猫 · cat",
-                (KeyboardOrientation::Viewer, true) => "面向屏幕",
-                (KeyboardOrientation::Viewer, false) => "面向屏幕 · viewer",
+            let label = match orientation {
+                KeyboardOrientation::Cat => "面向小猫",
+                KeyboardOrientation::Viewer => "面向屏幕",
             };
             button(text(label).size(12))
                 .padding([5, 9])
@@ -2395,15 +2078,11 @@ fn render_desk_appearance_card(
         .into_iter()
         .map(|mode| {
             let selected = active_tail_mode == mode;
-            let label = match (mode, compact) {
-                (TailKeyMode::Smart, true) => "智能",
-                (TailKeyMode::Smart, false) => "智能 · smart",
-                (TailKeyMode::Edge, true) => "边缘",
-                (TailKeyMode::Edge, false) => "边缘 · edge",
-                (TailKeyMode::Off, true) => "关闭",
-                (TailKeyMode::Off, false) => "关闭 · off",
-                (TailKeyMode::Custom, true) => "自定义",
-                (TailKeyMode::Custom, false) => "自定义 · custom",
+            let label = match mode {
+                TailKeyMode::Smart => "智能",
+                TailKeyMode::Edge => "边缘",
+                TailKeyMode::Off => "关闭",
+                TailKeyMode::Custom => "自定义",
             };
             button(text(label).size(12))
                 .padding([5, 9])
@@ -2415,92 +2094,84 @@ fn render_desk_appearance_card(
 
     let tail_heading: Element<'_, PanelMessage> = if active_tail_mode == TailKeyMode::Custom {
         row![
-            text("尾巴敲键 · Tail Key Mode")
-                .size(12)
-                .color(pal.text_secondary),
+            text("尾巴敲键").size(13).color(pal.text_primary),
             space::horizontal(),
-            badge_pill("自定义 · custom".to_string(), pal),
+            badge_pill("自定义".to_string(), pal),
         ]
         .align_y(Alignment::Center)
         .into()
     } else {
-        text("尾巴敲键 · Tail Key Mode")
-            .size(12)
-            .color(pal.text_secondary)
-            .into()
+        text("尾巴敲键").size(13).color(pal.text_primary).into()
     };
 
-    let mut render_mode_section = column![
-        row![
-            text("渲染模式 · Render Mode")
-                .size(12)
-                .color(pal.text_secondary),
-            space::horizontal(),
-            badge_pill(active_render_badge, pal),
-        ]
-        .align_y(Alignment::Center),
-        row(render_mode_chips).spacing(6).wrap(),
-    ]
-    .spacing(6);
+    let mut render_header_row =
+        row![text("渲染模式").size(13).color(pal.text_primary)].align_y(Alignment::Center);
+    if model.snapshot.render_fallback_notice.is_some() {
+        render_header_row = render_header_row
+            .push(space::horizontal())
+            .push(badge_pill("已回退 2D".to_string(), pal));
+    }
+
+    let mut render_mode_section =
+        column![render_header_row, row(render_mode_chips).spacing(6).wrap()].spacing(6);
     if let Some(hint) = render_fallback_hint {
         render_mode_section = render_mode_section.push(hint);
+    }
+
+    let mut tag_header_row =
+        row![text(tag_heading).size(13).color(pal.text_primary)].align_y(Alignment::Center);
+    if let Some(tag_badge) = active_tag_badge {
+        tag_header_row = tag_header_row
+            .push(space::horizontal())
+            .push(badge_pill(tag_badge, pal));
     }
 
     card_box(
         pal,
         column![
-            section_heading("桌面外设与外观 · Desk & Appearance", pal),
+            section_heading("外观与外设", pal),
             render_mode_section,
             setting_toggle_row(
-                "3D 毛绒质感 · 3D Plush Fur Shells",
+                "3D 毛绒细节",
                 s.plush_fur_3d_enabled(),
                 PanelMessage::TogglePlushFur3d,
                 pal,
             ),
             rule::horizontal(1),
             setting_toggle_row(
-                "纯净无外设模式 · Pure Desk Mode",
+                "纯猫模式",
                 s.desk_peripherals_hidden(),
                 PanelMessage::TogglePureDeskMode,
                 pal,
             ),
             setting_toggle_row(
-                "触控板模式 · Trackpad Mode",
+                "触控板",
                 s.trackpad_enabled,
                 PanelMessage::ToggleTrackpadEnabled,
                 pal,
             ),
             setting_toggle_row(
-                "白色键盘与外设 · White Keyboard",
+                "白色键盘",
                 s.white_keyboard,
                 PanelMessage::ToggleWhiteKeyboard,
                 pal,
             ),
             setting_toggle_row(
-                "按键气泡提示 · Key Bubbles",
+                "按键气泡",
                 s.show_key_bubbles,
                 PanelMessage::ToggleShowKeyBubbles,
                 pal,
             ),
             rule::horizontal(1),
-            text("键盘朝向 · Keyboard Orientation")
-                .size(12)
-                .color(pal.text_secondary),
+            text("键盘朝向").size(13).color(pal.text_primary),
             row(orientation_chips).spacing(6).wrap(),
             tail_heading,
             row(tail_mode_chips).spacing(6).wrap(),
             rule::horizontal(1),
-            text("项圈颜色 · Collar Color")
-                .size(12)
-                .color(pal.text_secondary),
+            text("项圈").size(13).color(pal.text_primary),
             row(collar_chips).spacing(6).wrap(),
             rule::horizontal(1),
-            row![
-                text(tag_heading).size(13).color(pal.text_primary),
-                space::horizontal(),
-                badge_pill(active_tag_badge, pal),
-            ]
-            .align_y(Alignment::Center),
+            tag_header_row,
             row![tag_input, tag_save_btn]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -2516,7 +2187,7 @@ fn render_monitor_card(
     pal: UiPalette,
     compact: bool,
 ) -> Element<'_, PanelMessage> {
-    let mut heading_row = row![section_heading("显示器绑定 · Monitor", pal)]
+    let mut heading_row = row![section_heading("显示器", pal)]
         .spacing(6)
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -2528,14 +2199,9 @@ fn render_monitor_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let active_badge = if compact {
-            active.to_string()
-        } else {
-            format!("当前 · Active: {active}")
-        };
         heading_row = heading_row
             .push(space::horizontal())
-            .push(badge_pill(active_badge, pal));
+            .push(badge_pill(active.to_string(), pal));
     }
 
     let monitor_chips: Vec<Element<'_, PanelMessage>> = model
@@ -2557,24 +2223,13 @@ fn render_monitor_card(
         );
     }
 
-    if model.snapshot.overlay_mode == OverlayMode::GracefulFallback {
-        col = col.push(
-            text(
-                "当前为 xdg_toplevel 兼容窗口模式，屏幕位置由合成器管理（displayId 偏好仍会保存）",
-            )
-            .size(11)
-            .color(pal.text_secondary),
-        );
-    }
-
     card_box(pal, col.into())
 }
 
 fn format_niri_app_count_badge(count: usize) -> String {
     match count {
-        0 => "未配置 None".to_string(),
-        1 => "1 项 · 1 app".to_string(),
-        n => format!("{n} 项 · {n} apps"),
+        0 => "未配置".to_string(),
+        n => format!("{n} 项"),
     }
 }
 
@@ -2600,30 +2255,17 @@ fn render_compositor_awareness_card(
 
     if ui_status.show_niri_overview_toggle {
         col = col.push(setting_toggle_row(
-            "概览时隐藏 · Hide in Niri Overview",
+            "概览时隐藏",
             s.hide_on_niri_overview(),
             PanelMessage::ToggleHideOnNiriOverview,
             pal,
         ));
         col = col.push(rule::horizontal(1));
-    } else if ui_status.show_niri_only_overview_note {
-        col = col.push(
-            text("ℹ 概览模式隐藏仅限 Niri ($NIRI_SOCKET) · Overview auto-hide is Niri-only")
-                .size(11)
-                .color(pal.text_secondary),
-        );
-        col = col.push(rule::horizontal(1));
     }
 
     if ui_status.app_id_editor_enabled {
-        let count_badge = format_niri_app_count_badge(app_ids.len());
-        let app_ids_label = if ui_status.show_niri_only_overview_note {
-            "焦点应用隐藏 · Auto-Hide Focused App IDs"
-        } else {
-            "自动隐藏应用 · Auto-Hide App IDs"
-        };
         let app_ids_input = text_input(
-            "输入 app_id，逗号或换行分隔 (如 mpv, obs)…",
+            "app_id，逗号分隔（如 mpv, obs）",
             &model.niri_hide_app_ids_input,
         )
         .on_input(PanelMessage::NiriHideAppIdsInputChanged)
@@ -2632,26 +2274,24 @@ fn render_compositor_awareness_card(
         .padding([6, 8])
         .width(Length::Fill);
 
-        let apply_label = if compact { "应用" } else { "应用 · Apply" };
-        let apply_btn = button(text(apply_label).size(12))
+        let apply_btn = button(text("应用").size(12))
             .padding([6, 11])
             .on_press(PanelMessage::SubmitNiriHideAppIds)
             .style(move |_theme, status| secondary_button_style(pal, status));
 
-        col = col
-            .push(
-                row![
-                    text(app_ids_label).size(13).color(pal.text_primary),
-                    space::horizontal(),
-                    badge_pill(count_badge, pal),
-                ]
+        let mut app_label_row =
+            row![text("隐藏应用").size(13).color(pal.text_primary)].align_y(Alignment::Center);
+        if !app_ids.is_empty() {
+            app_label_row = app_label_row
+                .push(space::horizontal())
+                .push(badge_pill(format_niri_app_count_badge(app_ids.len()), pal));
+        }
+
+        col = col.push(app_label_row).push(
+            row![app_ids_input, apply_btn]
+                .spacing(6)
                 .align_y(Alignment::Center),
-            )
-            .push(
-                row![app_ids_input, apply_btn]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-            );
+        );
 
         if !app_ids.is_empty() {
             let chips: Vec<Element<'_, PanelMessage>> =
@@ -2665,9 +2305,7 @@ fn render_compositor_awareness_card(
         col = col
             .push(
                 row![
-                    text("已无损保留 app_id · Preserved Hide App IDs")
-                        .size(12)
-                        .color(pal.text_secondary),
+                    text("已保存应用").size(13).color(pal.text_primary),
                     space::horizontal(),
                     badge_pill(count_badge, pal),
                 ]
@@ -2675,12 +2313,6 @@ fn render_compositor_awareness_card(
             )
             .push(row(chips).spacing(5).wrap());
     }
-
-    col = col.push(
-        text(ui_status.capability_summary)
-            .size(11)
-            .color(pal.text_secondary),
-    );
 
     card_box(pal, col.into())
 }
@@ -2691,28 +2323,10 @@ fn render_monitor_chip<'a>(
     compact: bool,
 ) -> Element<'a, PanelMessage> {
     let label = match &opt.display_id {
-        None => {
-            if compact {
-                "自动 Auto".to_string()
-            } else {
-                "自动 (跟随焦点) · Auto (Follow Focused)".to_string()
-            }
-        }
-        Some(name) if opt.offline => {
-            if compact {
-                format!("⚠ {name} (离线)")
-            } else {
-                format!("⚠ {name} (未连接 · Offline)")
-            }
-        }
-        Some(name) => match (opt.logical_size, opt.scale) {
-            (Some((w, h)), Some(scale)) => {
-                if compact {
-                    format!("{name} ({w}×{h})")
-                } else {
-                    format!("{name} ({w}×{h} · {})", format_output_scale(scale))
-                }
-            }
+        None => "自动".to_string(),
+        Some(name) if opt.offline => format!("{name} (离线)"),
+        Some(name) => match opt.logical_size {
+            Some((w, h)) if !compact => format!("{name} ({w}×{h})"),
             _ => name.clone(),
         },
     };
@@ -2745,7 +2359,6 @@ fn render_breed_chip<'a>(
     breed: BreedPalette,
     selected: bool,
     pal: UiPalette,
-    compact: bool,
 ) -> Element<'a, PanelMessage> {
     let swatch_color = Color::from_rgba8(
         breed.collar_accent[0],
@@ -2753,16 +2366,14 @@ fn render_breed_chip<'a>(
         breed.collar_accent[2],
         1.0,
     );
-    let label = if compact {
-        breed.name_zh.to_string()
-    } else {
-        format!("{} · {}", breed.name_zh, breed.name_en)
-    };
 
     button(
-        row![text("●").size(12).color(swatch_color), text(label).size(12),]
-            .spacing(5)
-            .align_y(Alignment::Center),
+        row![
+            text("●").size(12).color(swatch_color),
+            text(breed.name_zh).size(12),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
     )
     .padding([6, 10])
     .on_press(PanelMessage::SelectBreed(breed.id.to_string()))
@@ -2812,7 +2423,7 @@ fn setting_toggle_row<'a>(
 
 fn section_heading<'a>(title: &str, pal: UiPalette) -> Element<'a, PanelMessage> {
     text(title.to_string())
-        .size(13)
+        .size(12)
         .color(pal.text_secondary)
         .into()
 }
@@ -3039,10 +2650,10 @@ mod tests {
 
     #[test]
     fn formats_niri_app_count_badge_with_singular_and_plural_units() {
-        assert_eq!(format_niri_app_count_badge(0), "未配置 None");
-        assert_eq!(format_niri_app_count_badge(1), "1 项 · 1 app");
-        assert_eq!(format_niri_app_count_badge(2), "2 项 · 2 apps");
-        assert_eq!(format_niri_app_count_badge(5), "5 项 · 5 apps");
+        assert_eq!(format_niri_app_count_badge(0), "未配置");
+        assert_eq!(format_niri_app_count_badge(1), "1 项");
+        assert_eq!(format_niri_app_count_badge(2), "2 项");
+        assert_eq!(format_niri_app_count_badge(5), "5 项");
     }
 
     #[test]

@@ -599,13 +599,9 @@ impl PanelModel {
 
     /// Project generalized `Compositor Awareness` section title, status badge, toggle availability,
     /// and capability summary for the Settings tab (`NiriIpc` / `ForeignToplevel` / `None`).
-    pub fn compositor_awareness_ui_status(&self, compact: bool) -> CompositorAwarenessUiStatus {
+    pub fn compositor_awareness_ui_status(&self, _compact: bool) -> CompositorAwarenessUiStatus {
         let backend = self.compositor_awareness_backend();
-        let heading = if compact {
-            "合成器自动避让".to_string()
-        } else {
-            "合成器自动避让 · Compositor Awareness".to_string()
-        };
+        let heading = "自动避让".to_string();
 
         let (
             status_badge,
@@ -615,22 +611,14 @@ impl PanelModel {
             capability_summary,
         ) = match backend {
             CompositorAwarenessBackend::NiriIpc => (
-                if compact {
-                    "Niri · 0 FPS".to_string()
-                } else {
-                    "Niri IPC · 0 FPS 避让".to_string()
-                },
+                "Niri".to_string(),
                 true,
                 false,
                 true,
                 "Niri ($NIRI_SOCKET) 已连接：当当前屏幕全屏 (需开启全屏避让)、Niri 概览 (Overview) 打开或工作区窗口匹配上述 app_id 时自动 0 FPS 隐藏，结束后原位恢复 · Niri active: Fullscreen + Overview + app_id 0-FPS hide.".to_string(),
             ),
             CompositorAwarenessBackend::ForeignToplevel => (
-                if compact {
-                    "Foreign-Toplevel · 0 FPS".to_string()
-                } else {
-                    "Foreign-Toplevel · 0 FPS 避让".to_string()
-                },
+                "Foreign-Toplevel".to_string(),
                 false,
                 true,
                 true,
@@ -639,11 +627,7 @@ impl PanelModel {
             CompositorAwarenessBackend::None => {
                 if self.snapshot.overlay_mode == OverlayMode::GracefulFallback {
                     (
-                        if compact {
-                            "兼容窗口 Fallback".to_string()
-                        } else {
-                            "兼容模式 · Graceful Fallback".to_string()
-                        },
+                        "兼容模式".to_string(),
                         false,
                         false,
                         false,
@@ -651,11 +635,7 @@ impl PanelModel {
                     )
                 } else {
                     (
-                        if compact {
-                            "Layer::Top 标准".to_string()
-                        } else {
-                            "标准模式 · Layer::Top Yield".to_string()
-                        },
+                        "标准模式".to_string(),
                         false,
                         false,
                         false,
@@ -750,13 +730,9 @@ impl PanelModel {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(format!(
-                "已绑定的显示器 {saved} 当前未连接，正临时显示在 {active}；重新接入后将自动迁回 · Saved output {saved} is offline (temporarily on {active}); will return on reconnect."
-            ))
+            Some(format!("{saved} 已断开，临时显示在 {active}"))
         } else {
-            Some(format!(
-                "已绑定的显示器 {saved} 当前未连接；重新接入后将自动迁回 · Saved output {saved} is offline; will return automatically on reconnect."
-            ))
+            Some(format!("{saved} 已断开"))
         }
     }
 
@@ -769,8 +745,8 @@ impl PanelModel {
             banners.push(StatusBanner {
                 kind: StatusBannerKind::DaemonDisconnected,
                 tone: BannerTone::Error,
-                title: "守护进程已断开 · Daemon Disconnected".to_string(),
-                detail: "与 kurocat-wayland 后台进程的连接已关闭，设置变更将无法保存。请重新启动主程序。".to_string(),
+                title: "守护进程已断开".to_string(),
+                detail: "请重启主程序".to_string(),
             });
         }
 
@@ -778,8 +754,8 @@ impl PanelModel {
             banners.push(StatusBanner {
                 kind: StatusBannerKind::GracefulFallback,
                 tone: BannerTone::Info,
-                title: "兼容顶层窗口模式 · Graceful Fallback (xdg_toplevel)".to_string(),
-                detail: "当前合成器未提供 zwlr_layer_shell_v1（如 GNOME Wayland），已自动切换至无边框透明 xdg_toplevel 窗口并启用原生窗口拖拽。".to_string(),
+                title: "兼容窗口模式".to_string(),
+                detail: "当前合成器不支持 layer-shell".to_string(),
             });
         }
 
@@ -793,7 +769,7 @@ impl PanelModel {
             banners.push(StatusBanner {
                 kind: StatusBannerKind::RenderFallback,
                 tone: BannerTone::Warning,
-                title: "3D 渲染已自动回退至 2D · 3D Renderer Fallback to 2D".to_string(),
+                title: "已回退至 2D".to_string(),
                 detail: fallback.to_string(),
             });
         }
@@ -822,12 +798,12 @@ impl PanelModel {
         if !self.snapshot.global_input_active || notice_mentions_evdev {
             let detail = match notice_text {
                 Some(n) if notice_mentions_evdev => n.to_string(),
-                _ => "未启用全局键鼠监听 (/dev/input/event* 权限不足或无可用设备)。可执行 `sudo usermod -aG input $USER` 后重新登录，或运行 `sudo setfacl -m u:$USER:r /dev/input/event*` 授权只读访问。".to_string(),
+                _ => "执行 sudo usermod -aG input $USER 后重新登录".to_string(),
             };
             banners.push(StatusBanner {
                 kind: StatusBannerKind::EvdevInputHint,
                 tone: BannerTone::Warning,
-                title: "全局按键捕获受限 · Global Input (evdev) Inactive".to_string(),
+                title: "无全局输入权限".to_string(),
                 detail,
             });
         }
@@ -837,7 +813,7 @@ impl PanelModel {
                 banners.push(StatusBanner {
                     kind: StatusBannerKind::DaemonNotice,
                     tone: BannerTone::Info,
-                    title: "运行状态提示 · Runtime Notice".to_string(),
+                    title: "提示".to_string(),
                     detail: n.to_string(),
                 });
             }
@@ -1403,10 +1379,7 @@ impl PanelModel {
             PanelMessage::SubmitWardrobeGlbImport => {
                 let normalized = normalize_local_asset_path(&self.wardrobe_glb_path_input);
                 if normalized.is_empty() {
-                    self.wardrobe_glb_error = Some(
-                        "请输入本地 .glb 或 .png/.webp/.jpg 路径 · Enter a local .glb or .png/.webp/.jpg path"
-                            .to_string(),
-                    );
+                    self.wardrobe_glb_error = Some("请输入文件路径".to_string());
                     return effects;
                 }
                 let asset_path = Path::new(&normalized);
@@ -1423,10 +1396,7 @@ impl PanelModel {
                         name: None,
                     }
                 } else {
-                    self.wardrobe_glb_error = Some(
-                        "仅支持导入 .glb (3D) 或 .png / .webp / .jpg 贴纸文件 (2D+3D) · Only .glb or .png/.webp/.jpg files are supported"
-                            .to_string(),
-                    );
+                    self.wardrobe_glb_error = Some("仅支持 .glb / .png / .webp / .jpg".to_string());
                     return effects;
                 };
                 self.wardrobe_glb_path_input.clear();
@@ -1573,8 +1543,7 @@ impl PanelModel {
                         if !self.snapshot.visit.my_uid.is_empty()
                             && uid.eq_ignore_ascii_case(self.snapshot.visit.my_uid.trim())
                         {
-                            self.add_friend_error =
-                                Some("不能添加自己的 UID · Cannot add your own UID".to_string());
+                            self.add_friend_error = Some("不能添加自己的 UID".to_string());
                             return effects;
                         }
                         let note: String = self
@@ -1595,8 +1564,7 @@ impl PanelModel {
                         );
                     }
                     None => {
-                        self.add_friend_error =
-                            Some("UID 格式无效（如 KC-7K9M3P2）· Invalid UID format".to_string());
+                        self.add_friend_error = Some("UID 格式无效".to_string());
                     }
                 }
             }
@@ -1795,9 +1763,7 @@ impl PanelModel {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or(path_str);
-                    self.wardrobe_glb_error = Some(format!(
-                        "不支持的文件格式（{fname}）：仅支持拖入 .glb (3D) 或 .png / .webp / .jpg 贴纸 (2D+3D) · Unsupported file; expected .glb or .png/.webp/.jpg"
-                    ));
+                    self.wardrobe_glb_error = Some(format!("不支持的文件：{fname}"));
                     return effects;
                 };
                 self.wardrobe_glb_error = None;
@@ -3344,8 +3310,8 @@ mod tests {
         let niri_model = PanelModel::from_snapshot(niri_snap);
         let niri_ui = niri_model.compositor_awareness_ui_status(false);
         assert_eq!(niri_ui.backend, CompositorAwarenessBackend::NiriIpc);
-        assert_eq!(niri_ui.heading, "合成器自动避让 · Compositor Awareness");
-        assert!(niri_ui.status_badge.contains("Niri"));
+        assert_eq!(niri_ui.heading, "自动避让");
+        assert_eq!(niri_ui.status_badge, "Niri");
         assert!(niri_ui.show_niri_overview_toggle);
         assert!(!niri_ui.show_niri_only_overview_note);
         assert!(niri_ui.app_id_editor_enabled);
@@ -3389,7 +3355,7 @@ mod tests {
         assert!(!kwin_model.is_compositor_awareness_active());
         let kwin_ui = kwin_model.compositor_awareness_ui_status(false);
         assert_eq!(kwin_ui.backend, CompositorAwarenessBackend::None);
-        assert!(kwin_ui.status_badge.contains("Layer::Top"));
+        assert_eq!(kwin_ui.status_badge, "标准模式");
         assert!(!kwin_ui.show_niri_overview_toggle);
         assert!(!kwin_ui.app_id_editor_enabled);
         let _ = kwin_model.update(PanelMessage::ToggleYieldOnFullscreen(true));
@@ -3406,7 +3372,7 @@ mod tests {
         let gnome_model = PanelModel::from_snapshot(gnome_snap);
         let gnome_ui = gnome_model.compositor_awareness_ui_status(false);
         assert_eq!(gnome_ui.backend, CompositorAwarenessBackend::None);
-        assert!(gnome_ui.status_badge.contains("Graceful Fallback"));
+        assert_eq!(gnome_ui.status_badge, "兼容模式");
         assert_eq!(
             gnome_model.snapshot.settings.niri_hide_app_ids(),
             vec!["mpv", "steam_app_730"]
