@@ -3812,7 +3812,7 @@ mod tests {
             );
             let start = range.first_index as usize;
             let end = start + range.index_count as usize;
-            for tri in shells.indices[start..end].chunks_exact(3) {
+            for tri in shells.indices[start..end].as_chunks::<3>().0 {
                 let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                 assert!(a < total_verts && b < total_verts && c < total_verts);
                 assert!(a != b && b != c && a != c);

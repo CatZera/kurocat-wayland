@@ -35,8 +35,8 @@ pub struct ForeignToplevelFlags {
 /// Unknown future state discriminants or trailing partial bytes are ignored safely.
 pub fn parse_foreign_toplevel_state_bytes(bytes: &[u8]) -> ForeignToplevelFlags {
     let mut flags = ForeignToplevelFlags::default();
-    for chunk in bytes.chunks_exact(4) {
-        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let raw = u32::from_ne_bytes(*chunk);
         match WlrForeignToplevelState::try_from(raw) {
             Ok(WlrForeignToplevelState::Maximized) => flags.maximized = true,
             Ok(WlrForeignToplevelState::Minimized) => flags.minimized = true,
