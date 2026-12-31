@@ -10,7 +10,7 @@
     <a href="https://github.com/qianyiai/KuroCat"><img src="https://img.shields.io/badge/Upstream-qianyiai%2FKuroCat-d4f044?style=flat-square&amp;labelColor=18181b&amp;logo=github&amp;logoColor=ffffff" alt="Official Upstream Repo" height="22" /></a>
     <a href="https://github.com/CatZera/kurocat-wayland/releases/latest"><img src="https://img.shields.io/github/v/release/CatZera/kurocat-wayland?style=flat-square&amp;color=38bdf8&amp;labelColor=18181b" alt="Latest Release" height="22" /></a>
     <a href="https://github.com/CatZera/kurocat-wayland/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/CatZera/kurocat-wayland/ci.yml?branch=wayland&amp;style=flat-square&amp;label=CI&amp;labelColor=18181b" alt="CI Status" height="22" /></a>
-    <a href="https://aur.archlinux.org/packages/kurocat-wayland-bin"><img src="https://img.shields.io/badge/AUR-kurocat--wayland--bin-1793d1?style=flat-square&amp;labelColor=18181b&amp;logo=archlinux&amp;logoColor=1793d1" alt="AUR Package" height="22" /></a>
+    <a href="#install"><img src="https://img.shields.io/badge/AUR-pending_(signup_closed)-f59e0b?style=flat-square&amp;labelColor=18181b&amp;logo=archlinux&amp;logoColor=f59e0b" alt="AUR Status: Pending (AUR registration closed)" height="22" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/CatZera/kurocat-wayland?style=flat-square&amp;color=22c55e&amp;labelColor=18181b" alt="MIT License" height="22" /></a>
     <img src="https://img.shields.io/badge/Linux-Wayland%20Native-a78bfa?style=flat-square&amp;labelColor=18181b&amp;logo=linux&amp;logoColor=ffffff" alt="Linux Wayland Native" height="22" />
   </p>
@@ -117,27 +117,53 @@
 
 ## 📦 快速安装 · Installation
 
-### Arch Linux (AUR)
+### 一键安装脚本（推荐 · `x86_64` Linux 通用）
+
+自动拉取最新 GitHub Release、校验 `SHA256SUMS`，并安装可执行文件、图标与 `.desktop` 启动项到 `~/.local`（无需 `root` 权限）：
 
 ```bash
-# 预编译二进制包（推荐 x86_64，免编译极速安装）
-paru -S kurocat-wayland-bin
-
-# 或从源码编译构建（支持 x86_64 / aarch64）
-paru -S kurocat-wayland
+curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/install.sh | bash
 ```
 
+> 常用选项（加在 `bash -s --` 之后）：
+> - 安装到系统目录 `/usr/local`：`curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/install.sh | bash -s -- --system`
+> - 指定版本（如 `v0.3.0`）：`curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/install.sh | bash -s -- --version v0.3.0`
+> - 卸载：`curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/install.sh | bash -s -- --uninstall`
+>
+> 如需先审阅脚本再执行，可先 `curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/install.sh -o install.sh && less install.sh && bash install.sh`。
+>
+> 3D 渲染模式需要可选运行时驱动 `mesa` 与 `libglvnd`（未安装时自动以 2D 模式运行）。
+
+### Arch Linux
+
+> [!NOTE]
+> **AUR 暂未上架说明**：Arch 官方自 2026 年 6 月起暂停了 AUR 新账号注册（无人工代注册通道，恢复时间待官方通知），因此 `paru -S kurocat-wayland-bin` **暂时不可用**。待 AUR 恢复注册后将第一时间上架 `kurocat-wayland-bin` 与 `kurocat-wayland`；目前推荐直接用上面的**一键安装脚本**，或使用仓库内置的 PKGBUILD 通过 `makepkg` 安装（同样接受 `pacman` 管理与卸载）：
+
+```bash
+# 预编译二进制包（x86_64，免编译）
+tmp=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/packaging/arch/PKGBUILD-bin -o "$tmp/PKGBUILD"
+(cd "$tmp" && makepkg -si) && rm -rf "$tmp"
+
+# 或从源码编译构建（x86_64 / aarch64）
+tmp=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/CatZera/kurocat-wayland/wayland/packaging/arch/PKGBUILD -o "$tmp/PKGBUILD"
+(cd "$tmp" && makepkg -si) && rm -rf "$tmp"
+```
+
+> `fish` 用户请将上面的 `tmp=$(mktemp -d)` 替换为 `set tmp (mktemp -d)`，并将 `"$tmp"` 写作 `$tmp`。
+>
 > `kurocat-wayland` / `kurocat-wayland-bin` 使用独立的 `org.kurocat.wayland.desktop` 与二进制名，与官方 AUR 包 `kurocat-pet-bin` **零文件冲突、可同机并存**并无损共用 `~/.config/kuro-cat-pet/`（请勿同时运行两个客户端读写同一默认存档；如需双开测试可使用 `KUROCAT_DEV_PROFILE=<name> kurocat-wayland`）。
 
-### 通用 Linux (`x86_64` GitHub Release 预编译包)
+### 手动下载预编译包 (`x86_64` GitHub Release)
 
 ```bash
 curl -LO https://github.com/CatZera/kurocat-wayland/releases/download/v0.3.0/kurocat-wayland-v0.3.0-x86_64-linux.tar.gz
+curl -LO https://github.com/CatZera/kurocat-wayland/releases/download/v0.3.0/SHA256SUMS
+sha256sum -c SHA256SUMS
 tar -xzf kurocat-wayland-v0.3.0-x86_64-linux.tar.gz
 ./bin/kurocat-wayland
 ```
-
-> 3D 渲染模式需要可选运行时驱动 `mesa` 与 `libglvnd`（未安装时自动以 2D 模式运行）。
 
 ### 运行命令 · Usage
 
